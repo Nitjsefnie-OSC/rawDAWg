@@ -20,6 +20,8 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - Next action: the owner's review.
 - Review of 2026-12-26 (one finding, confirmed and fixed, test only): the CLAP test sent its note at frame 0 after events up to frame 511, an order the CLAP ABI forbids, and passed with its parameter events removed. It sends them in time order now, about four filter cutoffs a frame, and compares the sound with that of only the last cutoff of each frame. Five mutations of the adapter, all caught: an allocating sort, no parameter events, a frame's events reversed, events past the 700th or the 1500th dropped. Noticed with it, not changed: the synth applies its master gain to the whole block after its events, so the last value of a block counts from the block's start.
 - Commands after the review fixes (Ubuntu 22.04 on WSL2, 2026-12-27, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1529 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`).
+- `main` at `afb9c1d` merged in (2026-12-27); approved in review that day, no change of its own.
+- Commands after it, with `main` at `afb9c1d` merged in (Ubuntu 22.04 on WSL2, 2026-12-27, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1,532 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`).
 
 ### Three crashes (2026-12-25, CORE-04, IO-05, issues #205, #206, #176, branch `fix/crashes` from `main` at `9626518`)
 
