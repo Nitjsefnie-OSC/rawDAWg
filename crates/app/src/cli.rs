@@ -205,13 +205,13 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
             std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
         let stats = if let Some(dir) = &args.stems {
-            let (files, stats) = export_with_stems(&project, &opts, format, &output, dir, &[], &mut |_, _| true).context("render failed")?;
+            let (files, stats) = export_with_stems(&project, &opts, format, &output, dir, &[], &mut |_| true).context("render failed")?;
             for f in &files {
                 println!("stem {} → {}", f.name, f.path.display());
             }
             stats
         } else {
-            export_project(&project, &opts, format, &output, &mut |_, _| true).context("render failed")?
+            export_project(&project, &opts, format, &output, &mut |_| true).context("render failed")?
         };
         println!(
             "rendered {} frames at {} Hz to {} (peak {:.3}, clipped {}, nonfinite blocks {}, dropped events {}, {:.1}x realtime)",

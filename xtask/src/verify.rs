@@ -673,9 +673,9 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             // 3. export WAV 24, FLAC 16, stems and MIDI; inspect
             let opts = OfflineOptions { mode: TransportMode::Song, tail_seconds: 0.2, project_dir: Some(dir.clone()), ..Default::default() };
             let wav_out = dir.join("export.wav");
-            let stats = export_project(&reloaded, &opts, ExportFormat::Wav(WavFormat::Pcm24), &wav_out, &mut |_, _| true)?;
+            let stats = export_project(&reloaded, &opts, ExportFormat::Wav(WavFormat::Pcm24), &wav_out, &mut |_| true)?;
             let flac_out = dir.join("export.flac");
-            let stats_f = export_project(&reloaded, &opts, ExportFormat::Flac16, &flac_out, &mut |_, _| true)?;
+            let stats_f = export_project(&reloaded, &opts, ExportFormat::Flac16, &flac_out, &mut |_| true)?;
             let (dw, df) = (rawdawg_sampler::decode::decode_file(&wav_out)?, rawdawg_sampler::decode::decode_file(&flac_out)?);
             if dw.frames() != stats.frames || df.frames() != stats_f.frames || dw.frames() != df.frames() {
                 bail!("export lengths differ: wav {} flac {} (expected {})", dw.frames(), df.frames(), stats.frames);
@@ -689,7 +689,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
             }
             let fund = dominant_frequency(&dw.channels[0][4000..20_000], 48_000.0);
             let _ = fund;
-            let (stems, st) = export_stems(&reloaded, &opts, ExportFormat::Wav(WavFormat::Float32), &dir.join("stems"), &mut |_, _| true)?;
+            let (stems, st) = export_stems(&reloaded, &opts, ExportFormat::Wav(WavFormat::Float32), &dir.join("stems"), &mut |_| true)?;
             if stems.len() != reloaded.mixer.channels.len() {
                 bail!("{} stems for {} mixer channels", stems.len(), reloaded.mixer.channels.len());
             }

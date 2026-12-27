@@ -3203,6 +3203,39 @@ fn armed_sample_places_an_audio_clip_and_edge_drags_trim_its_source_frames() {
 }
 
 #[test]
+fn the_export_dialog_offers_cancel_until_the_files_take_their_places() {
+    use rawdawg_audio_engine::offline::ExportStep;
+    let mut h = Harness::new(None);
+    h.app.export.open = true;
+    let progress = std::sync::Arc::new(super::export::Progress::default());
+    h.app.export.run_for_tests(progress.clone());
+    let show = |h: &mut Harness| {
+        for _ in 0..2 {
+            h.frame(vec![]);
+        }
+        (h.drawn_texts().join("|"), !drawn_disabled(h, "Cancel").expect("a Cancel button"))
+    };
+    for (step, says, offered) in
+        [(ExportStep::Rendering(1, 4), "25 %", true), (ExportStep::Writing(1, 4), "Writing file 2 of 4…", true), (ExportStep::Publishing, "Putting the files in place…", false)]
+    {
+        assert!(progress.on_step(step));
+        let (texts, can) = show(&mut h);
+        assert!(texts.contains(says), "{step:?}: {texts}");
+        assert_eq!(can, offered, "{step:?}");
+    }
+    // pressed while the files are written: the worker is told no at its next step
+    let progress = std::sync::Arc::new(super::export::Progress::default());
+    h.app.export.run_for_tests(progress.clone());
+    assert!(progress.on_step(ExportStep::Writing(3, 4)));
+    show(&mut h);
+    let at = h.node("Cancel").expect("a Cancel button").center();
+    h.click_at(at, egui::PointerButton::Primary);
+    let (texts, can) = show(&mut h);
+    assert!(texts.contains("Cancelling…") && !can, "{texts}");
+    assert!(!progress.on_step(ExportStep::Publishing), "nothing is replaced");
+}
+
+#[test]
 fn export_dialog_renders_on_a_worker_with_progress_and_midi_import_round_trips() {
     use rawdawg_audio_engine::offline::{ExportFormat, WavFormat};
     let root = std::env::temp_dir().join(format!("rawdawg-ui-export-{}", std::process::id()));

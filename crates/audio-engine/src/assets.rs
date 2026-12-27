@@ -112,7 +112,19 @@ impl ProjectAssetCache {
     /// Note a file that could not be loaded, by the name the user knows.
     fn note_silent(&self, id: &AssetId, what: &str, path: &std::path::Path, why: &str) {
         let name = self.names.get(id).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| path.display().to_string());
-        let msg = if path.exists() { format!("{what} {name} could not be loaded: {why}") } else { format!("{what} {name} is missing from the project folder (relink needed)") };
+        self.silent_because(if path.exists() {
+            format!("{what} {name} could not be loaded: {why}")
+        } else {
+            format!("{what} {name} is missing from the project folder (relink needed)")
+        });
+    }
+
+    /// Note a sound the project plays and has no file of: only its id is known.
+    fn note_unknown(&self, id: &AssetId, what: &str) {
+        self.silent_because(format!("{what} {} is missing from the project (relink needed)", &id.as_hex()[..12]));
+    }
+
+    fn silent_because(&self, msg: String) {
         if let Ok(mut p) = self.silent.lock()
             && !p.contains(&msg)
         {
@@ -162,7 +174,7 @@ impl AssetResolver for ProjectAssetCache {
                 }
             },
             None => {
-                self.note(format!("sample {} is missing from the project (relink needed)", &id.as_hex()[..12]));
+                self.note_unknown(id, "sample");
                 None
             }
         };
@@ -211,7 +223,7 @@ impl AssetResolver for ProjectAssetCache {
                 }
             },
             None => {
-                self.note(format!("SoundFont {} is missing from the project (relink needed)", &id.as_hex()[..12]));
+                self.note_unknown(id, "SoundFont");
                 None
             }
         };

@@ -997,7 +997,7 @@ fn audio_clips_restart_at_the_loop_wrap_and_render_allocation_free() {
 
 #[test]
 fn flac_export_decodes_back_exactly_and_stems_share_the_render_length() {
-    use rawdawg_audio_engine::offline::{ExportFormat, export_project, export_stems, render_project_with};
+    use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, export_project, export_stems, render_project_with};
     let root = std::env::temp_dir().join(format!("rawdawg-export-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -1008,7 +1008,12 @@ fn flac_export_decodes_back_exactly_and_stems_share_the_render_length() {
         let path = root.join(format!("out-{}.{}", format.label().replace(' ', "_"), format.extension()));
         let mut calls = 0;
         let mut last = 0;
-        let st = export_project(&p, &opts, format, &path, &mut |done, total| {
+        let mut asked = Vec::new();
+        let st = export_project(&p, &opts, format, &path, &mut |step| {
+            let ExportStep::Rendering(done, total) = step else {
+                asked.push(step);
+                return true;
+            };
             calls += 1;
             assert!(done >= last && done <= total, "progress monotonic");
             last = done;
@@ -1017,6 +1022,7 @@ fn flac_export_decodes_back_exactly_and_stems_share_the_render_length() {
         .unwrap();
         assert_eq!(st.frames, stats.frames);
         assert_eq!(last, stats.frames, "progress reaches the end");
+        assert_eq!(asked, [ExportStep::Writing(0, 1), ExportStep::Publishing]);
         assert!(calls > 10);
         let decoded = rawdawg_sampler::decode::decode_file(&path).unwrap();
         assert_eq!(decoded.sample_rate, 48_000);
@@ -1056,7 +1062,7 @@ fn flac_export_decodes_back_exactly_and_stems_share_the_render_length() {
         output_id: Some(master),
     });
     let dir = root.join("stems");
-    let (files, st) = export_stems(&p2, &opts, ExportFormat::Wav(WavFormat::Float32), &dir, &mut |_, _| true).unwrap();
+    let (files, st) = export_stems(&p2, &opts, ExportFormat::Wav(WavFormat::Float32), &dir, &mut |_| true).unwrap();
     assert_eq!(files.len(), 3);
     let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
     assert!(names.iter().all(|n| !n.contains('/') && !n.contains('?')), "{names:?}");
@@ -6529,6 +6535,25 @@ fn a_render_names_the_plugins_and_files_it_had_to_leave_out() {
     std::fs::remove_file(&file).unwrap();
     let w = render_project(&p, &opts).unwrap().2.warnings();
     assert!(w.len() == 2 && w[1].contains(&audio.source_name) && w[1].contains("is missing"), "{w:?}");
+    // the project plays sounds it has no entry for: only their ids are left to say
+    let mut unknown = p.clone();
+    unknown.mixer.channels[0].inserts.clear();
+    unknown.assets.clear();
+    rawdawg_project::validate(&unknown).unwrap();
+    let gone = rawdawg_types::AssetId::from_digest(&[0xA1; 32]);
+    let sampler = serde_json::to_value(rawdawg_sampler::SamplerPatch { asset_id: Some(gone.clone()), ..Default::default() }).unwrap();
+    let font = serde_json::to_value(rawdawg_sampler::Sf2Patch { asset_id: Some(gone.clone()), ..Default::default() }).unwrap();
+    for (type_id, kind, state) in [("native.sampler", "sample", sampler), ("native.sf2", "SoundFont", font)] {
+        let mut p = unknown.clone();
+        let instrument = rawdawg_project::Instance::native(type_id, state);
+        p.channels.push(rawdawg_project::Channel { id: rawdawg_types::ChannelId::new(), instrument, ..p.channels[0].clone() });
+        let w = render_project(&p, &opts).unwrap().2.warnings();
+        for id in [&audio.id, &gone] {
+            let said = |w: &String| w.contains(&id.as_hex()[..12]) && w.contains("is missing from the project");
+            assert_eq!(w.iter().filter(|w| said(w)).count(), 1, "{type_id}: {w:?}");
+        }
+        assert!(w.len() == 2 && w.iter().any(|w| w.starts_with(kind)), "{w:?}");
+    }
     // a file that goes away while it streams, and the engine's own counters
     let stats = rawdawg_audio_engine::offline::RenderStats { stream_dropouts: 7, nonfinite_blocks: 2, dropped_events: 3, left_out: vec![], ..render_project(&p, &opts).unwrap().2 };
     let w = stats.warnings();
@@ -6539,7 +6564,7 @@ fn a_render_names_the_plugins_and_files_it_had_to_leave_out() {
 /// Issue #106: a cancelled or failed export had already deleted the stems of the one before.
 #[test]
 fn an_export_that_does_not_finish_leaves_the_earlier_files_as_they_were() {
-    use rawdawg_audio_engine::offline::{ExportFormat, RenderError, export_with_stems};
+    use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, RenderError, export_project, export_with_stems};
     let root = std::env::temp_dir().join(format!("rawdawg-stems-kept-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -6559,10 +6584,10 @@ fn an_export_that_does_not_finish_leaves_the_earlier_files_as_they_were() {
     };
     // a first export that fails leaves nothing: not even the folder
     std::fs::create_dir(root.join(format!("mix.wav.{}.part", std::process::id()))).unwrap();
-    assert!(export_with_stems(&p, &opts, format, &mix, &dir, &[], &mut |_, _| true).is_err());
+    assert!(export_with_stems(&p, &opts, format, &mix, &dir, &[], &mut |_| true).is_err());
     assert!(listing().is_empty() && !dir.exists());
     std::fs::remove_dir(root.join(format!("mix.wav.{}.part", std::process::id()))).unwrap();
-    let (files, _) = export_with_stems(&p, &opts, format, &mix, &dir, &[], &mut |_, _| true).unwrap();
+    let (files, _) = export_with_stems(&p, &opts, format, &mix, &dir, &[], &mut |_| true).unwrap();
     std::fs::write(dir.join("07-Gone.wav"), b"an earlier stem").unwrap();
     std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
     let old: Vec<_> = files.iter().map(|f| f.path.clone()).chain([dir.join("07-Gone.wav")]).collect();
@@ -6570,26 +6595,63 @@ fn an_export_that_does_not_finish_leaves_the_earlier_files_as_they_were() {
     assert_eq!(before.len(), 1 + files.len() + 2);
     // another sound, so that a file written by mistake shows
     let p = project_with_notes(&[(0, 960, 50)]);
-    let mut blocks = 0;
-    let cancelled = export_with_stems(&p, &opts, format, &mix, &dir, &old, &mut |_, _| {
-        blocks += 1;
-        blocks < 5
-    });
-    assert!(matches!(cancelled, Err(RenderError::Cancelled)));
-    assert!(listing() == before, "cancelled");
+    // cancelled while it renders, between the files it writes, and when all are written
+    let last = files.len();
+    for at in [ExportStep::Rendering(5 * 256, 0), ExportStep::Writing(0, 0), ExportStep::Writing(last, 0), ExportStep::Publishing] {
+        let go_on = |step: ExportStep| match (step, at) {
+            (ExportStep::Rendering(a, _), ExportStep::Rendering(b, _)) | (ExportStep::Writing(a, _), ExportStep::Writing(b, _)) => a != b,
+            _ => step != at,
+        };
+        let cancelled = export_with_stems(&p, &opts, format, &mix, &dir, &old, &mut |s| go_on(s));
+        assert!(matches!(cancelled, Err(RenderError::Cancelled)), "{at:?}");
+        assert!(listing() == before, "cancelled at {at:?}");
+        if at != ExportStep::Writing(last, 0) {
+            assert!(matches!(export_project(&p, &opts, format, &mix, &mut |s| go_on(s)), Err(RenderError::Cancelled)), "{at:?}");
+            assert!(listing() == before, "the mix alone, cancelled at {at:?}");
+        }
+    }
     // the last stem cannot be written (a folder is in its way)
     let mut blocked = files.last().unwrap().path.clone().into_os_string();
     blocked.push(format!(".{}.part", std::process::id()));
     std::fs::create_dir(&blocked).unwrap();
-    assert!(export_with_stems(&p, &opts, format, &mix, &dir, &old, &mut |_, _| true).is_err());
+    assert!(export_with_stems(&p, &opts, format, &mix, &dir, &old, &mut |_| true).is_err());
     assert!(listing() == before, "failed");
     std::fs::remove_dir(&blocked).unwrap();
+    // all are written, but the last cannot get its name: the user has a folder there. The mix and
+    // the other stems were replaced by then, and come back
+    let taken = files.last().unwrap().path.clone();
+    let stem = std::fs::read(&taken).unwrap();
+    std::fs::remove_file(&taken).unwrap();
+    std::fs::create_dir(&taken).unwrap();
+    std::fs::write(taken.join("mine.txt"), b"mine").unwrap();
+    // (and one that had no earlier file is not left behind)
+    std::fs::remove_file(&files[0].path).unwrap();
+    let without = listing();
+    let failed = export_with_stems(&p, &opts, format, &mix, &dir, &old, &mut |_| true).unwrap_err();
+    assert!(failed.to_string().contains("a folder has that name"), "{failed}");
+    assert!(listing() == without && taken.join("mine.txt").is_file(), "failed while the files were taking their places");
+    std::fs::remove_dir_all(&taken).unwrap();
+    std::fs::write(&taken, stem).unwrap();
     // one that finishes replaces them all, and nothing else
-    let (new, _) = export_with_stems(&p, &opts, format, &mix, &dir, &old, &mut |_, _| true).unwrap();
+    let (new, _) = export_with_stems(&p, &opts, format, &mix, &dir, &old, &mut |_| true).unwrap();
     let after = listing();
     let names: Vec<_> = after.iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string()).collect();
     assert_eq!(after.len(), 1 + new.len() + 1, "{names:?}");
     assert!(names.contains(&"notes.txt".to_string()) && !names.contains(&"07-Gone.wav".to_string()), "{names:?}");
     assert_ne!(after.iter().find(|(p, _)| *p == mix), before.iter().find(|(p, _)| *p == mix), "the new mix");
+    #[cfg(unix)]
+    {
+        // a link stays one, and the file it names is what is replaced, or comes back
+        let (elsewhere, link) = (root.join("elsewhere.wav"), root.join("link.wav"));
+        std::fs::write(&elsewhere, b"earlier").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        std::fs::remove_file(&taken).unwrap();
+        std::fs::create_dir(&taken).unwrap();
+        assert!(export_with_stems(&p, &opts, format, &link, &dir, &[], &mut |_| true).is_err());
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"earlier");
+        export_project(&p, &opts, format, &link, &mut |_| true).unwrap();
+        assert!(link.is_symlink() && std::fs::read(&elsewhere).unwrap().starts_with(b"RIFF"));
+        assert!(std::fs::read_dir(&root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".old")));
+    }
     let _ = std::fs::remove_dir_all(root);
 }
