@@ -9,6 +9,7 @@ use rawdawg_project::{AutomationTarget, Clip, ClipContent, Command, Lane, MidiMa
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
 use rawdawg_types::units::{PPQ, Tick};
 use rawdawg_types::{ClipId, InstanceId, MappingId, ParamId, PatternId, TrackId};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -59,6 +60,18 @@ pub(crate) enum FinishedTake {
         song_pattern: Option<(PatternId, String)>,
     },
     Audio(RecordedAudio),
+}
+
+/// The files of an audio take whose clip is in the project, but not saved yet: a crash, or an
+/// autosave from before the take, would lose the clip. They are deleted when the project is saved
+/// ([`App::forget_placed_takes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlacedTake {
+    pub journal: PathBuf,
+    pub wav: PathBuf,
+    /// Left by an earlier session. Kept also when this one's work is discarded: what was recorded
+    /// then has never been saved or given up.
+    pub recovered: bool,
 }
 
 /// A finished audio take: its files in `recovery/takes` and where it goes.
@@ -660,10 +673,16 @@ impl App {
     }
 
     /// Import a finished take as an asset and place it as a clip (one undo step), on a new track
-    /// when its own is gone. Whether the project took it: only then are its files deleted; else
-    /// they stay in recovery/takes, where the next open of the project finds them
-    /// ([`Self::recover_takes`]), and the status line says so.
+    /// when its own is gone. Whether the project took it. Its files stay in recovery/takes, where
+    /// an open of the project finds them ([`Self::recover_takes`]): once placed, until the clip is
+    /// saved or given up ([`PlacedTake`]); else for as long as it takes, and the status line says so.
     pub(crate) fn place_take(&mut self, audio: &RecordedAudio) -> bool {
+        self.place_take_on(audio, None)
+    }
+
+    /// [`Self::place_take`]; `recovered` is the track that recovered takes share, made with the
+    /// first of them that goes in.
+    fn place_take_on(&mut self, audio: &RecordedAudio, recovered: Option<&Track>) -> bool {
         let RecordedAudio { ref wav_path, ref journal_path, track, start_frame, frames, lost, sample_rate } = *audio;
         let Some(dir) = self.working_dir() else {
             self.status_line = format!("The recording could not be placed: no writable project folder. It stays in {}", wav_path.display());
@@ -692,6 +711,9 @@ impl App {
         let mut where_to = String::new();
         let track_id = if self.project.tracks.iter().any(|t| t.id == track) {
             track
+        } else if let Some(new) = recovered {
+            commands.push(Command::AddTrack { track: new.clone(), index: None });
+            new.id
         } else {
             let id = TrackId::new();
             let new = Track { id, name: "Recorded".into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
@@ -726,9 +748,7 @@ impl App {
             self.status_line = format!("The recording could not be placed ({}). It stays in {}", self.status_line, wav_path.display());
             return false;
         }
-        // the journal first: a take is offered again only while it has one
-        let _ = std::fs::remove_file(journal_path);
-        let _ = std::fs::remove_file(wav_path);
+        self.files.placed_takes.push(PlacedTake { journal: journal_path.clone(), wav: wav_path.clone(), recovered: recovered.is_some() });
         let report = if lost > 0 {
             format!(
                 "Recorded {:.2} s at bar {}{where_to} — {} frames were lost (queue overflow) and replaced by silence",
@@ -744,15 +764,30 @@ impl App {
         true
     }
 
-    /// On open: takes not in the project (left unfinished by a crash, their headers rebuilt, or
-    /// kept because they could not be placed) come back as clips on a "Recovered" track (nothing
-    /// is deleted until the project took it).
+    /// Bring back the takes left in the folder of the project that was opened, once it is settled
+    /// which project that is: while autosaves of it are offered, one of them may replace it.
+    pub(crate) fn settle_takes(&mut self) {
+        if self.files.recovery.is_empty() && std::mem::take(&mut self.files.takes_owed) {
+            self.recover_takes();
+        }
+    }
+
+    /// Takes not in the project (left unfinished by a crash, their headers rebuilt; kept because
+    /// they could not be placed; or placed in work that was never saved) come back as clips on a
+    /// "Recovered" track. The status line says so.
     pub(crate) fn recover_takes(&mut self) {
         let Some(dir) = self.project_path.clone() else { return };
+        // those this session has: being recorded, about to go in, or in
+        let mut ours: Vec<PathBuf> = self.files.placed_takes.iter().map(|t| t.journal.clone()).collect();
+        ours.extend(self.record.audio.iter().map(|t| t.writer.journal_path.clone()));
+        ours.extend(self.record.finished.iter().filter_map(|t| if let FinishedTake::Audio(a) = t { Some(a.journal_path.clone()) } else { None }));
         let track = Track { id: TrackId::new(), name: "Recovered".into(), color: Some([0xE6, 0x6E, 0x6E]), mute: false, solo: false, height: None, mixer_id: None };
         let tid = track.id;
         let mut found = Vec::new();
         for (journal_path, journal) in rawdawg_audio_io::capture_writer::scan_unplaced(&dir) {
+            if ours.contains(&journal_path) {
+                continue;
+            }
             let wav_path = rawdawg_audio_io::capture_writer::takes_dir(&dir).join(&journal.wav);
             // (a finished one has its header already)
             let frames = if journal.finished { Ok(journal.frames_written) } else { rawdawg_audio_io::capture_writer::finalize_from_data(&wav_path) };
@@ -770,11 +805,20 @@ impl App {
                 Err(e) => log::warn!("take {} not recoverable: {e}", journal.id),
             }
         }
+        // one whose clip the project has (an autosave from after it was placed) is only waiting
+        // for the project to be saved
+        found.retain(|a| {
+            let has = rawdawg_project::assets::hash_file(&a.wav_path)
+                .is_ok_and(|id| self.project.clips.iter().any(|c| matches!(&c.content, ClipContent::Audio { asset_id, .. } if *asset_id == id)));
+            if has {
+                self.files.placed_takes.push(PlacedTake { journal: a.journal_path.clone(), wav: a.wav_path.clone(), recovered: true });
+            }
+            !has
+        });
         if found.is_empty() {
             return;
         }
-        self.apply(Command::AddTrack { track, index: None });
-        let placed = found.iter().filter(|audio| self.place_take(audio)).count();
+        let placed = found.iter().filter(|audio| self.place_take_on(audio, Some(&track))).count();
         // (one that was not placed said why)
         if placed == found.len() {
             self.status_line = format!("Recovered {placed} unfinished recording(s) onto the “Recovered” track");

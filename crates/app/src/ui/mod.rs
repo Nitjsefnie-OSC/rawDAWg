@@ -737,6 +737,9 @@ impl App {
             }
             app.notice_leftovers(&dir);
             app.files.last_autosave = Some(std::time::Instant::now());
+            // its takes that a crash left out, as when it is opened later
+            app.files.takes_owed = app.files.lock.is_some() && app.files.read_only.is_none() && app.autosave_enabled;
+            app.settle_takes();
         }
         // never-saved projects of an earlier session that ended without closing: now, or once
         // the opened project's own offer is answered

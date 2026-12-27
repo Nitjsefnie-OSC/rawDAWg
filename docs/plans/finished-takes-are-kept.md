@@ -26,8 +26,16 @@ format, the alignment of takes, the project format.
    previews again on its next frame.
 3. The edit is made from the project as it is then: a new track, channel or pattern where the take's
    own was deleted; the pattern as long again as it was recorded at when notes lie past its end.
-4. An audio take's files are deleted only after the project accepted the clip. A take whose files are
-   still there was not placed: the next open offers it on the "Recovered" track, finished or not.
+4. An audio take's files are what brings it back, so they stay in `recovery/takes` until the project
+   that has the clip is saved (Save or Save As), or its unsaved work is given up. A clip placed and
+   not saved is in memory, and at best in an autosave. The next open brings a take whose files are
+   there back on the "Recovered" track, finished or not, unless the project has its clip already.
+   - While autosaves of the opened project are offered, one of them may replace the project: the
+     takes go in once that offer is answered, into the version the user goes on with.
+   - The "Recovered" track is made in the same edit as the first take that goes on it.
+   - Giving up unsaved work deletes the files of what this session recorded. A take an earlier
+     session left is kept, and offered again: nobody has chosen to lose it.
+   - A project opened with the app (`rawdawg <project>`) gets its takes back like one opened later.
 5. A never-saved project's working folder is not deleted while such a take is in it, and recovering
    that project after a crash recovers its take too.
 6. A track that is gone is no longer armed.
@@ -35,7 +43,9 @@ format, the alignment of takes, the project format.
 ## Invariants
 
 - The status line says "Recorded" only for a take that is in the project.
-- An audio take's WAV is deleted only once the project has its clip.
+- An audio take's WAV is deleted only once a saved project has its clip, or the user gave up the
+  work it was in.
+- A take is in the project at most once, and a take that is not in it adds nothing to it.
 - Save, Save As, Open, New and Close wait while a finished take is not in the project yet.
 - A take goes in as one undo step, and never among the notes of a pattern or channel it was not
   recorded on.
@@ -46,13 +56,19 @@ The track, channel or pattern deleted, or the pattern shortened, while recording
 opened with a track armed; a drag or the quantize preview open when the take ends; the take's file
 cannot be imported into the project's folder; a crash after the take ended and before it was placed;
 a never-saved project saved, closed or replaced while its working folder holds a take that could not
-be placed; a crash while recording into a never-saved project.
+be placed; a crash while recording into a never-saved project; a crash after the take was placed and
+before the project was saved, with autosaves from before or after it, whichever way their offer is
+answered; an open that fails while such a take is in the open project.
 
 ## Accepted limitations
 
 - A MIDI take waiting for a drag to end is in memory only: a crash in that time loses it, as a crash
   during the recording does.
 - An audio take that cannot be imported is tried again on the next open, not in the same session.
+- Taking over another window's lock does not look for left takes (that window may still be
+  recording); the next open does.
+- Two takes with exactly the same samples are one asset: when the project has a clip of one, the other
+  is not brought back.
 - Takes that fail while they are written (#162) and takes over 4 GiB (#165) are separate issues.
 
 ## Verification
@@ -67,6 +83,10 @@ capture writer, fed by a mock input.
 | `an_audio_take_that_cannot_be_imported_is_kept_and_offered_on_the_next_open` | design 4 |
 | `save_as_leaves_a_never_saved_projects_folder_that_still_holds_a_recording` | the only copy is not deleted |
 | `a_never_saved_projects_recording_outlives_new_and_comes_back_with_its_recovery` | the same for New; a recovered never-saved project brings its recording back |
+| `a_recording_that_was_never_saved_comes_back_whatever_is_done_with_an_older_autosave` | a placed take, a crash, an autosave from before it: all three answers, a second crash, then Save |
+| `a_recording_that_the_recovered_autosave_has_is_not_brought_back_twice` | an autosave from after it, recovered or not |
+| `a_recovered_recording_that_is_discarded_is_offered_again_and_a_new_one_is_not` | giving up work by New and Open; an open that fails; a project opened with the app |
+| `a_recording_made_while_autosaves_are_offered_is_not_taken_for_a_left_one` | a take being recorded, or placed, when the offer is answered; a lock taken over |
 | `an_unfinished_recording_without_audio_adds_no_track_on_open` | #268 |
 | `a_midi_take_goes_in_while_the_quantize_preview_is_on` | the preview steps aside, comes back, and Cancel restores the notes |
 | `a_midi_take_past_the_end_of_a_shortened_pattern_makes_it_long_enough_again` | length, and one Undo |
@@ -78,5 +98,13 @@ waits; the preview left open; the pattern not made longer; the channel not check
 another pattern; finished takes not offered on open; the working folder deleted with a take in it;
 every recovery counted as placed; an empty "Recovered" track; the folder deleted by New; no take
 recovered with a never-saved project.
+
+After the review of 2026-12-26 (files kept until the project is saved), 17 more, all caught, four of
+them only after a test was added: files deleted when the clip is placed; takes brought back before the
+offer is answered, not after it, not with a recovered autosave, not at startup; the track made before
+the takes; a take of this session taken for a left one; a take placed twice; its files not deleted by
+Save when the autosave had the clip; a recovered take not marked as one; files kept by Save and by
+Save As; recovered takes deleted by New and by Open; files forgotten by an open that fails; a take in
+the replaced version lost; the status line without the count.
 
 Not run: a recording from a real input device or MIDI keyboard (HW-01, MIDI-01, E2E-03).

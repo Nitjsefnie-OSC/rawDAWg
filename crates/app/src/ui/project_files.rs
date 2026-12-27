@@ -130,6 +130,11 @@ pub(crate) struct ProjectFilesState {
     /// The autosave files this session wrote (or took over by recovering) for this project:
     /// the only ones removed when its work is saved or given up.
     pub session_autosaves: Vec<PathBuf>,
+    /// The audio takes whose clips are in the project and not saved yet.
+    pub placed_takes: Vec<super::recording::PlacedTake>,
+    /// Takes left in the opened project's folder are to be brought back, once the offer of its
+    /// autosaves is answered ([`App::settle_takes`]).
+    pub takes_owed: bool,
     /// Why "Save and close" / "Save and open" could not save (the prompt stays open).
     pub prompt_note: Option<String>,
     /// The window is asked to close (set when rawDAWg sends the close request; tests read it).
@@ -404,11 +409,23 @@ impl App {
         }
     }
 
+    /// The clips of the placed takes were saved, or given up with the rest of the unsaved work:
+    /// their files go. Of work given up in a project that stays, recovered takes are kept, and
+    /// offered again.
+    fn forget_placed_takes(takes: Vec<super::recording::PlacedTake>, given_up_in_saved_project: bool) {
+        for t in takes.into_iter().filter(|t| !(t.recovered && given_up_in_saved_project)) {
+            // the journal first: a take is offered again only while it has one
+            let _ = std::fs::remove_file(t.journal);
+            let _ = std::fs::remove_file(t.wav);
+        }
+    }
+
     /// The work since the last save is given up (discarded, or the window closed with nothing
     /// unsaved): this session's autosaves go, and a never-saved project's folder with them, so
     /// the next start or open offers nothing as a crash.
     pub(crate) fn give_up_session_work(&mut self) {
         self.forget_session_autosaves();
+        Self::forget_placed_takes(std::mem::take(&mut self.files.placed_takes), !self.is_never_saved());
         if let Some(dir) = self.unsaved_folder() {
             self.files.lock = None;
             let _ = self.leave_unsaved_folder(&dir);
@@ -477,6 +494,8 @@ impl App {
         let acquired = (!reopen).then(|| ProjectLock::acquire(&dir, false));
         // what this session leaves behind once the other project is open
         let left_autosaves = std::mem::take(&mut self.files.session_autosaves);
+        let left_takes = std::mem::take(&mut self.files.placed_takes);
+        let left_saved = !self.is_never_saved();
         let left_unsaved = self.unsaved_folder().filter(|d| *d != dir);
         // the engine must play the opened project, not an autosave being compared
         let compare = self.files.compare.take();
@@ -484,6 +503,7 @@ impl App {
         if !self.open_project_expecting(dir.clone(), expected) {
             self.notice_leftovers(&dir);
             self.files.session_autosaves = left_autosaves;
+            self.files.placed_takes = left_takes;
             self.files.compare = compare;
             self.files.error = Some(self.status_line.clone());
             return false;
@@ -492,15 +512,11 @@ impl App {
         for p in left_autosaves {
             let _ = std::fs::remove_file(p);
         }
+        Self::forget_placed_takes(left_takes, left_saved);
         match acquired {
             Some(Ok(l)) => (self.files.lock, self.files.read_only) = (Some(l), None),
             Some(Err(e)) => (self.files.lock, self.files.read_only) = (None, Some(e.to_string())),
             None => {}
-        }
-        // takes a crash left in this project's folder, recovered only once this window holds it
-        // (never in a folder another rawDAWg may be recording into)
-        if self.files.lock.is_some() && self.files.read_only.is_none() {
-            self.recover_takes();
         }
         if let Some(old) = left_unsaved {
             let _ = self.leave_unsaved_folder(&old);
@@ -519,6 +535,11 @@ impl App {
         self.close_file_dialog();
         // what an interrupted Save As left beside it is told about, never acted on
         self.notice_leftovers(&dir);
+        // takes a crash left in this project's folder, recovered only once this window holds it
+        // (never in a folder another rawDAWg may be recording into), and into the version of the
+        // project the user goes on with
+        self.files.takes_owed = self.files.lock.is_some() && self.files.read_only.is_none();
+        self.settle_takes();
         true
     }
 
@@ -635,13 +656,19 @@ impl App {
                 self.recompile();
                 self.files.last_autosave = Some(Instant::now());
                 self.files.last_autosave_note = None;
-                self.status_line = if unsaved {
-                    // the recording the crash cut off comes back with its project
+                // the recordings that are not in it come back with it: the one the crash cut off,
+                // those made after it was written, and those of the work it replaces
+                let replaces_takes = !std::mem::take(&mut self.files.placed_takes).is_empty();
+                self.status_line.clear();
+                if unsaved || std::mem::take(&mut self.files.takes_owed) || replaces_takes {
                     self.recover_takes();
+                }
+                let recovered = if unsaved {
                     "Recovered the never-saved project; File › Save As… to keep it".to_owned()
                 } else {
                     format!("Recovered the autosave from {}; save to keep it", ago(candidate.saved_unix_ms))
                 };
+                self.status_line = if self.status_line.is_empty() { recovered } else { format!("{recovered}. {}", self.status_line) };
             }
             Err(e) => self.status_line = format!("Could not recover: {e}"),
         }
@@ -708,6 +735,7 @@ impl App {
         self.selected_channel = self.project.channels.first().map(|c| c.id);
         self.files.recovery.clear();
         self.files.recovery_unsaved = false;
+        self.files.takes_owed = false;
         self.files.last_autosave_note = None;
         self.rebuild_mirrors();
         self.recompile();
@@ -743,6 +771,7 @@ impl App {
             Ok(()) => {
                 self.history.mark_saved_at(revision);
                 self.forget_session_autosaves();
+                Self::forget_placed_takes(std::mem::take(&mut self.files.placed_takes), false);
                 self.files.last_autosave_note = None;
                 self.status_line = format!("Saved {}", path.display());
                 SaveResult::Saved
@@ -877,8 +906,10 @@ impl App {
                 {
                     self.project.name = n;
                 }
-                // saved for real now: this session's autosaves (in the old folder) are not a crash
+                // saved for real now: this session's autosaves (in the old folder) are not a crash,
+                // and its recordings are in the copy
                 self.forget_session_autosaves();
+                Self::forget_placed_takes(std::mem::take(&mut self.files.placed_takes), false);
                 // the new folder was ours from before its manifest existed (no other rawDAWg could
                 // open it first); the old folder's lock is let go here
                 self.files.lock = Some(lock);
@@ -1721,6 +1752,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         if app.files.recovery.is_empty() {
             app.files.recovery_unsaved = false;
             app.files.recovery_labels.clear();
+            app.settle_takes();
         }
     }
     // ---- folders an interrupted Save As left (never moved or deleted on their own)

@@ -3351,7 +3351,7 @@ fn an_audio_take_whose_track_was_deleted_goes_on_a_new_track() {
     assert_eq!(h.app.project.clips[0].track_id, h.app.project.tracks[0].id);
     assert_eq!(h.app.history.undo_len(), undo + 1, "one undo step");
     assert!(h.app.status_line.contains("on a new track “Recorded”"), "{}", h.app.status_line);
-    assert!(!wav.exists() && !journal.exists());
+    assert!(wav.exists() && journal.exists(), "kept until the clip is saved");
 }
 
 #[test]
@@ -3382,7 +3382,7 @@ fn takes_that_end_during_a_drag_go_in_when_it_ends() {
     assert_eq!(h.app.project.clips.len(), 1);
     assert_eq!(recorded_notes(&h).len(), 1);
     assert!(h.app.record.finished.is_empty() && !h.app.recording_session());
-    assert!(!wav.exists() && !journal.exists());
+    assert!(wav.exists() && journal.exists(), "kept until the clip is saved");
 }
 
 #[test]
@@ -3405,11 +3405,191 @@ fn an_audio_take_that_cannot_be_imported_is_kept_and_offered_on_the_next_open() 
     assert!(h.app.open_project_checked(dir.clone()));
     assert!(h.app.status_line.starts_with("Recovered 0 of 1"), "{}", h.app.status_line);
     assert!(wav.exists() && journal.exists(), "kept");
+    // and no track is made for it, however often the project is saved and opened
+    for _ in 0..2 {
+        assert_eq!(h.app.project.tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Vocals"]);
+        assert!(!h.app.history.is_dirty() && !h.app.history.can_undo(), "nothing went into the project");
+        h.app.save_project_checked();
+        assert!(h.app.open_project_checked(dir.clone()));
+        assert!(h.app.status_line.starts_with("Recovered 0 of 1"), "{}", h.app.status_line);
+    }
     std::fs::remove_file(dir.join("assets")).unwrap();
     assert!(h.app.open_project_checked(dir.clone()));
     assert!(h.app.status_line.starts_with("Recovered 1 "), "{}", h.app.status_line);
     assert_eq!(h.app.project.clips.len(), 1);
-    assert!(!wav.exists() && !journal.exists());
+    assert_eq!(h.app.project.tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Vocals", "Recovered"]);
+    assert!(wav.exists() && journal.exists(), "kept until the clip is saved");
+    h.app.save_project_checked();
+    assert!(!wav.exists() && !journal.exists(), "{}", h.app.status_line);
+    assert!(h.app.open_project_checked(dir.clone()));
+    assert_eq!((h.app.project.clips.len(), h.app.project.tracks.len()), (1, 2), "saved, and not brought back twice");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A saved project with one track, "Vocals", where a crash left a recording that was placed and
+/// never saved. `autosaves`: whether one was written before it was placed, and whether one after.
+fn crash_after_a_take(root: &std::path::Path, autosaves: (bool, bool)) -> (PathBuf, PathBuf, PathBuf) {
+    let _ = std::fs::remove_dir_all(root);
+    let dir = root.join("C.rawdawg");
+    let mut h = Harness::new(None);
+    let tid = add_track(&mut h, "Vocals");
+    rawdawg_project::save_project_dir(&dir, &h.app.project).unwrap();
+    assert!(h.app.open_project_checked(dir.clone()));
+    if autosaves.0 {
+        add_track(&mut h, "In the autosave");
+        h.app.autosave_now(&dir);
+    }
+    let (wav, journal) = record_audio(&mut h, tid);
+    assert_eq!(h.app.project.clips.len(), 1, "{}", h.app.status_line);
+    if autosaves.1 {
+        h.app.autosave_now(&dir);
+    }
+    crash(h);
+    assert!(wav.exists() && journal.exists(), "the saved project does not have the recording");
+    (dir, wav, journal)
+}
+
+fn track_names(h: &Harness) -> Vec<&str> {
+    h.app.project.tracks.iter().map(|t| t.name.as_str()).collect()
+}
+
+#[test]
+fn a_recording_that_was_never_saved_comes_back_whatever_is_done_with_an_older_autosave() {
+    // the take was finished and placed; the autosave offered is from before it
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-take-autosave-{}", std::process::id()));
+    for (answer, tracks) in [
+        ("Recover", vec!["Vocals", "In the autosave", "Recovered"]),
+        ("Keep saved version (keep autosaves)", vec!["Vocals", "Recovered"]),
+        ("Discard autosaves", vec!["Vocals", "Recovered"]),
+    ] {
+        let (dir, wav, journal) = crash_after_a_take(&root, (true, false));
+        let mut h = Harness::new(None);
+        assert!(h.app.open_project_checked(dir.clone()));
+        h.frame(vec![]);
+        assert_eq!(h.app.files.recovery.len(), 1);
+        assert!(h.app.project.clips.is_empty(), "{answer}: not before it is known which project it goes into");
+        click(&mut h, answer);
+        h.frame(vec![]);
+        assert_eq!((track_names(&h), h.app.project.clips.len()), (tracks.clone(), 1), "{answer}: {}", h.app.status_line);
+        assert!(h.app.status_line.contains("Recovered 1 unfinished recording"), "{answer}: {}", h.app.status_line);
+        assert_eq!(h.app.status_line.starts_with("Recovered the autosave from"), answer == "Recover", "{}", h.app.status_line);
+        // another crash before it is saved changes nothing
+        assert!(wav.exists() && journal.exists(), "{answer}");
+        crash(h);
+        let mut h = Harness::new(None);
+        assert!(h.app.open_project_checked(dir.clone()));
+        if !h.app.files.recovery.is_empty() {
+            click(&mut h, answer);
+        }
+        assert_eq!((track_names(&h), h.app.project.clips.len()), (tracks, 1), "{answer}: {}", h.app.status_line);
+        h.app.save_project_checked();
+        assert!(!wav.exists() && !journal.exists(), "{answer}: {}", h.app.status_line);
+        assert_eq!(rawdawg_project::load_project_dir(&dir).unwrap().clips.len(), 1);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_recording_that_the_recovered_autosave_has_is_not_brought_back_twice() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-take-in-autosave-{}", std::process::id()));
+    let (dir, wav, journal) = crash_after_a_take(&root, (false, true));
+    let mut h = Harness::new(None);
+    assert!(h.app.open_project_checked(dir.clone()));
+    click(&mut h, "Recover");
+    h.frame(vec![]);
+    assert_eq!((track_names(&h), h.app.project.clips.len()), (vec!["Vocals"], 1), "{}", h.app.status_line);
+    assert!(wav.exists() && journal.exists(), "the autosave is not the project yet");
+    h.app.save_project_checked();
+    assert!(!wav.exists() && !journal.exists(), "{}", h.app.status_line);
+    // the same crash, with the saved version kept: that one does not have it
+    let (dir, ..) = crash_after_a_take(&root, (false, true));
+    let mut h = Harness::new(None);
+    assert!(h.app.open_project_checked(dir));
+    click(&mut h, "Keep saved version (keep autosaves)");
+    assert_eq!((track_names(&h), h.app.project.clips.len()), (vec!["Vocals", "Recovered"], 1), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_recovered_recording_that_is_discarded_is_offered_again_and_a_new_one_is_not() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-take-discard-{}", std::process::id()));
+    let (dir, wav, journal) = crash_after_a_take(&root, (false, false));
+    // opened with the app (`rawdawg <project>`), and later in it
+    let h = Harness::new(Some(dir.to_str().unwrap()));
+    assert_eq!((track_names(&h), h.app.project.clips.len()), (vec!["Vocals", "Recovered"], 1), "{}", h.app.status_line);
+    crash(h);
+    let mut h = Harness::new(None);
+    assert!(h.app.open_project_checked(dir.clone()));
+    assert_eq!((track_names(&h), h.app.project.clips.len()), (vec!["Vocals", "Recovered"], 1), "{}", h.app.status_line);
+    // one of this session beside it
+    let vocals = h.app.project.tracks[0].id;
+    let (new_wav, new_journal) = record_audio(&mut h, vocals);
+    assert_eq!(h.app.project.clips.len(), 2, "{}", h.app.status_line);
+    // everything since the last save is given up
+    h.app.new_project();
+    assert!(!new_wav.exists() && !new_journal.exists(), "discarded by the one who recorded it");
+    assert!(wav.exists() && journal.exists(), "left by a crash, and never saved");
+    assert!(h.app.open_project_checked(dir.clone()));
+    assert_eq!((track_names(&h), h.app.project.clips.len()), (vec!["Vocals", "Recovered"], 1), "{}", h.app.status_line);
+    // the same when another project is opened over it
+    let other = saved_song(&root, "Other", 1, 1);
+    assert!(h.app.open_project_checked(other));
+    assert!(wav.exists() && journal.exists());
+    assert!(h.app.open_project_checked(dir.clone()));
+    assert_eq!(h.app.project.clips.len(), 1, "{}", h.app.status_line);
+    // an open that fails leaves this project, its recording and the files as they are
+    let broken = root.join("Broken.rawdawg");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("project.json"), b"{ broken").unwrap();
+    assert!(!h.app.open_project_checked(broken));
+    assert_eq!(h.app.project.clips.len(), 1);
+    h.app.save_project_checked();
+    assert!(!wav.exists() && !journal.exists(), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_recording_made_while_autosaves_are_offered_is_not_taken_for_a_left_one() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-take-beside-offer-{}", std::process::id()));
+    let (dir, ..) = crash_after_a_take(&root, (true, false));
+    let mut h = Harness::new(None);
+    assert!(h.app.open_project_checked(dir.clone()));
+    // it is still being recorded when the offer is answered
+    let vocals = h.app.project.tracks[0].id;
+    let (mut producer, queues) = rawdawg_audio_io::capture::CaptureProducer::new(1, rawdawg_audio_io::capture::InputChannels::Mono(0)).unwrap();
+    let writer = rawdawg_audio_io::capture_writer::CaptureWriter::start(&dir, queues.writer, 48_000, 0).unwrap();
+    producer.push_interleaved(&vec![0.6f32; 24_000]);
+    producer.flush_partial();
+    let (wav, journal) = (writer.wav_path.clone(), writer.journal_path.clone());
+    std::thread::sleep(std::time::Duration::from_millis(1100)); // its header is on disk
+    h.app.record.audio = Some(super::recording::AudioTake { writer, track: vocals, start_frame: 0, sample_rate: 48_000 });
+    // (what "Keep saved version" does; a frame would end the take, as no transport runs here)
+    h.app.files.recovery.clear();
+    h.app.settle_takes();
+    assert_eq!((track_names(&h), h.app.project.clips.len()), (vec!["Vocals", "Recovered"], 1), "{}", h.app.status_line);
+    h.app.finish_audio_take();
+    assert_eq!(h.app.project.clips.iter().filter(|c| c.track_id == vocals).count(), 1, "{}", h.app.status_line);
+    assert_eq!(h.app.project.clips.len(), 2);
+    assert!(wav.exists() && journal.exists());
+    crash(h);
+    // placed in the version that a recovered autosave then replaces: it comes back with that one.
+    // (here the project was locked by another window, and nothing was looked for when it opened)
+    let (dir, ..) = crash_after_a_take(&root, (true, false));
+    std::fs::remove_file(lock_file(&dir)).unwrap();
+    foreign_lock(&dir);
+    let mut h = Harness::new(None);
+    assert!(h.app.open_project_checked(dir));
+    assert!(h.app.files.read_only.is_some() && h.app.files.recovery.is_empty());
+    h.app.take_over_lock();
+    assert_eq!(h.app.files.recovery.len(), 1, "{}", h.app.status_line);
+    let vocals = h.app.project.tracks[0].id;
+    let (wav, _) = record_audio(&mut h, vocals);
+    assert_eq!(h.app.project.clips.len(), 1, "{}", h.app.status_line);
+    let candidate = h.app.files.recovery[0].clone();
+    h.app.recover_from(&candidate);
+    assert_eq!(track_names(&h), ["Vocals", "In the autosave", "Recovered"], "{}", h.app.status_line);
+    assert_eq!(h.app.project.clips.len(), 2, "this one, and the one the crash left");
+    assert!(wav.exists());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -3473,7 +3653,16 @@ fn a_never_saved_projects_recording_outlives_new_and_comes_back_with_its_recover
     h.app.recover_from(&candidate);
     assert_eq!(h.app.project.project_id, snapshot.project_id, "{}", h.app.status_line);
     assert_eq!(h.app.project.clips.len(), 1);
-    assert!(!wav.exists() && !journal.exists());
+    assert!(wav.exists() && journal.exists(), "kept until the clip is saved");
+    let root = working.with_extension("saved");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    h.app.save_project_as(root.join("Kept.rawdawg"));
+    assert_eq!(h.app.project_path, Some(root.join("Kept.rawdawg")), "{}", h.app.status_line);
+    assert!(!wav.exists() && !working.exists(), "the clip is in the saved project");
+    let saved = rawdawg_project::load_project_dir(&root.join("Kept.rawdawg")).unwrap();
+    assert_eq!(saved.clips.len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&working);
 }
 
@@ -3594,7 +3783,7 @@ fn audio_takes_are_aligned_placed_as_clips_and_recovered_after_a_crash() {
     let ClipContent::Audio { source_length_frames, asset_id, .. } = &clip.content else { panic!("audio clip") };
     assert_eq!(*source_length_frames, 72_000);
     assert!(h.app.project.assets.iter().any(|a| &a.id == asset_id), "take imported as a project asset");
-    assert!(!wav.exists() && !journal.exists(), "imported take files are removed from recovery");
+    assert!(wav.exists() && journal.exists(), "kept until the clip is saved");
     assert!(h.app.status_line.starts_with("Recorded 1.50 s"), "{}", h.app.status_line);
     // one undo removes clip and asset together
     h.key(egui::Key::Z, egui::Modifiers::CTRL);
@@ -3606,7 +3795,9 @@ fn audio_takes_are_aligned_placed_as_clips_and_recovered_after_a_crash() {
     producer.flush_partial();
     std::thread::sleep(std::time::Duration::from_millis(1100));
     std::mem::forget(writer);
-    rawdawg_project::save_project_dir(&dir, &h.app.project).unwrap();
+    // (saved without the first take's clip, which was undone: that take is given up)
+    h.app.save_project_checked();
+    assert!(!wav.exists() && !journal.exists(), "{}", h.app.status_line);
     // opened while another rawDAWg holds the project (it may be recording into it): read-only,
     // and its takes are left alone
     // (this window's own autosave of the session it leaves goes, as on every project switch)
