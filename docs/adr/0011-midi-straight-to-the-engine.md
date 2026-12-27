@@ -41,7 +41,9 @@ The rest of the audit (no change needed):
   channel or any; the device's tap carries its port name). All other controllers, including
   the sustain pedal, travel with the notes so their order is kept. (Review 6137408530: the
   route used to match the CC number alone, so a CC 64 mapped on another channel or device
-  sent this device's pedal the slow way, behind its note-offs.) Events rawDAWg makes itself (the
+  sent this device's pedal the slow way, behind its note-offs.) The UI's queue may be full when it
+  does not draw for a while; a controller left to it would then be lost, so the route sends it
+  instead (a mapped one is dropped: it plays nothing). Events rawDAWg makes itself (the
   releases after a disconnect) carry no time and go through the UI path.
 - **One block, not two.** An event queued now is drained at the start of the next block, so
   `timing::earliest_frame` is the next block's start (it was the one after). The stamp can be

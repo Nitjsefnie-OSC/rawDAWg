@@ -28,7 +28,9 @@ pub struct MidiEvent {
 /// Called on a device's thread for every event it receives, before the coordinator sees it.
 /// Returns whether it delivered the event (the coordinator then only displays it). It may
 /// lock and allocate (a device thread is not the audio thread) but should be quick.
-pub type LiveTap = Box<dyn FnMut(&TimedEvent, MidiTime) -> bool + Send>;
+/// The last argument says whether the coordinator can get the event at all: `false` when its queue
+/// is full, and an event left to it is lost.
+pub type LiveTap = Box<dyn FnMut(&TimedEvent, MidiTime, bool) -> bool + Send>;
 
 /// Makes the tap of a device from its source index (`EventSource::MidiDevice(index)`) and its
 /// name (the port name, as in [`MidiDeviceInfo::name`]).
@@ -62,7 +64,9 @@ impl DeviceThread {
                 *velocity = self.velocity.adjust(*velocity);
             }
             let event = TimedEvent::new(0, self.source, channel, kind);
-            let routed = self.tap.as_mut().is_some_and(|tap| tap(&event, time));
+            // (only this thread fills the queue: room there is now is there for the push)
+            let room = self.producer.free_slots() > 0;
+            let routed = self.tap.as_mut().is_some_and(|tap| tap(&event, time, room));
             let _ = self.producer.push(MidiEvent { event, time, routed });
         }
     }
@@ -770,7 +774,7 @@ mod tests {
         let seen: Arc<Mutex<Vec<TimedEvent>>> = Arc::default();
         let log = seen.clone();
         // a tap that takes notes and leaves controllers to the coordinator
-        let tap: LiveTap = Box::new(move |event, time| {
+        let tap: LiveTap = Box::new(move |event, time, _| {
             assert!(time.arrival_us > 0 || time.device_us > 0, "events carry their time");
             log.lock().unwrap().push(*event);
             !matches!(event.kind, EventKind::Control { .. })
@@ -797,6 +801,26 @@ mod tests {
             DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(0), velocity: Arc::default(), tap: None, let_in: Arc::new(true.into()) };
         plain.receive(1_000, &[0x90, 60, 100]);
         assert!(!consumer.pop().unwrap().routed);
+    }
+
+    #[test]
+    fn the_tap_is_told_when_the_coordinator_cannot_get_the_event() {
+        use std::sync::Mutex;
+        let told: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let log = told.clone();
+        let tap: LiveTap = Box::new(move |_, _, room| {
+            log.lock().unwrap().push(room);
+            false
+        });
+        let (producer, mut consumer) = ControlQueue::create::<MidiEvent>(2);
+        let mut thread =
+            DeviceThread { producer, parser: MidiParser::new(), source: EventSource::MidiDevice(0), velocity: Arc::default(), tap: Some(tap), let_in: Arc::new(true.into()) };
+        // (three in one message, and one after a place is free)
+        thread.receive(1_000, &[0xB0, 64, 127, 0xB0, 64, 0, 0xB0, 64, 127]);
+        assert!(consumer.pop().is_some());
+        thread.receive(2_000, &[0xB0, 64, 0]);
+        assert_eq!(*told.lock().unwrap(), [true, true, false, true]);
+        assert_eq!(std::iter::from_fn(|| consumer.pop()).count(), 2, "what it was told is what happened");
     }
 
     /// The events a device's messages become in the coordinator's queue.
@@ -827,7 +851,7 @@ mod tests {
         let log = seen.clone();
         let mut m = MidiInputManager::with_tap(Arc::new(move |_, _| {
             let log = log.clone();
-            Box::new(move |event, _| {
+            Box::new(move |event, _, _| {
                 log.lock().unwrap().push(*event);
                 true
             })
@@ -1020,7 +1044,7 @@ mod tests {
             let log = heard.clone();
             let mut m = MidiInputManager::with_tap(Arc::new(move |_, _| {
                 let log = log.clone();
-                Box::new(move |event, _| {
+                Box::new(move |event, _, _| {
                     log.lock().unwrap().push(*event);
                     true
                 })
@@ -1063,7 +1087,7 @@ mod tests {
             let log = heard.clone();
             let mut m = MidiInputManager::with_tap(Arc::new(move |_, _| {
                 let log = log.clone();
-                Box::new(move |event, _| {
+                Box::new(move |event, _, _| {
                     log.lock().unwrap().push(*event);
                     true
                 })

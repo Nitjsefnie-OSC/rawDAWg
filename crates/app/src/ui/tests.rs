@@ -14101,7 +14101,7 @@ fn a_device_note_that_found_no_engine_on_the_route_is_shown_and_not_played_a_fra
     h.app.live_route.set_destination(h.app.selected_channel, &crate::live_route::UiControls::default());
     assert!(!h.app.live_route.is_connected(), "audio is restarting: no engine on the route");
     let mut tap = h.app.live_route.tap("a keyboard");
-    let routed = tap(&on, time);
+    let routed = tap(&on, time, true);
     // the new engine is connected before the UI's next frame
     let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
     let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
@@ -20998,14 +20998,14 @@ fn a_typed_note_a_midi_pedal_holds_ends_with_the_pedal_after_another_channel_is_
     let (mut h, _, b) = two_synths();
     let mut device = h.app.live_route.tap("a keyboard");
     let pedal = |value| TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 64, value });
-    assert!(device(&pedal(1.0), midi_now()));
+    assert!(device(&pedal(1.0), midi_now(), true));
     h.frame(vec![]);
     h.play_blocks(40);
     h.key_event(egui::Key::Z, true, false, none);
     click_in(&mut h, b);
     h.key_event(egui::Key::Z, false, false, none);
     assert!(loudness_later(&mut h) > 0.01, "the pedal holds the note");
-    assert!(device(&pedal(0.0), midi_now()));
+    assert!(device(&pedal(0.0), midi_now(), true));
     let left = loudness_later(&mut h);
     assert!(left < 1e-3, "the note sounds on with key and pedal up: {left}");
 }
@@ -21033,7 +21033,7 @@ fn a_pedal_the_ui_played_and_one_the_device_played_lift_where_they_went_down() {
                 if by_ui {
                     h.app.midi_event(rawdawg_midi::MidiEvent { event, time, routed: false });
                 } else {
-                    assert!(device(&event, time));
+                    assert!(device(&event, time, true));
                 }
                 h.play_blocks(40);
             };
@@ -21065,7 +21065,7 @@ fn a_pedal_pressed_as_midi_learn_ends_is_lifted_when_it_comes_up() {
     h.app.sync_live_route();
     let left_to_the_ui = |device: &mut rawdawg_midi::LiveTap, event| {
         let time = midi_now();
-        assert!(!device(&event, time), "{event:?}");
+        assert!(!device(&event, time, true), "{event:?}");
         rawdawg_midi::MidiEvent { event, time, routed: false }
     };
     let knob = left_to_the_ui(&mut device, control(20, 0.7));
@@ -21074,22 +21074,22 @@ fn a_pedal_pressed_as_midi_learn_ends_is_lifted_when_it_comes_up() {
     assert!(h.app.midi_learn.is_none() && h.app.project.midi_mappings.len() == 1, "learned");
     h.app.sync_live_route();
     let on = TimedEvent::note_on(0, src, 0, 1, 60, 0.9);
-    assert!(device(&on, midi_now()));
+    assert!(device(&on, midi_now(), true));
     let up = left_to_the_ui(&mut device, control(64, 0.0));
     h.app.midi_event(down);
     h.app.midi_event(up);
     h.play_blocks(40);
-    assert!(device(&TimedEvent::note_off(0, src, 0, 1, 60), midi_now()));
+    assert!(device(&TimedEvent::note_off(0, src, 0, 1, 60), midi_now(), true));
     let left = loudness_later(&mut h);
     assert!(left < 1e-3, "the pedal is up and the key too: {left}");
     // the pedal is the device's own thread's again; the learned knob stays the UI's, and what is
     // used by its mapping is not waited for
-    assert!(device(&control(64, 1.0), midi_now()) && device(&control(64, 0.0), midi_now()));
+    assert!(device(&control(64, 1.0), midi_now(), true) && device(&control(64, 0.0), midi_now(), true));
     let knob = left_to_the_ui(&mut device, control(20, 0.6));
     h.app.midi_event(knob);
     assert!(h.app.try_apply(rawdawg_project::Command::SetMidiMappings { mappings: Vec::new() }));
     h.app.sync_live_route();
-    assert!(device(&control(20, 0.5), midi_now()), "not mapped any more, and nothing of it on its way");
+    assert!(device(&control(20, 0.5), midi_now(), true), "not mapped any more, and nothing of it on its way");
     // a message that never reached the UI (its queue was full) is not waited for once a later
     // event of the device has
     h.app.midi_learn = Some(rawdawg_project::AutomationTarget { instance_id: instance, param_id: rawdawg_synthesizer::params::MASTER_GAIN });
@@ -21099,9 +21099,50 @@ fn a_pedal_pressed_as_midi_learn_ends_is_lifted_when_it_comes_up() {
     h.app.sync_live_route();
     std::thread::sleep(std::time::Duration::from_millis(1));
     let (event, time) = (TimedEvent::note_on(0, src, 0, 2, 62, 0.5), midi_now());
-    assert!(device(&event, time));
+    assert!(device(&event, time, true));
     h.app.midi_event(rawdawg_midi::MidiEvent { event, time, routed: true });
-    assert!(device(&control(64, 0.0), midi_now()));
+    assert!(device(&control(64, 0.0), midi_now(), true));
+}
+
+#[test]
+fn a_pedal_that_comes_up_with_the_way_to_the_ui_full_is_lifted() {
+    // review of 2026-12-27: a connected device, and a window that has not drawn for a while. A
+    // mapped fader fills the queue up to one place, the pedal-down (MIDI learn waits) takes that
+    // one, MIDI learn is cancelled, and the pedal comes up before the next frame
+    let (mut h, ..) = two_synths();
+    let mut device = h.app.midi.add_test_device("20:0", "Keys");
+    let target = |param_id| rawdawg_project::AutomationTarget { instance_id: h.app.project.channels[0].instrument.id, param_id };
+    let (volume, cutoff) = (target(rawdawg_synthesizer::params::VELOCITY_SENS), target(rawdawg_synthesizer::params::MASTER_GAIN));
+    let mapping = rawdawg_project::MidiMapping { id: rawdawg_types::MappingId::new(), device: None, channel: None, cc: 7, target: volume, min: 0.0, max: 1.0, invert: false };
+    assert!(h.app.try_apply(rawdawg_project::Command::SetMidiMappings { mappings: vec![mapping] }));
+    let room = 1024;
+    for full in [false, true] {
+        h.app.midi_learn = None;
+        h.app.sync_live_route();
+        (0..room - if full { 1 } else { 2 }).for_each(|_| device.send(1_000, &[0xB0, 7, 64]));
+        h.app.midi_learn = Some(cutoff.clone());
+        h.app.sync_live_route();
+        device.send(1_000, &[0xB0, 64, 127]);
+        h.app.midi_learn = None;
+        h.app.sync_live_route();
+        device.send(1_000, &[0xB0, 64, 0]);
+        let (events, dropped) = (h.app.midi.poll(), h.app.midi.devices()[0].dropped);
+        assert_eq!((events.len(), dropped), (room, u64::from(full)), "the pedal-up found no room: {full}");
+        events.into_iter().for_each(|e| h.app.midi_event(e));
+        device.send(2_000, &[0x90, 60, 110]);
+        h.play_blocks(40);
+        device.send(3_000, &[0x80, 60, 0]);
+        let left = loudness_later(&mut h);
+        assert!(left < 1e-3, "the pedal is up and the key too (no room: {full}): {left}");
+        // and it works on
+        device.send(4_000, &[0xB0, 64, 127, 0x90, 60, 110]);
+        h.play_blocks(40);
+        device.send(5_000, &[0x80, 60, 0]);
+        assert!(loudness_later(&mut h) > 0.01, "the pedal holds the note");
+        device.send(6_000, &[0xB0, 64, 0]);
+        assert!(loudness_later(&mut h) < 1e-3);
+        h.app.midi.poll().into_iter().for_each(|e| h.app.midi_event(e));
+    }
 }
 
 #[test]
