@@ -3354,6 +3354,44 @@ fn audio_takes_are_aligned_placed_as_clips_and_recovered_after_a_crash() {
 }
 
 #[test]
+fn a_typed_export_name_is_made_valid_and_stays_in_the_folder_it_was_typed_for() {
+    // issue #265, and the review of 2026-12-26: on Windows `D:take.wav` left the project folder
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-typed-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let project = root.join("Song.rawdawg");
+    std::fs::create_dir_all(project.join("Mixes")).unwrap();
+    let mut h = Harness::new(None);
+    h.app.project_path = Some(project.clone());
+    h.app.project.name = "My: song".into();
+    let elsewhere = root.join("Else where");
+    let typed = |p: &std::path::Path| p.display().to_string();
+    let mut cases = vec![
+        ("take.wav".to_owned(), project.join("take")),
+        ("D:take.wav".to_owned(), project.join("D_take")),
+        ("d:".to_owned(), project.join("d_")),
+        ("Mix: final?.flac".to_owned(), project.join("Mix_ final_")),
+        ("Mixes/take: 2.wav".to_owned(), project.join("Mixes").join("take_ 2")),
+        // a folder gets the project's name
+        ("Mixes".to_owned(), project.join("Mixes").join("My_ song")),
+        // an absolute path keeps its folder, and only its name is changed
+        (format!("{}/a<b>.wav", typed(&elsewhere)), elsewhere.join("a_b_")),
+        ("v1.2".to_owned(), project.join("v1.2")),
+    ];
+    if cfg!(windows) {
+        cases.push(("D:Mixes\\take.wav".to_owned(), project.join("D_Mixes").join("take")));
+        cases.push(("Q:\\Mixes\\take?.wav".to_owned(), PathBuf::from("Q:\\Mixes\\take_")));
+        cases.push(("\\\\server\\share\\take?.wav".to_owned(), PathBuf::from("\\\\server\\share\\take_")));
+    }
+    for (text, stem) in cases {
+        h.app.export.path = text.clone();
+        let with = |ext: &str| PathBuf::from(format!("{}.{ext}", stem.display()));
+        assert_eq!(super::export::audio_path(&h.app), Some(with(h.app.export.format.extension())), "{text}");
+        assert_eq!(super::export::midi_path(&h.app), Some(with("mid")), "{text}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn browser_search_filters_and_favorites_sort_first_and_effects_add_to_the_selected_channel() {
     assert!(super::browser_matches("", &["anything"]));
     assert!(super::browser_matches("rev", &["Reverb", "Reverb family"]));

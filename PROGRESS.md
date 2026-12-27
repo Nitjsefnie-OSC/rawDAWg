@@ -8,6 +8,14 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### A typed export name is a valid name in the folder it was typed for (2026-12-27, IO-06, issue #265, branch `fix/typed-export-filename`, a contributor's, from `main` at `9626518`)
+
+- Fixed by the contributor: a name typed in the Export dialog keeps its folder and has the characters Windows refuses replaced, as names made from the project already did.
+- Review of 2026-12-26 (one finding, confirmed from the path rules, fixed): on Windows `D:take.wav` is relative, yet joined to the project folder it replaces it, so the export went to the folder drive D was last used in, with the colon gone from the name that was checked. A path is on another drive only when a slash follows the drive; `D:take` is a name (`typed_path`).
+- Tests: `a_typed_export_name_is_made_valid_and_stays_in_the_folder_it_was_typed_for` through `audio_path` and `midi_path` (three more cases on Windows), `a_drive_without_a_slash_is_part_of_a_name_on_windows` (the Windows rule, on every system). Four mutations, all caught on Ubuntu.
+- Not run: the Windows cases of the first test (they compile; CI on Windows runs them).
+- Commands (Ubuntu 22.04 on WSL2, 2026-12-27, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1529 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`).
+
 ### Velocity of each MIDI input device (2026-12-22, IO-01, IO-03, issue #94, branch `feat/midi-input-velocity` from `main` at `92ee1c5`, ADR 0023, plan `docs/plans/midi-input-velocity.md`)
 
 - Done: in Settings › MIDI input each enabled device has a velocity multiplier (0.25×–4.00×), an optional fixed velocity, a monitor of its last note (`40 → 80`) and Reset. The device's thread adjusts a note-on once, after the parser and before the route and the display (`DeviceThread::receive`, `VelocityCell`: one atomic word, no reconnection), so native instruments, hosted plugins and takes get the same note. Kept in the preferences (`midi_velocity`) by the device's name without its ALSA address.
