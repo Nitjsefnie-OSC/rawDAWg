@@ -16,6 +16,12 @@
 //! cancelled on the same queue (a reserved slot): everything of that device sent before the
 //! drop is released, and its events resume after the cancellation. Ending a device (disable,
 //! unplug) is a cancellation on the same queue too, sent after its thread has stopped.
+//!
+//! **Controllers left to the UI.** The UI maps some controllers, and all of them while MIDI learn
+//! waits; one it did not use after all comes back to the route ([`LiveRoute::deliver_kept`]). Until
+//! the UI has dealt with it, the device's next messages of that controller go the same way, also
+//! when the device's thread could send them itself again: a pedal-up never overtakes the
+//! pedal-down before it.
 
 use rawdawg_audio_engine::LiveInputSender;
 use rawdawg_audio_engine::timing::{JitterBuffer, place_event};
@@ -92,6 +98,28 @@ impl UiControls {
     }
 }
 
+/// Messages of one controller of a device that were left to the UI, which has not dealt with
+/// them yet.
+struct WithUi {
+    source: EventSource,
+    midi_channel: u8,
+    controller: u8,
+    count: usize,
+    /// When the last of them arrived.
+    arrival_us: u64,
+}
+
+/// Which controller a message of `cc` must keep its order with: its own, for a late message would
+/// undo the one after it, and the sustain pedal (CC 64) for Reset All Controllers (CC 121), which
+/// lifts it. `None` for the other channel mode messages: they end notes, which never wait for the UI.
+fn ordered_with(cc: u8) -> Option<u8> {
+    match cc {
+        64 | 121 => Some(64),
+        120.. => None,
+        _ => Some(cc),
+    }
+}
+
 #[derive(Default)]
 struct RouteState {
     /// The running engine's live input and its sample rate.
@@ -110,6 +138,10 @@ struct RouteState {
     /// the pedal holds there would sound on. Bounded ([`MAX_PEDALS`]); a pedal beyond it lifts on the
     /// selected channel only.
     pedals: Vec<(EventSource, u8, ChannelId)>,
+    /// Controllers on their way through the UI.
+    with_ui: Vec<WithUi>,
+    /// The stream frame of each source's last event, whichever thread placed it.
+    last_frames: Vec<(EventSource, LastFrame)>,
     /// Sources that lost an event to a full queue and were cancelled for it: until one of
     /// their events fits again, the rest are dropped without another cancellation (one per
     /// overflow, so a noisy device cannot use up the reserve).
@@ -123,27 +155,39 @@ struct RouteState {
     generation: u64,
 }
 
-/// What a device's thread keeps to place its events: its clock mapped onto the process clock,
-/// its jitter buffer, and the stream frame of its last event.
+/// What a thread keeps to place a device's events: the device's clock mapped onto the process clock,
+/// and its jitter buffer.
 #[derive(Default)]
 pub struct SourceTiming {
     /// The device's name, for the controllers the UI maps by device.
     device: Option<String>,
     clock: MidiClock,
     jitter: JitterBuffer,
-    /// The engine generation `jitter` and `last_frame` were measured on.
+    /// The engine generation `jitter` was measured on.
     generation: u64,
-    last_frame: Option<u64>,
 }
 
-impl SourceTiming {
+/// The stream frame of a source's last event.
+#[derive(Clone, Copy, Default)]
+struct LastFrame(Option<u64>);
+
+impl LastFrame {
+    /// `source`'s, made when it has none yet.
+    fn of(frames: &mut Vec<(EventSource, Self)>, source: EventSource) -> &mut Self {
+        let i = frames.iter().position(|(s, _)| *s == source).unwrap_or_else(|| {
+            frames.push((source, Self::default()));
+            frames.len() - 1
+        });
+        &mut frames[i].1
+    }
+
     /// The frame for an event placed at `placed`: never before the source's previous event and
     /// never on its frame. Events of one frame are sorted by kind (releases first), so a note-on
     /// and its note-off on one frame (two messages of one USB packet carry the same timestamp)
     /// would leave the note stuck; one frame later (21 µs at 48 kHz) keeps the source's order.
     fn after_last(&mut self, placed: u64) -> u64 {
-        let frame = self.last_frame.map_or(placed, |last| placed.max(last + 1));
-        self.last_frame = Some(frame);
+        let frame = self.0.map_or(placed, |last| placed.max(last + 1));
+        self.0 = Some(frame);
         frame
     }
 }
@@ -174,6 +218,7 @@ impl LiveRoute {
         st.owed.clear();
         st.sounding.clear();
         st.pedals.clear();
+        st.last_frames.clear();
     }
 
     /// End a device that was disabled or unplugged (call it once its thread has stopped),
@@ -185,6 +230,8 @@ impl LiveRoute {
     pub fn end_source(&self, source: EventSource, releases: &[TimedEvent]) -> bool {
         let mut st = self.lock();
         let selected = st.channel;
+        // nothing of it comes through the UI any more
+        st.with_ui.retain(|w| w.source != source);
         let RouteState { target, overflowed, owed, sounding, .. } = &mut *st;
         let Some((sender, _)) = target.as_mut() else { return false };
         Self::queue_owed(sender, owed);
@@ -276,17 +323,27 @@ impl LiveRoute {
     /// event was left to the UI at first, which played it a frame later: by then a restarted
     /// engine could be connected and have the key's note-off directly, and the note-on played
     /// behind it sounded for good (independent review of 6180048666). `false` leaves the event
-    /// to the UI thread, only where the UI is the right place: a controller the UI handles, or
-    /// an event rawDAWg made itself (untimed).
+    /// to the UI thread, only where the UI is the right place: a controller the UI handles, one
+    /// behind a message of that controller which the UI still has, or an event rawDAWg made
+    /// itself (untimed).
     pub fn deliver(&self, timing: &mut SourceTiming, event: &TimedEvent, time: MidiTime) -> bool {
         if time.is_untimed() {
             return false;
         }
         let mut st = self.lock();
-        if let EventKind::Control { cc, .. } = event.kind
-            && st.ui_controls.takes(timing.device.as_deref(), event.channel, cc)
-        {
-            return false;
+        if let EventKind::Control { cc, .. } = event.kind {
+            let ordered = ordered_with(cc);
+            let waiting = st.with_ui.iter_mut().find(|w| (w.source, w.midi_channel, Some(w.controller)) == (event.source, event.channel, ordered));
+            if let Some(w) = waiting {
+                (w.count, w.arrival_us) = (w.count + 1, time.arrival_us);
+                return false;
+            }
+            if st.ui_controls.takes(timing.device.as_deref(), event.channel, cc) {
+                if let Some(controller) = ordered {
+                    st.with_ui.push(WithUi { source: event.source, midi_channel: event.channel, controller, count: 1, arrival_us: time.arrival_us });
+                }
+                return false;
+            }
         }
         Self::place(&mut st, timing, event, time);
         true
@@ -297,14 +354,43 @@ impl LiveRoute {
     /// thread would have sent it. So the route knows of every pedal it sent down, whichever
     /// thread saw it, and lifts it there (issue #49). `timing` is the UI's own for that device.
     pub fn deliver_kept(&self, timing: &mut SourceTiming, event: &TimedEvent, time: MidiTime) {
-        Self::place(&mut self.lock(), timing, event, time);
+        let mut st = self.lock();
+        Self::place(&mut st, timing, event, time);
+        // (under the same lock: the device's thread sends its next one itself only behind this)
+        Self::back_from_ui(&mut st, event, time);
+    }
+
+    /// The UI used a controller [`Self::deliver`] left to it (a mapping, MIDI learn): nothing of
+    /// that message comes back to the route.
+    pub fn used_by_ui(&self, event: &TimedEvent, time: MidiTime) {
+        Self::back_from_ui(&mut self.lock(), event, time);
+    }
+
+    /// The UI has seen `event`, sent by the route itself, on the queue that brings it everything
+    /// of the device in order: what the device left to it before that and has not arrived was lost
+    /// (that queue was full), and is not waited for.
+    pub fn seen_by_ui(&self, event: &TimedEvent, time: MidiTime) {
+        self.lock().with_ui.retain(|w| w.source != event.source || w.arrival_us >= time.arrival_us);
+    }
+
+    fn back_from_ui(st: &mut RouteState, event: &TimedEvent, time: MidiTime) {
+        let EventKind::Control { cc, .. } = event.kind else { return };
+        st.with_ui.retain_mut(|w| {
+            if w.source != event.source {
+                return true;
+            }
+            if (w.midi_channel, Some(w.controller)) == (event.channel, ordered_with(cc)) {
+                w.count = w.count.saturating_sub(1);
+            }
+            w.count > 0 && w.arrival_us >= time.arrival_us
+        });
     }
 
     /// Place `event` on the audio stream and queue it, on the selected channel or where its note
     /// or pedal went down. Nothing without an engine or a selected channel.
     fn place(st: &mut RouteState, timing: &mut SourceTiming, event: &TimedEvent, time: MidiTime) {
         let Some(selected) = st.channel else { return };
-        let RouteState { target, overflowed, owed, generation, sounding, pedals, .. } = st;
+        let RouteState { target, overflowed, owed, generation, sounding, pedals, last_frames, .. } = st;
         let Some((sender, sample_rate)) = target.as_mut() else { return };
         let source = event.source;
         // a cancellation owed to this source comes first; until it is queued its events wait
@@ -318,8 +404,9 @@ impl LiveRoute {
             // this device last played into another engine: its frames meant that stream
             timing.generation = *generation;
             timing.jitter = JitterBuffer::default();
-            timing.last_frame = None;
         }
+        // one order for the source, also while some of its events come through the UI
+        let last = LastFrame::of(last_frames, source);
         // no stamp (the engine has not rendered yet, or a reader kept meeting the writer): as
         // soon as possible, which the engine counts as late if its block has passed
         let placed = match sender.status().block_stamp() {
@@ -352,7 +439,7 @@ impl LiveRoute {
                 let s = sounding.swap_remove(i);
                 if s.channel != selected {
                     let off = TimedEvent::new(0, source, s.midi_channel, EventKind::NoteOff { note_id: s.note_id, pitch: s.pitch });
-                    if !sender.send_event(s.channel, off, timing.after_last(placed)) {
+                    if !sender.send_event(s.channel, off, last.after_last(placed)) {
                         Self::overflow(sender, overflowed, owed, sounding, source);
                         return;
                     }
@@ -380,7 +467,7 @@ impl LiveRoute {
                     // there the pedal only: a CC 121 would also reset the bend, mod wheel and
                     // pressure of everything that channel plays on that MIDI channel
                     let up = TimedEvent { kind: EventKind::Control { cc: 64, value: 0.0 }, ..*event };
-                    if rack != selected && !sender.send_event(rack, up, timing.after_last(placed)) {
+                    if rack != selected && !sender.send_event(rack, up, last.after_last(placed)) {
                         Self::overflow(sender, overflowed, owed, sounding, source);
                         return;
                     }
@@ -388,7 +475,7 @@ impl LiveRoute {
             }
             _ => {}
         }
-        let stream_frame = timing.after_last(placed);
+        let stream_frame = last.after_last(placed);
         if sender.send_event(channel, *event, stream_frame) {
             overflowed.retain(|s| *s != source);
             if let EventKind::NoteOn { note_id, pitch, .. } = event.kind {
@@ -704,8 +791,8 @@ mod tests {
         assert!(tap(&TimedEvent::note_off(0, src, 0, 1, 60), t));
         render(&mut engine, 4000);
         assert!(render(&mut engine, 20) < 1e-3, "the release was sorted before its note and the note stuck");
-        let mut timing = SourceTiming::default();
-        assert_eq!([100, 100, 90, 300].map(|f| timing.after_last(f)), [100, 101, 102, 300], "one source's frames only move forward");
+        let mut last = LastFrame::default();
+        assert_eq!([100, 100, 90, 300].map(|f| last.after_last(f)), [100, 101, 102, 300], "one source's frames only move forward");
     }
 
     #[test]
@@ -841,6 +928,120 @@ mod tests {
             assert!(route.lock().pedals.is_empty());
             assert_eq!(handle.status.dropped_events.get(), 0);
         }
+    }
+
+    /// The recorder's events of a controller: its number and value (0–127), in the order played.
+    fn played_controls(handle: &mut rawdawg_audio_engine::EngineHandle) -> Vec<(u8, u8)> {
+        std::iter::from_fn(|| handle.poll_recorded())
+            .filter_map(|r| match r.event.kind {
+                EventKind::Control { cc, value } => Some((cc, (value * 127.0).round() as u8)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_pedal_up_never_overtakes_the_pedal_down_that_the_ui_still_has() {
+        use rawdawg_audio_engine::EngineCommand;
+        // review of 2026-12-26: MIDI learn ends while the pedal-down is on its way through the UI.
+        // The route is told so before the UI comes to the pedal, and the pedal-up went to the
+        // engine directly: the down behind it held the notes for good
+        let src = EventSource::MidiDevice(0);
+        let control = |ch, cc, value| TimedEvent::new(0, src, ch, EventKind::Control { cc, value });
+        let learning = UiControls { learn: true, mapped: Vec::new() };
+        for lift in [control(0, 64, 0.0), control(0, 121, 0.0)] {
+            let (mut engine, mut handle, route, channel) = rig();
+            handle.send(EngineCommand::SetRecording(true)).unwrap();
+            handle.send(EngineCommand::Play).unwrap();
+            render(&mut engine, 1);
+            let mut tap = route.tap("microKEY2");
+            let mut ui = SourceTiming::default();
+            route.set_destination(Some(channel), &learning);
+            let (down, pressed) = (control(0, 64, 1.0), now());
+            assert!(!tap(&down, pressed), "every controller is the UI's while MIDI learn waits");
+            assert!(!tap(&control(0, 123, 0.0), pressed));
+            route.set_destination(Some(channel), &UiControls::default());
+            let lifted = now();
+            assert!(!tap(&lift, lifted), "behind the pedal-down, which the UI has");
+            // other controllers, another MIDI channel's pedal and notes do not wait
+            assert!(tap(&control(0, 1, 0.5), now()));
+            assert!(tap(&control(1, 64, 0.0), now()));
+            assert!(tap(&control(0, 123, 0.0), now()));
+            assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 60, 0.9), now()));
+            assert!(tap(&TimedEvent::note_off(0, src, 0, 1, 60), now()));
+            route.deliver_kept(&mut ui, &down, pressed);
+            assert!(!route.lock().pedals.is_empty(), "down");
+            let again = now();
+            assert!(!tap(&down, again), "the pedal-up is still with the UI");
+            route.deliver_kept(&mut ui, &lift, lifted);
+            route.deliver_kept(&mut ui, &down, again);
+            assert!(route.lock().with_ui.is_empty());
+            assert!(tap(&lift, now()), "nothing of the pedal is with the UI: the device's own thread again");
+            render(&mut engine, 40);
+            let cc = if let EventKind::Control { cc, .. } = lift.kind { cc } else { 0 };
+            let pedal: Vec<_> = played_controls(&mut handle).into_iter().filter(|c| *c == (64, 127) || *c == (cc, 0)).collect();
+            assert_eq!(pedal.iter().skip_while(|c| **c == (64, 0)).copied().collect::<Vec<_>>(), [(64, 127), (cc, 0), (64, 127), (cc, 0)]);
+            render(&mut engine, 4000);
+            assert!(render(&mut engine, 20) < 1e-3, "the pedal is up");
+        }
+    }
+
+    #[test]
+    fn what_the_ui_placed_late_is_not_overtaken_by_the_devices_next_event() {
+        use rawdawg_audio_engine::EngineCommand;
+        // each thread has its own idea of how late the device's events are: the UI's, which gets
+        // them a frame later, is larger, and put the pedal-down behind the pedal-up sent after it
+        let (mut engine, mut handle, route, channel) = rig();
+        handle.send(EngineCommand::SetRecording(true)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render(&mut engine, 1);
+        route.set_destination(Some(channel), &UiControls::default());
+        let src = EventSource::MidiDevice(0);
+        let control = |cc, value| TimedEvent::new(0, src, 0, EventKind::Control { cc, value });
+        let mut tap = route.tap("microKEY2");
+        let mut ui = SourceTiming::default();
+        let ago = |ms: u64| {
+            let t = now().arrival_us - ms * 1000;
+            MidiTime { device_us: t, arrival_us: t }
+        };
+        route.deliver_kept(&mut ui, &control(1, 0.5), ago(60));
+        route.deliver_kept(&mut ui, &control(64, 1.0), ago(0));
+        assert!(tap(&control(64, 0.0), ago(0)));
+        render(&mut engine, 40);
+        assert_eq!(played_controls(&mut handle), [(1, 64), (64, 127), (64, 0)]);
+    }
+
+    #[test]
+    fn a_controller_message_lost_on_its_way_to_the_ui_is_not_waited_for() {
+        let (mut engine, _handle, route, channel) = rig();
+        render(&mut engine, 1);
+        let mut tap = route.tap("microKEY2");
+        let (src, other) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+        let at = |us| MidiTime { device_us: us, arrival_us: us };
+        let pedal = |source, value| TimedEvent::new(0, source, 0, EventKind::Control { cc: 64, value });
+        let note = TimedEvent::note_on(0, src, 0, 1, 60, 0.9);
+        let now = now().arrival_us;
+        let lose = |route: &LiveRoute, tap: &mut LiveTap| {
+            route.set_destination(Some(channel), &UiControls { learn: true, mapped: Vec::new() });
+            assert!(!tap(&pedal(src, 1.0), at(now)));
+            assert!(!tap(&pedal(other, 1.0), at(now)));
+            route.set_destination(Some(channel), &UiControls::default());
+        };
+        // an event of the same moment may be the one before it; a later one is not
+        lose(&route, &mut tap);
+        route.seen_by_ui(&note, at(now));
+        assert_eq!(route.lock().with_ui.len(), 2);
+        route.seen_by_ui(&note, at(now + 1));
+        assert_eq!(route.lock().with_ui.iter().map(|w| w.source).collect::<Vec<_>>(), [other], "only that device's");
+        assert!(tap(&pedal(src, 0.0), at(now + 2)));
+        // the same when the next thing the UI gets is a controller it was left, or used
+        lose(&route, &mut tap);
+        route.used_by_ui(&TimedEvent::new(0, src, 0, EventKind::Control { cc: 7, value: 0.0 }), at(now + 1));
+        assert_eq!(route.lock().with_ui.iter().map(|w| w.source).collect::<Vec<_>>(), [other]);
+        // and when the device ended
+        lose(&route, &mut tap);
+        assert!(route.end_source(src, &[]));
+        assert_eq!(route.lock().with_ui.iter().map(|w| w.source).collect::<Vec<_>>(), [other]);
     }
 
     #[test]

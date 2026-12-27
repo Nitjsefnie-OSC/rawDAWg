@@ -1912,6 +1912,7 @@ impl App {
             #[cfg(test)]
             self.live_log.push(input.event);
             self.held_notes.track(&input.event);
+            self.live_route.seen_by_ui(&input.event, input.time);
             return;
         }
         // an unplugged device's releases (rawDAWg makes them, untimed: a note-off for each key
@@ -1930,6 +1931,7 @@ impl App {
             return;
         }
         if self.handle_midi_control(&input.event) {
+            self.live_route.used_by_ui(&input.event, input.time);
             return;
         }
         self.play_kept_control(input.event, input.time);

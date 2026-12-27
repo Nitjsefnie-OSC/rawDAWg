@@ -21051,6 +21051,60 @@ fn a_pedal_the_ui_played_and_one_the_device_played_lift_where_they_went_down() {
 }
 
 #[test]
+fn a_pedal_pressed_as_midi_learn_ends_is_lifted_when_it_comes_up() {
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // review of 2026-12-26: the pedal goes down while MIDI learn waits and is left to the UI; the
+    // knob before it is learned; the UI's next frame tells the route, and the pedal comes up
+    // before that frame has come to the pedal-down
+    let src = EventSource::MidiDevice(0);
+    let control = |cc, value| TimedEvent::new(0, src, 0, EventKind::Control { cc, value });
+    let (mut h, ..) = two_synths();
+    let mut device = h.app.live_route.tap("a keyboard");
+    let instance = h.app.project.channels[0].instrument.id;
+    h.app.midi_learn = Some(rawdawg_project::AutomationTarget { instance_id: instance, param_id: rawdawg_synthesizer::params::MASTER_GAIN });
+    h.app.sync_live_route();
+    let left_to_the_ui = |device: &mut rawdawg_midi::LiveTap, event| {
+        let time = midi_now();
+        assert!(!device(&event, time), "{event:?}");
+        rawdawg_midi::MidiEvent { event, time, routed: false }
+    };
+    let knob = left_to_the_ui(&mut device, control(20, 0.7));
+    let down = left_to_the_ui(&mut device, control(64, 1.0));
+    h.app.midi_event(knob);
+    assert!(h.app.midi_learn.is_none() && h.app.project.midi_mappings.len() == 1, "learned");
+    h.app.sync_live_route();
+    let on = TimedEvent::note_on(0, src, 0, 1, 60, 0.9);
+    assert!(device(&on, midi_now()));
+    let up = left_to_the_ui(&mut device, control(64, 0.0));
+    h.app.midi_event(down);
+    h.app.midi_event(up);
+    h.play_blocks(40);
+    assert!(device(&TimedEvent::note_off(0, src, 0, 1, 60), midi_now()));
+    let left = loudness_later(&mut h);
+    assert!(left < 1e-3, "the pedal is up and the key too: {left}");
+    // the pedal is the device's own thread's again; the learned knob stays the UI's, and what is
+    // used by its mapping is not waited for
+    assert!(device(&control(64, 1.0), midi_now()) && device(&control(64, 0.0), midi_now()));
+    let knob = left_to_the_ui(&mut device, control(20, 0.6));
+    h.app.midi_event(knob);
+    assert!(h.app.try_apply(rawdawg_project::Command::SetMidiMappings { mappings: Vec::new() }));
+    h.app.sync_live_route();
+    assert!(device(&control(20, 0.5), midi_now()), "not mapped any more, and nothing of it on its way");
+    // a message that never reached the UI (its queue was full) is not waited for once a later
+    // event of the device has
+    h.app.midi_learn = Some(rawdawg_project::AutomationTarget { instance_id: instance, param_id: rawdawg_synthesizer::params::MASTER_GAIN });
+    h.app.sync_live_route();
+    let _lost = left_to_the_ui(&mut device, control(64, 1.0));
+    h.app.midi_learn = None;
+    h.app.sync_live_route();
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    let (event, time) = (TimedEvent::note_on(0, src, 0, 2, 62, 0.5), midi_now());
+    assert!(device(&event, time));
+    h.app.midi_event(rawdawg_midi::MidiEvent { event, time, routed: true });
+    assert!(device(&control(64, 0.0), midi_now()));
+}
+
+#[test]
 fn an_on_screen_piano_note_ends_when_the_button_is_let_go_whatever_is_selected_or_shown() {
     let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     // the piano hidden with the button down (F6 shows the piano roll), and shown again or not;

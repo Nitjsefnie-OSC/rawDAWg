@@ -33,6 +33,13 @@ Changes: the last three rows. Untouched: the engine, the note stage, the project
 3. A controller the UI kept and did not use goes to the engine through the live route
    (`LiveRoute::deliver_kept`), not through the command queue: one memory of where a pedal went
    down, whichever thread saw it.
+4. A controller has one way at a time (review of 2026-12-26). While the UI still has a message of
+   it, the device's next messages of that controller follow it through the UI, also once the route
+   could send them itself (`RouteState::with_ui`; CC 121 counts as the pedal's). The UI says when it
+   has used a message or sent it back, under the lock the device's thread decides with. A message
+   lost on the way (the queue to the UI was full) is given up at the device's next event there.
+5. Both ways share one order of stream frames per device (`RouteState::last_frames`): what the UI
+   places late is not overtaken by what the device's thread places after it.
 
 ## Invariants
 
@@ -40,18 +47,23 @@ Changes: the last three rows. Untouched: the engine, the note stage, the project
 - A sustain pedal pressed on a channel is lifted there, whichever thread saw the press and the lift.
 - A key pressed after the switch plays the newly selected channel; a key still held does not move.
 - Each key press gets one release.
+- Two messages of one controller of a device reach the engine in the order the device sent them,
+  whichever way each went.
 
 ## Failure model
 
 The channel selected with a key or pedal down (by the rack, a new channel, a duplicate); the channel
 deleted with a key down (its release finds no channel and is ignored); focus lost, typing keys
-switched off or audio restarted with a key down; the piano hidden with the button down.
+switched off or audio restarted with a key down; the piano hidden with the button down; MIDI learn
+ending, or a mapping removed, while a pedal message is on its way through the UI; that message lost.
 
 ## Accepted limitations
 
 - Pitch bend, mod wheel, pressure and other controllers go to the channel selected when they arrive.
   A wheel held off centre while **IN** changes leaves the first channel bent until the wheel moves
   there again. Whether a wheel should follow its notes or the selection is a product decision.
+- Notes do not wait for a controller that is on its way through the UI (a frame): a pedal pressed
+  while MIDI learn waits holds the notes let go after the UI has sent it on.
 - MIDI learn takes the next controller, whatever it is: a pedal lifted while learn waits is learned,
   not played, so the pedal stays down where it was (as before).
 
@@ -66,11 +78,20 @@ of 0.08 to 0.09, more than 8 s after its key or pedal was up).
 | `a_typed_note_ends_when_its_key_is_let_go_after_another_channel_is_selected` | a key let go after the rack's **IN** was clicked on another channel; a key pressed after it, which plays the new channel; focus lost; the channel deleted with the key down, then Undo |
 | `a_typed_note_a_midi_pedal_holds_ends_with_the_pedal_after_another_channel_is_selected` | a typed note held by a MIDI pedal |
 | `a_pedal_the_ui_played_and_one_the_device_played_lift_where_they_went_down` | the pedal pressed and lifted through the UI and the device's thread, all four ways |
+| `a_pedal_pressed_as_midi_learn_ends_is_lifted_when_it_comes_up` | a pedal down left to the UI, learn ended, the pedal up before the UI came to the down; a mapping removed; a message lost |
+| `live_route.rs`: `a_pedal_up_never_overtakes_the_pedal_down_that_the_ui_still_has` | the same on the route, with CC 64 and CC 121; what does not wait |
+| `live_route.rs`: `what_the_ui_placed_late_is_not_overtaken_by_the_devices_next_event` | one order of frames |
+| `live_route.rs`: `a_controller_message_lost_on_its_way_to_the_ui_is_not_waited_for` | the queue to the UI full; the device ended |
 | `an_on_screen_piano_note_ends_when_the_button_is_let_go_whatever_is_selected_or_shown` | the piano hidden or not, another channel selected or not |
 
 Mutations, each alone, all caught: a typed key's release to the selected channel; the piano's
 release to the selected channel; a press always playing the first channel; focus loss forgetting the
 keys without a release; no sweep for a hidden piano; a kept controller sent by command; the route
 not lifting a pedal on other channels.
+
+For the review of 2026-12-26, 14 more, all caught: no waiting; CC 121 not counted as the pedal's;
+other mode messages, controllers or MIDI channels waiting too; two messages counted as one; a message
+sent back, used, lost, or left by an ended device waited for on; frames of its own for each way, or
+kept over to the next engine.
 
 Not run: a real keyboard and pedal (MIDI-01), a desktop (GUI-01).

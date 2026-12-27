@@ -211,7 +211,10 @@ finding can be judged against it.
   the on-screen piano is remembered with the channel it was pressed on (`App::press_key`,
   `release_key`). A sustain pedal is lifted on every channel it went down on, whichever thread saw
   the press and the lift: a controller the UI kept (MIDI learn, a mapping) and did not use goes
-  back to the route (`LiveRoute::deliver_kept`) instead of the command queue.
+  back to the route (`LiveRoute::deliver_kept`) instead of the command queue. Until the UI has
+  dealt with it, the device's next messages of that controller go through the UI too, and both
+  ways share one order of stream frames, so a pedal-up never overtakes its pedal-down (review of
+  2026-12-26).
 - *Ending a device releases its notes*, in rawDAWg's instruments and in hosted plugins.
   Disabling and unplugging queue a note-off for each note the device holds, on the MIDI
   channel it was played on, before the device's cancellation, so a plugin gets the same
@@ -242,7 +245,8 @@ finding can be judged against it.
   and the rest go to the channel selected when they arrive. A wheel held off centre while **IN**
   changes leaves the first channel bent until the wheel moves there again.
 - *MIDI learn takes the next controller, whatever it is*: a pedal lifted while learn waits is
-  learned, not played, and stays down where it was.
+  learned, not played, and stays down where it was. A pedal pressed while it waits reaches the
+  engine a UI frame late: notes let go within that frame are not held.
 - *Transport notes across a plan swap* follow the plan's channel index, not the instrument
   (as before this change; issue #48). This also covers the transport releases kept for the
   next block.
