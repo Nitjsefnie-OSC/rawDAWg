@@ -15,6 +15,8 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - Tests: `a_typed_export_name_is_made_valid_and_stays_in_the_folder_it_was_typed_for` through `audio_path` and `midi_path` (three more cases on Windows), `a_drive_without_a_slash_is_part_of_a_name_on_windows` (the Windows rule, on every system). Four mutations, all caught on Ubuntu.
 - Not run: the Windows cases of the first test (they compile; CI on Windows runs them).
 - Commands (Ubuntu 22.04 on WSL2, 2026-12-27, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1529 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`).
+- Review of 2026-12-27 on `1fc033f` (one finding, confirmed from the Windows naming rules, fixed): a name Windows takes for a device (`NUL.wav`, `aux.mix.mid`) was kept. The project window's check is shared now (`names_a_device`, with `COM¹` to `LPT³`), and an export's name gets an underscore: `NUL_.wav`, `aux_.mix.mid`. Tests extended: the file name rules, the project names, and both export paths; 3 mutations, all caught.
+- Commands after it, with `main` at `afb9c1d` merged in (Ubuntu 22.04 on WSL2, 2026-12-27, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1,532 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`).
 
 ### Three crashes (2026-12-25, CORE-04, IO-05, issues #205, #206, #176, branch `fix/crashes` from `main` at `9626518`)
 

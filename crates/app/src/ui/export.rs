@@ -112,10 +112,15 @@ pub(crate) fn options_for(app: &App, st: &ExportState) -> OfflineOptions {
 }
 
 /// A name that is a valid file name on Windows and Ubuntu (no `<>:"/\|?*`, control characters
-/// or trailing dots and spaces).
+/// or trailing dots and spaces), and no device's on Windows, whatever extension follows it
+/// (`NUL` → `NUL_`, `aux.mix` → `aux_.mix`).
 pub(crate) fn safe_file_name(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_control() || super::file_browser::FORBIDDEN_IN_NAMES.contains(c) { '_' } else { c }).collect();
-    let s = s.trim_end_matches(['.', ' ']).trim().to_owned();
+    let mut s = s.trim_end_matches(['.', ' ']).trim().to_owned();
+    if super::file_browser::names_a_device(&s) {
+        let base = s.split('.').next().unwrap_or(&s).trim_end().len();
+        s.insert(base, '_');
+    }
     if s.is_empty() { "export".to_owned() } else { s }
 }
 
@@ -546,6 +551,12 @@ mod tests {
         assert_eq!(safe_file_name("a/b\\c<d>e|f*g\"h"), "a_b_c_d_e_f_g_h");
         assert_eq!(safe_file_name("trailing. . "), "trailing");
         assert_eq!(safe_file_name("..."), "export");
+        for (name, safe) in
+            [("NUL", "NUL_"), ("aux.mix", "aux_.mix"), ("Com1 .take.2", "Com1_ .take.2"), (" con. ", "con_"), ("LPT³", "LPT³_"), ("nullify", "nullify"), ("my.nul", "my.nul")]
+        {
+            assert_eq!(safe_file_name(name), safe, "{name}");
+            assert!(!super::super::file_browser::names_a_device(&format!("{safe}.wav")), "{name}");
+        }
         let typed_path = PathBuf::from("exports").join("Mix: final?");
         assert_eq!(sanitize_target_stem(typed_path), PathBuf::from("exports").join("Mix_ final_"));
         assert!(is_stem_file(std::path::Path::new("/x/06-Bass.wav")));

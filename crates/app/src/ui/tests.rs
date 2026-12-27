@@ -10472,6 +10472,11 @@ fn export_replaces_only_what_it_named_and_its_path_follows_the_project() {
     assert_eq!(super::export::audio_path(&h.app).unwrap(), root.join("Mix_ final_.wav"));
     h.app.export.path = root.join("Song v1.2").display().to_string();
     assert_eq!(super::export::midi_path(&h.app).unwrap(), root.join("Song v1.2.mid"), "a dot in the name stays");
+    // Windows would write these to a device, whatever the folder and the extension
+    for (typed, audio, midi) in [("NUL.wav", "NUL_.wav", "NUL_.mid"), ("aux.mix.mid", "aux_.mix.wav", "aux_.mix.mid"), ("Mixes/com1", "Mixes/com1_.wav", "Mixes/com1_.mid")] {
+        h.app.export.path = typed.into();
+        assert_eq!((super::export::audio_path(&h.app).unwrap(), super::export::midi_path(&h.app).unwrap()), (root.join(audio), root.join(midi)), "{typed}");
+    }
     // a never-saved project's typed path does not follow File › New
     h.app.project_path = None;
     h.app.export.path = "/somewhere/mix".into();
