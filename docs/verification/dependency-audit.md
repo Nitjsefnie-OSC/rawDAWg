@@ -5,6 +5,26 @@ Policy: `deny.toml`. CI runs the same check on every push (`.github/workflows/ci
 license list (`THIRD-PARTY-LICENSES.txt`) and a CycloneDX SBOM (`sbom.cdx.json`), both generated
 from `Cargo.lock` by `cargo xtask package`.
 
+## Run of 2026-12-27 (branch `fix/zbus-advisory`)
+
+CI's "Dependency audit" failed on `main` at `afb9c1d` (run 52166698512) and on the open pull
+requests that ran after it: RUSTSEC-2026-0724 (dated 2026-12-26, CVSS 3.1 `AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:H`)
+flags `zbus` 5.19.0. It is a **vulnerability**, unlike the three exceptions before it: a D-Bus
+message with an unknown header field makes the receiver stop reading from the bus.
+
+- **Exposure:** Linux only, and only through eframe 0.37's accessibility bridge
+  (`accesskit_unix` 0.24.1); nothing else in `Cargo.lock` uses `zbus`. By the advisory, a local
+  program can cut the bridge off, so a screen reader would lose rawDAWg until it is restarted. Not
+  reproduced here.
+- **No upgrade:** the fix is in `zbus` 6.9.0 and later. The newest `accesskit_unix` (0.24.2) still
+  requires `zbus` `^5.19`.
+- **Decision:** the owner accepted it as a documented exception in `deny.toml` on 2026-12-27.
+  Remove it when eframe's accesskit moves to `zbus` 6.
+
+`cargo deny check licenses advisories bans sources` (0.20.2, current advisory database) exited 1
+before the exception, with this advisory as the only error, and 0 with it: advisories ok, bans ok,
+licenses ok, sources ok.
+
 ## Run of 2026-12-23 (PR #99, branch `feat/midi-input-velocity`, ADR 0023)
 
 `cargo deny --all-features check licenses advisories bans sources` exited 0. `alsa` 0.11.0
@@ -104,7 +124,8 @@ Notes:
   RUSTSEC-2026-0370, -0371 and -0372. They flag `zvariant`, `zbus_names` and `zvariant_derive`
   as *unmaintained*, not vulnerable; the crates were merged into zbus 6. They come in only on Linux,
   through eframe 0.37's accessibility bridge (`accesskit_unix`). Revisit on the next eframe update.
-  No vulnerability advisory matches.
+  No vulnerability advisory matched in this run (one does since 2026-12-26, see the run of
+  2026-12-27).
 - **Bans.** JUCE, webview stacks (wry, tauri, webview2-com) and `openssl-sys` are banned
   (PLAT-05/06). None is present.
 - **Sources.** Only crates.io; no git dependencies.
