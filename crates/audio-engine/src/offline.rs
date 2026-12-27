@@ -300,9 +300,9 @@ pub fn export_project(project: &Project, opts: &OfflineOptions, format: ExportFo
 /// channels that share sends or sidechains need not sum to the master (documented).
 pub fn export_stems(project: &Project, opts: &OfflineOptions, format: ExportFormat, dir: &Path, on_step: OnStep<'_>) -> Result<(Vec<StemFile>, RenderStats), RenderError> {
     let mut stems: StemBuffers = Vec::new();
+    let files = stem_files(project, format, dir);
     let (_, _, stats) = render_project_with(project, opts, &mut |d, t| on_step(ExportStep::Rendering(d, t)), Some(&mut stems))?;
-    let files = stem_files(project, &stems, format, dir);
-    let outputs: Vec<_> = files.iter().zip(&stems).map(|(f, (_, l, r))| (f.path.as_path(), l.as_slice(), r.as_slice())).collect();
+    let outputs = stem_outputs(&files, &stems);
     write_together(&outputs, Some(dir), &[], stats.sample_rate, format, on_step)?;
     Ok((files, stats))
 }
@@ -320,21 +320,30 @@ pub fn export_with_stems(
     on_step: OnStep<'_>,
 ) -> Result<(Vec<StemFile>, RenderStats), RenderError> {
     let mut stems: StemBuffers = Vec::new();
+    let files = stem_files(project, format, dir);
+    // (asked before a render that may take minutes, and again once the folder is there)
+    each_its_own_file(std::iter::once(path).chain(files.iter().map(|f| f.path.as_path())))?;
     let (l, r, stats) = render_project_with(project, opts, &mut |d, t| on_step(ExportStep::Rendering(d, t)), Some(&mut stems))?;
-    let files = stem_files(project, &stems, format, dir);
-    let mut outputs: Vec<(&Path, &[f32], &[f32])> = vec![(path, &l, &r)];
-    outputs.extend(files.iter().zip(&stems).map(|(f, (_, l, r))| (f.path.as_path(), l.as_slice(), r.as_slice())));
+    let mut outputs: Vec<Output<'_>> = vec![(path, &l, &r)];
+    outputs.extend(stem_outputs(&files, &stems));
     write_together(&outputs, Some(dir), superseded, stats.sample_rate, format, on_step)?;
     Ok((files, stats))
 }
 
-/// The files the stems go to, in their order.
-fn stem_files(project: &Project, stems: &StemBuffers, format: ExportFormat, dir: &Path) -> Vec<StemFile> {
+/// A file to write: its path, and what is in it.
+type Output<'a> = (&'a Path, &'a [f32], &'a [f32]);
+
+/// The files with their stems.
+fn stem_outputs<'a>(files: &'a [StemFile], stems: &'a StemBuffers) -> Vec<Output<'a>> {
+    files.iter().filter_map(|f| stems.iter().find(|(id, ..)| *id == f.mixer_id).map(|(_, l, r)| (f.path.as_path(), l.as_slice(), r.as_slice()))).collect()
+}
+
+/// The files the stems go to, in the mixer's order.
+fn stem_files(project: &Project, format: ExportFormat, dir: &Path) -> Vec<StemFile> {
     let mut used = std::collections::HashSet::new();
-    let mut files = Vec::with_capacity(stems.len());
-    for (i, (id, ..)) in stems.iter().enumerate() {
-        let raw = project.mixer.channels.iter().find(|m| m.id == *id).map(|m| m.name.clone()).unwrap_or_else(|| "channel".into());
-        let mut base: String = raw.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' }).collect::<String>().trim().to_owned();
+    let mut files = Vec::with_capacity(project.mixer.channels.len());
+    for (i, channel) in project.mixer.channels.iter().enumerate() {
+        let mut base: String = channel.name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' }).collect::<String>().trim().to_owned();
         if base.is_empty() {
             base = "channel".into();
         }
@@ -345,39 +354,53 @@ fn stem_files(project: &Project, stems: &StemBuffers, format: ExportFormat, dir:
             k += 1;
         }
         let path = dir.join(format!("{name}.{}", format.extension()));
-        files.push(StemFile { name, path, mixer_id: *id });
+        files.push(StemFile { name, path, mixer_id: channel.id });
     }
     files
 }
 
+/// Two outputs that are one file would replace each other, and only the last would be left. Names
+/// that differ in case only are one file on Windows (and on its disks elsewhere), so they are
+/// taken for one everywhere.
+fn each_its_own_file<'a>(paths: impl Iterator<Item = &'a Path>) -> Result<(), RenderError> {
+    let mut taken = std::collections::HashSet::new();
+    for path in paths {
+        // the file a link names; for one that is not there yet, its place in the folder that is
+        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let folder = real.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+        if !taken.insert((folder, real.file_name().unwrap_or_default().to_string_lossy().to_lowercase())) {
+            return Err(not_written(path, &"two files of this export would have that name; choose another name or folder"));
+        }
+    }
+    Ok(())
+}
+
 /// Write every output under a temporary name, then give them all their names in place of what they
-/// supersede ([`Publication`]). Until all of them are written, nothing that was there is touched.
+/// supersede ([`Publication`]). Until all of them are written, nothing that was there is touched:
+/// each temporary file is a new one ([`new_file_beside`]), and only those are removed again.
 /// `dir`, the stems' folder, is made when it is not there.
-fn write_together(
-    outputs: &[(&Path, &[f32], &[f32])],
-    dir: Option<&Path>,
-    superseded: &[PathBuf],
-    sample_rate: u32,
-    format: ExportFormat,
-    on_step: OnStep<'_>,
-) -> Result<(), RenderError> {
+fn write_together(outputs: &[Output<'_>], dir: Option<&Path>, superseded: &[PathBuf], sample_rate: u32, format: ExportFormat, on_step: OnStep<'_>) -> Result<(), RenderError> {
     let new_dir = dir.filter(|d| !d.exists());
     if let Some(d) = new_dir {
         std::fs::create_dir_all(d).map_err(|e| not_written(d, &e))?;
     }
-    let part = |path: &Path| beside(path, &format!(".{}.part", std::process::id()));
+    let mut parts: Vec<PathBuf> = Vec::with_capacity(outputs.len());
     let mut all = || -> Result<(), RenderError> {
+        each_its_own_file(outputs.iter().map(|(path, ..)| *path))?;
         for (i, (path, l, r)) in outputs.iter().enumerate() {
             if !on_step(ExportStep::Writing(i, outputs.len())) {
                 return Err(RenderError::Cancelled);
             }
-            write_audio(l, r, sample_rate, format, &part(path))?;
+            let part = new_file_beside(path, "part").map_err(|e| not_written(path, &e))?;
+            parts.push(part.clone());
+            write_audio(l, r, sample_rate, format, &part)?;
         }
         if !on_step(ExportStep::Publishing) {
             return Err(RenderError::Cancelled);
         }
         let mut publication = Publication::default();
-        match publication.publish(outputs.iter().map(|(path, ..)| (part(path), *path)), superseded) {
+        match publication.publish(parts.iter().zip(outputs).map(|(part, (path, ..))| (part.as_path(), *path)), superseded) {
             Ok(()) => publication.finish(),
             Err(e) => return Err(publication.undo(e)),
         }
@@ -385,8 +408,8 @@ fn write_together(
     };
     let all = all();
     if all.is_err() {
-        for (path, ..) in outputs {
-            let _ = std::fs::remove_file(part(path));
+        for part in &parts {
+            let _ = std::fs::remove_file(part);
         }
         if let Some(d) = new_dir {
             // (only when it is empty)
@@ -400,11 +423,21 @@ fn not_written(path: &Path, why: &dyn std::fmt::Display) -> RenderError {
     RenderError::WriteOther { path: path.display().to_string(), reason: why.to_string() }
 }
 
-/// `path` with `ending` after its name.
-fn beside(path: &Path, ending: &str) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(ending);
-    path.with_file_name(name)
+/// A new, empty file beside `path`, named after it: `<name>.<process>-<n>.<ending>`, with the first
+/// `n` that no file has. It is made here, so it is ours to write over and to remove.
+fn new_file_beside(path: &Path, ending: &str) -> std::io::Result<PathBuf> {
+    let mut n = 0u32;
+    loop {
+        let mut name = path.file_name().unwrap_or_default().to_owned();
+        name.push(format!(".{}-{n}.{ending}", std::process::id()));
+        let new = path.with_file_name(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&new) {
+            Ok(_) => return Ok(new),
+            // (Windows answers "access denied" for a name that a folder has)
+            Err(e) if n < 1000 && (e.kind() == std::io::ErrorKind::AlreadyExists || std::fs::symlink_metadata(&new).is_ok()) => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// The step from written files to the export: each earlier file is set aside under another name
@@ -419,15 +452,17 @@ struct Publication {
 }
 
 impl Publication {
-    fn publish<'a>(&mut self, files: impl Iterator<Item = (PathBuf, &'a Path)>, superseded: &[PathBuf]) -> Result<(), RenderError> {
+    fn publish<'a>(&mut self, files: impl Iterator<Item = (&'a Path, &'a Path)>, superseded: &[PathBuf]) -> Result<(), RenderError> {
         // the superseded go before the new ones get their names: on a file system that ignores
         // case, one of them may be the same file under another spelling. One that cannot be moved
         // stays (another program has it open), unless a new file needs its name
         for old in superseded {
             if std::fs::symlink_metadata(old).is_ok_and(|m| !m.is_dir()) {
-                let to = Self::free_name(old);
+                let Ok(to) = new_file_beside(old, "old") else { continue };
                 if std::fs::rename(old, &to).is_ok() {
                     self.aside.push((old.clone(), to));
+                } else {
+                    let _ = std::fs::remove_file(&to);
                 }
             }
         }
@@ -437,27 +472,33 @@ impl Publication {
             if target.is_dir() {
                 return Err(not_written(path, &"a folder has that name"));
             }
-            if target.exists() {
+            // (also a link to a file that is gone)
+            if std::fs::symlink_metadata(&target).is_ok() {
                 // (moved, or copied where only the file itself may be written)
-                let mut to = Self::free_name(&target);
-                if std::fs::rename(&target, &to).is_err() {
-                    to = Self::free_name(path);
-                    if let Err(e) = std::fs::copy(&target, &to) {
-                        let _ = std::fs::remove_file(&to);
-                        return Err(not_written(path, &e));
+                let moved = new_file_beside(&target, "old").ok().filter(|to| {
+                    let moved = std::fs::rename(&target, to).is_ok();
+                    if !moved {
+                        let _ = std::fs::remove_file(to);
                     }
-                }
+                    moved
+                });
+                let to = match moved {
+                    Some(to) => to,
+                    None => {
+                        let to = new_file_beside(path, "old").map_err(|e| not_written(path, &e))?;
+                        if let Err(e) = std::fs::copy(&target, &to) {
+                            let _ = std::fs::remove_file(&to);
+                            return Err(not_written(path, &e));
+                        }
+                        to
+                    }
+                };
                 self.aside.push((target.clone(), to));
             }
             self.placed.push(target.clone());
-            move_file(&part, &target).map_err(|e| not_written(path, &e))?;
+            move_file(part, &target).map_err(|e| not_written(path, &e))?;
         }
         Ok(())
-    }
-
-    fn free_name(path: &Path) -> PathBuf {
-        let name = |n: u32| beside(path, &format!(".{}-{n}.old", std::process::id()));
-        (0..).map(name).find(|p| std::fs::symlink_metadata(p).is_err()).expect("a free name")
     }
 
     /// Every new file is in its place: the earlier ones go.
