@@ -20,6 +20,8 @@ pub enum AssetError {
     Unsupported(String),
     #[error("hash mismatch after copy (disk error?)")]
     HashMismatch,
+    #[error("{0}")]
+    Refused(String),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> AssetError + '_ {
@@ -57,6 +59,12 @@ pub fn hash_file(path: &Path) -> Result<AssetId, AssetError> {
 /// Copy `source` into the project's managed asset store and return its record.
 /// Importing the same content twice returns the same id and does not copy again.
 pub fn import_asset(project_dir: &Path, source: &Path) -> Result<Asset, AssetError> {
+    import_asset_checked(project_dir, source, |_| Ok(()))
+}
+
+/// [`import_asset`] of a file `check` accepts. It is given the copy the store keeps (or has
+/// already), never `source`, which another program may write to meanwhile.
+pub fn import_asset_checked(project_dir: &Path, source: &Path, check: impl FnOnce(&Path) -> Result<(), String>) -> Result<Asset, AssetError> {
     let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let kind = kind_for_extension(&ext).ok_or_else(|| AssetError::Unsupported(ext.clone()))?;
     let meta = std::fs::metadata(source).map_err(io(source))?;
@@ -68,12 +76,18 @@ pub fn import_asset(project_dir: &Path, source: &Path) -> Result<Asset, AssetErr
     let dir = crate::persist::make_dirs_in(project_dir, ASSETS_DIR).map_err(io(&project_dir.join(ASSETS_DIR)))?;
     let file_name = format!("{}.{ext}", id.as_hex());
     let dest = dir.join(&file_name);
-    if !dest.exists() {
+    if dest.exists() {
+        check(&dest).map_err(AssetError::Refused)?;
+    } else {
         let tmp = dir.join(format!("{file_name}.tmp-{}", std::process::id()));
         std::fs::copy(source, &tmp).map_err(io(&tmp))?;
         if hash_file(&tmp)? != id {
             let _ = std::fs::remove_file(&tmp);
             return Err(AssetError::HashMismatch);
+        }
+        if let Err(why) = check(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(AssetError::Refused(why));
         }
         std::fs::rename(&tmp, &dest).map_err(io(&dest))?;
     }
@@ -121,6 +135,26 @@ mod tests {
         assert_eq!(a.id, b.id);
         assert!(std::fs::read(&src).unwrap() == b"RIFFfakewavdata", "source untouched");
         assert!(matches!(import_asset(&project, &root.join("missing.wav")), Err(AssetError::Io { .. })));
+        // a check sees what the store will hold, not the file it came from: what another program
+        // writes there meanwhile does not get in
+        std::fs::write(&src, b"good").unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let look = |p: &Path| {
+            std::fs::write(&src, b"damaged").unwrap();
+            seen.borrow_mut().push(std::fs::read(p).unwrap());
+            Ok(())
+        };
+        let c = import_asset_checked(&project, &src, look).unwrap();
+        assert_eq!(std::fs::read(asset_path(&project, &c).unwrap()).unwrap(), b"good");
+        std::fs::write(&src, b"good").unwrap();
+        import_asset_checked(&project, &src, look).unwrap();
+        assert_eq!(*seen.borrow(), [b"good", b"good"], "also a file the store has already");
+        // a refused one leaves nothing behind
+        let files = || std::fs::read_dir(project.join(ASSETS_DIR)).unwrap().count();
+        let before = files();
+        std::fs::write(&src, b"damaged").unwrap();
+        assert!(matches!(import_asset_checked(&project, &src, |_| Err("no".into())), Err(AssetError::Refused(why)) if why == "no"));
+        assert_eq!(files(), before);
         std::fs::write(root.join("x.exe"), b"nope").unwrap();
         assert!(matches!(import_asset(&project, &root.join("x.exe")), Err(AssetError::Unsupported(_))));
         let _ = std::fs::remove_dir_all(&root);
