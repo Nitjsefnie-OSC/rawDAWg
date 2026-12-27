@@ -292,7 +292,7 @@ impl App {
             return OpenRequest::Refused;
         }
         // a controller's or a plugin window's last change counts as unsaved work too
-        self.commit_deferred_edits();
+        self.commit_work_in_hand();
         if self.history.is_dirty() {
             self.files.open_prompt = Some(OpenPrompt::new(choice));
             OpenRequest::Waiting
@@ -616,6 +616,7 @@ impl App {
                 self.history = History::continuing_from(floor);
                 self.history.mark_dirty();
                 self.session += 1;
+                super::automation::forget_captures(self);
                 self.project = p;
                 self.mixer.close_rename();
                 super::piano_roll::close_quantize(self);
@@ -679,6 +680,7 @@ impl App {
             return;
         }
         self.session += 1;
+        super::automation::forget_captures(self);
         self.send(EngineCommand::Panic { source: None });
         self.end_compare();
         // the user chose to lose the unsaved work: no crash offer for it later
@@ -713,7 +715,7 @@ impl App {
             return SaveResult::NotSaved;
         }
         // what a controller or a plugin window changed last is saved too
-        self.commit_deferred_edits();
+        self.commit_work_in_hand();
         // a never-saved project (also one with media in its per-user folder) asks where to go
         let Some(path) = self.project_path.clone().filter(|_| !self.is_never_saved()) else {
             // never the per-user folder, nor a path typed for something else
@@ -1079,7 +1081,7 @@ impl App {
             self.close_file_dialog();
         }
         if !self.files.closing {
-            self.commit_deferred_edits();
+            self.commit_work_in_hand();
         }
         // unsaved work waits for an answer: every close request is held back while it does (the
         // prompt being open already is no answer; Save or Discard is)
@@ -1198,6 +1200,14 @@ impl App {
             self.plugin_editor_edits.remove(&id);
             self.commit_plugin_state(id, "plugin window edit");
         }
+    }
+
+    /// Everything done that is not in the project yet goes in, before it is saved, or asked about
+    /// because the project is about to be left: what [`Self::commit_deferred_edits`] commits, and
+    /// the automation pass being written (it ends here; playback goes on).
+    pub(crate) fn commit_work_in_hand(&mut self) {
+        super::automation::finish_pass(self);
+        self.commit_deferred_edits();
     }
 
     /// A recording session is on ([`Self::recording_session`]): project persistence (Save,
@@ -1663,7 +1673,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                 if ui.button(recover_label).clicked() {
                     // edits made while this offer was open are not replaced without asking (also
                     // ones a controller or a plugin window has not handed in yet)
-                    app.commit_deferred_edits();
+                    app.commit_work_in_hand();
                     if app.history.is_dirty() && !app.files.recover_confirm {
                         app.files.recover_confirm = true;
                     } else {

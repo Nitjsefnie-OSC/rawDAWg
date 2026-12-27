@@ -2567,6 +2567,7 @@ impl App {
             }
             Ok(p) => {
                 self.session += 1;
+                automation::forget_captures(self);
                 self.send(EngineCommand::Panic { source: None });
                 // numbered after the saved revision and every autosave left in the folder
                 self.history = History::continuing_from(p.revision.max(rawdawg_project::persist::highest_autosave_revision(&path)));
