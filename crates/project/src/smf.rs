@@ -21,6 +21,8 @@ pub enum SmfError {
     SmpteTiming,
     #[error("the file has no note events")]
     Empty,
+    #[error("the file is too long: its events reach past what a project can hold (about 18 years at 120 BPM)")]
+    TooLong,
     #[error("could not write MIDI: {0}")]
     Write(String),
 }
@@ -296,6 +298,13 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
     }
     let bar0 = i64::from(meter[0].numerator) * (4 * PPQ / i64::from(meter[0].denominator));
     let length = ((end_tick.max(1) + bar0 - 1) / bar0 * bar0).max(bar0);
+    // everything the import puts into the project lies within what a project can hold, or none of it
+    // goes in: a project past that is one that no save accepts. (Every note ends inside the length;
+    // a bend or a pressure may lie past it.)
+    let last = [Some(length), tempo.last().map(|t| t.tick.0), meter.last().map(|m| m.tick.0)].into_iter().flatten();
+    if last.chain(tracks.iter().flat_map(|t| t.controllers.last()).map(|c| c.tick.0)).any(|t| t > crate::validate::MAX_TICK) {
+        return Err(SmfError::TooLong);
+    }
     Ok(MidiImport { name: name.to_owned(), tempo, meter, tracks, length_ticks: Tick(length), warnings })
 }
 

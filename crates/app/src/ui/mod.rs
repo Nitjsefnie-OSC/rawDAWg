@@ -1334,7 +1334,16 @@ impl App {
         // (shown as part of the import: its Undo shows the pattern before it again, and the roll's
         // selection follows both switches; review 6470233535)
         commands.push(Command::SelectPattern { id: Some(pid) });
-        if !self.try_apply(Command::Batch { commands }) {
+        let import = Command::Batch { commands };
+        // all of it or nothing: a file can hold more than a project may (tracks, notes), and with
+        // that in it no save would accept the project
+        let mut with_it = self.project.clone();
+        let fits = import.clone().apply(&mut with_it).map_err(|e| e.to_string()).and_then(|_| rawdawg_project::validate(&with_it).map_err(|e| e.to_string()));
+        if let Err(e) = fits {
+            self.status_line = format!("MIDI import failed: the project could not be saved with it ({e})");
+            return;
+        }
+        if !self.try_apply(import) {
             return;
         }
         let mut msg = format!("Imported {} MIDI track(s) from {} as pattern “{name}” on a new playlist track", imp.tracks.len(), path.display());

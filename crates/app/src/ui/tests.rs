@@ -21065,3 +21065,34 @@ fn a_damaged_soundfont_is_refused_without_a_crash() {
     assert!(h.app.import_asset_only(&file).is_err_and(|e| e.contains("malformed chunk: RIFF size 0")));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_midi_file_with_more_than_a_project_can_hold_changes_nothing() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-midi-too-much-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // a type 1 file, one quarter note a tick: a track that begins a note and then holds `far` markers
+    // as far apart as the format allows, `tracks` times
+    let file = |name: &str, tracks: u16, far: usize| {
+        let mut track = vec![0x00, 0x90, 60, 100];
+        (0..far).for_each(|_| track.extend([0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0x06, 0x01, b'x']));
+        track.extend([0x01, 0xFF, 0x2F, 0x00]);
+        let mut bytes = [&b"MThd"[..], &[0, 0, 0, 6, 0, 1], &tracks.to_be_bytes(), &[0, 1]].concat();
+        for _ in 0..tracks {
+            bytes.extend([&b"MTrk"[..], &(track.len() as u32).to_be_bytes(), &track].concat());
+        }
+        let path = root.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let mut h = Harness::new(None);
+    let before = h.app.project.clone();
+    for (path, why) in [(file("long.mid", 1, 5), "too long"), (file("wide.mid", 200, 0), "limit exceeded: mixer channels")] {
+        h.app.import_midi_file(&path);
+        assert!(h.app.status_line.starts_with("MIDI import failed") && h.app.status_line.contains(why), "{}", h.app.status_line);
+        assert!(h.app.project == before && !h.app.history.can_undo(), "{why}");
+    }
+    h.app.import_midi_file(&file("fine.mid", 2, 0));
+    assert!(h.app.status_line.starts_with("Imported 2 MIDI track(s)"), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(&root);
+}

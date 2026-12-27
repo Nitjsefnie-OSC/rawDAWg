@@ -191,6 +191,47 @@ fn notes_without_a_note_off_end_inside_the_imported_pattern() {
 }
 
 #[test]
+fn a_file_longer_than_a_project_can_be_is_refused() {
+    use rawdawg_project::smf::SmfError;
+    use rawdawg_project::validate::MAX_TICK;
+    // one quarter note a tick: each step is as long as the format allows
+    const STEP: u32 = (1 << 28) - 1;
+    let text = || midly::TrackEventKind::Meta(midly::MetaMessage::Marker(b"x"));
+    let bend = || midly::TrackEventKind::Midi { channel: midly::num::u4::new(0), message: midly::MidiMessage::PitchBend { bend: midly::PitchBend::from_int(100) } };
+    let tempo = || midly::TrackEventKind::Meta(midly::MetaMessage::Tempo(midly::num::u24::new(400_000)));
+    let meter = || midly::TrackEventKind::Meta(midly::MetaMessage::TimeSignature(3, 2, 24, 8));
+    let far = |last: midly::TrackEventKind<'static>, open: bool| {
+        let mut track = vec![(0, note_on(0, 60, 100))];
+        if !open {
+            track.push((1, note_off(0, 60)));
+        }
+        track.extend((0..4).map(|_| (STEP, text())));
+        track.push((STEP, last));
+        import(&file(midly::Format::Parallel, 1, vec![track]), "far")
+    };
+    // an unfinished note would last to there; a tempo, a meter or a bend would lie there
+    for (what, last, open) in [("a note", text(), true), ("a note-off", note_off(0, 60), true), ("a tempo", tempo(), false), ("a meter", meter(), false), ("a bend", bend(), false)]
+    {
+        assert!(matches!(far(last, open), Err(SmfError::TooLong)), "{what}");
+    }
+    // text alone puts nothing into the project
+    assert_eq!(far(text(), false).unwrap().length_ticks, Tick(4 * PPQ));
+    // the limit itself is in reach, in whole bars: the last bar that fits, and the one after it
+    let bars = MAX_TICK / (4 * PPQ);
+    for (bar, fits) in [(bars, true), (bars + 1, false)] {
+        let mut left = u32::try_from(bar * 4).unwrap();
+        let mut track = vec![(0, note_on(0, 60, 100))];
+        while left > STEP {
+            track.push((STEP, text()));
+            left -= STEP;
+        }
+        track.push((left, note_off(0, 60)));
+        let imp = import(&file(midly::Format::Parallel, 1, vec![track]), "limit");
+        assert_eq!(imp.as_ref().map(|i| i.length_ticks.0 <= MAX_TICK).unwrap_or(false), fits, "{bar} bars: {imp:?}");
+    }
+}
+
+#[test]
 fn a_file_of_note_ons_on_one_tick_imports_in_one_pass() {
     // looking ahead for each of them would compare each with all that follow: 31 billion times
     const NOTES: usize = 250_000;
