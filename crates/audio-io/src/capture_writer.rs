@@ -6,6 +6,7 @@
 
 use crate::capture::{BLOCK_FRAMES, CaptureBlock};
 use rawdawg_rt::queue::QueueConsumer;
+use rawdawg_types::ClipId;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,6 +26,11 @@ pub struct TakeJournal {
     pub lost_frames: u64,
     pub started_unix_ms: u64,
     pub finished: bool,
+    /// The id of the clip this take is placed as, whenever that happens: a project that has it has
+    /// the take. `None` in a journal from before takes had one (rawDAWg 0.5 and older): those were
+    /// deleted when their take was placed.
+    #[serde(default)]
+    pub clip_id: Option<ClipId>,
 }
 
 /// Where takes live inside a project folder.
@@ -63,6 +69,7 @@ impl CaptureWriter {
             lost_frames: 0,
             started_unix_ms,
             finished: false,
+            clip_id: Some(ClipId::new()),
         };
         write_journal(&journal_path, &journal)?;
         let spec = hound::WavSpec { channels: 2, sample_rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
@@ -150,9 +157,24 @@ fn write_journal(path: &Path, j: &TakeJournal) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-/// Takes that never went into the project, oldest first: journals whose WAV exists. The app
-/// deletes both once the project took a take, so what is left was cut off by a crash
-/// (`finished == false`) or could not be placed.
+/// The clip a left take is placed as ([`TakeJournal::clip_id`]). A journal without one gets it
+/// here, on the disk before the clip is made: the next open has to know the clip again (where that
+/// cannot be written, the take comes back once more rather than not at all).
+pub fn clip_of(journal_path: &Path, j: &mut TakeJournal) -> ClipId {
+    if let Some(id) = j.clip_id {
+        return id;
+    }
+    let id = ClipId::new();
+    j.clip_id = Some(id);
+    if let Err(e) = write_journal(journal_path, j) {
+        log::warn!("take {}: its clip could not be noted: {e}", j.id);
+    }
+    id
+}
+
+/// Takes that never went into a saved project, oldest first: journals whose WAV exists. The app
+/// deletes both once a project with the take is saved, so what is left was cut off by a crash
+/// (`finished == false`), could not be placed, or was placed in work that was not saved.
 pub fn scan_unplaced(project_dir: &Path) -> Vec<(PathBuf, TakeJournal)> {
     let dir = takes_dir(project_dir);
     let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };

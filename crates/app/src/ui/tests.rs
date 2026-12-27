@@ -3279,6 +3279,7 @@ fn recorded_audio(
     super::recording::RecordedAudio {
         wav_path: wav.to_owned(),
         journal_path: journal.to_owned(),
+        clip: j.clip_id.unwrap(),
         track,
         start_frame: j.start_project_frame,
         frames: j.frames_written,
@@ -3290,13 +3291,18 @@ fn recorded_audio(
 /// Record half a second of audio for `track` into the open project's folder and end the take as
 /// Stop does. Its WAV and journal.
 fn record_audio(h: &mut Harness, track: rawdawg_types::TrackId) -> (PathBuf, PathBuf) {
+    record_audio_at(h, track, 0)
+}
+
+/// [`record_audio`], from project frame `start_frame` on (at 48 kHz).
+fn record_audio_at(h: &mut Harness, track: rawdawg_types::TrackId, start_frame: i64) -> (PathBuf, PathBuf) {
     let dir = h.app.working_dir().unwrap();
     let (mut producer, queues) = rawdawg_audio_io::capture::CaptureProducer::new(1, rawdawg_audio_io::capture::InputChannels::Mono(0)).unwrap();
-    let writer = rawdawg_audio_io::capture_writer::CaptureWriter::start(&dir, queues.writer, 48_000, 0).unwrap();
+    let writer = rawdawg_audio_io::capture_writer::CaptureWriter::start(&dir, queues.writer, 48_000, start_frame).unwrap();
     producer.push_interleaved(&vec![0.3f32; 24_000]);
     producer.flush_partial();
     let files = (writer.wav_path.clone(), writer.journal_path.clone());
-    h.app.record.audio = Some(super::recording::AudioTake { writer, track, start_frame: 0, sample_rate: 48_000 });
+    h.app.record.audio = Some(super::recording::AudioTake { writer, track, start_frame, sample_rate: 48_000 });
     h.app.finish_audio_take();
     files
 }
@@ -3507,6 +3513,72 @@ fn a_recording_that_the_recovered_autosave_has_is_not_brought_back_twice() {
     assert!(h.app.open_project_checked(dir));
     click(&mut h, "Keep saved version (keep autosaves)");
     assert_eq!((track_names(&h), h.app.project.clips.len()), (vec!["Vocals", "Recovered"], 1), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn of_two_recordings_with_the_same_samples_the_one_that_was_not_saved_comes_back() {
+    // review of 2026-12-27: the saved clip of the first was taken for the second's, and the next
+    // Save deleted the second's files. One second apart, half a second long, at 120 BPM
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-take-twins-{}", std::process::id()));
+    let starts = |h: &Harness| h.app.project.clips.iter().map(|c| c.start_tick.0).collect::<Vec<_>>();
+    for autosaved in [false, true] {
+        for old_journal in [false, true] {
+            let case = format!("autosave with both: {autosaved}, a journal without a clip: {old_journal}");
+            let _ = std::fs::remove_dir_all(&root);
+            let dir = root.join("C.rawdawg");
+            let mut h = Harness::new(None);
+            let track = add_track(&mut h, "Vocals");
+            rawdawg_project::save_project_dir(&dir, &h.app.project).unwrap();
+            assert!(h.app.open_project_checked(dir.clone()));
+            record_audio_at(&mut h, track, 0);
+            h.app.save_project_checked();
+            std::thread::sleep(std::time::Duration::from_millis(2)); // (a take is named by its time)
+            let (wav, journal) = record_audio_at(&mut h, track, 96_000);
+            assert_eq!((starts(&h), h.app.project.assets.len()), (vec![0, 3840], 1), "{case}: the same samples");
+            if autosaved {
+                h.app.autosave_now(&dir);
+            }
+            crash(h);
+            if old_journal {
+                let mut j: serde_json::Value = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+                assert!(j.as_object_mut().unwrap().remove("clip_id").is_some());
+                std::fs::write(&journal, serde_json::to_vec(&j).unwrap()).unwrap();
+            }
+            // twice: another crash before it is saved changes nothing
+            for _ in 0..2 {
+                let mut h = Harness::new(None);
+                assert!(h.app.open_project_checked(dir.clone()));
+                if autosaved {
+                    click(&mut h, if old_journal { "Keep saved version (keep autosaves)" } else { "Recover" });
+                }
+                h.frame(vec![]);
+                assert_eq!(starts(&h), [0, 3840], "{case}: {}", h.app.status_line);
+                assert!(wav.exists() && journal.exists(), "{case}");
+                crash(h);
+            }
+            // recovered, autosaved with it, and recovered from that: once
+            let mut h = Harness::new(None);
+            assert!(h.app.open_project_checked(dir.clone()));
+            if autosaved {
+                click(&mut h, "Keep saved version (keep autosaves)");
+            }
+            h.frame(vec![]);
+            assert_eq!(starts(&h), [0, 3840], "{case}: {}", h.app.status_line);
+            h.app.autosave_now(&dir);
+            crash(h);
+            let mut h = Harness::new(None);
+            assert!(h.app.open_project_checked(dir.clone()));
+            click(&mut h, "Recover");
+            h.frame(vec![]);
+            assert_eq!(starts(&h), [0, 3840], "{case}: {}", h.app.status_line);
+            h.app.save_project_checked();
+            assert!(!wav.exists() && !journal.exists(), "{case}: {}", h.app.status_line);
+            drop(h);
+            let saved = rawdawg_project::load_project_dir(&dir).unwrap();
+            assert_eq!(saved.clips.iter().map(|c| c.start_tick.0).collect::<Vec<_>>(), [0, 3840], "{case}: saved");
+        }
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 

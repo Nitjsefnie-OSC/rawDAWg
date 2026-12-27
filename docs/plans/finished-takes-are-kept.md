@@ -13,8 +13,8 @@ audio, the take's files were deleted as well.
 ## Scope
 
 Changes: what happens between the end of a take and its place in the project, for audio and MIDI;
-which kept takes the next open offers. Untouched: the engine, the recorder, the capture writer's file
-format, the alignment of takes, the project format.
+which kept takes the next open offers; one field of a take's journal (`clip_id`). Untouched: the
+engine, the recorder, the recorded files, the alignment of takes, the project format.
 
 ## Design
 
@@ -32,6 +32,9 @@ format, the alignment of takes, the project format.
    there back on the "Recovered" track, finished or not, unless the project has its clip already.
    - While autosaves of the opened project are offered, one of them may replace the project: the
      takes go in once that offer is answered, into the version the user goes on with.
+   - A take's journal holds the id of its clip from the start of the recording, and the clip is made
+     with that id: a project has the take when it has that clip. Samples do not tell: two takes can
+     have the same ones. A journal without it (from before) gets one when its take comes back.
    - The "Recovered" track is made in the same edit as the first take that goes on it.
    - Giving up unsaved work deletes the files of what this session recorded. A take an earlier
      session left is kept, and offered again: nobody has chosen to lose it.
@@ -67,8 +70,9 @@ answered; an open that fails while such a take is in the open project.
 - An audio take that cannot be imported is tried again on the next open, not in the same session.
 - Taking over another window's lock does not look for left takes (that window may still be
   recording); the next open does.
-- Two takes with exactly the same samples are one asset: when the project has a clip of one, the other
-  is not brought back.
+- A take is known by the clip it was placed as. When an autosave has that clip no longer (deleted, or
+  cut and pasted, which makes a new one) and the crash came before a save, the take comes back beside
+  what was made of it.
 - Takes that fail while they are written (#162) and takes over 4 GiB (#165) are separate issues.
 
 ## Verification
@@ -85,6 +89,7 @@ capture writer, fed by a mock input.
 | `a_never_saved_projects_recording_outlives_new_and_comes_back_with_its_recovery` | the same for New; a recovered never-saved project brings its recording back |
 | `a_recording_that_was_never_saved_comes_back_whatever_is_done_with_an_older_autosave` | a placed take, a crash, an autosave from before it: all three answers, a second crash, then Save |
 | `a_recording_that_the_recovered_autosave_has_is_not_brought_back_twice` | an autosave from after it, recovered or not |
+| `of_two_recordings_with_the_same_samples_the_one_that_was_not_saved_comes_back` | which clip is the take's; journals from before; crash after crash, then Save |
 | `a_recovered_recording_that_is_discarded_is_offered_again_and_a_new_one_is_not` | giving up work by New and Open; an open that fails; a project opened with the app |
 | `a_recording_made_while_autosaves_are_offered_is_not_taken_for_a_left_one` | a take being recorded, or placed, when the offer is answered; a lock taken over |
 | `an_unfinished_recording_without_audio_adds_no_track_on_open` | #268 |
@@ -106,5 +111,7 @@ the takes; a take of this session taken for a left one; a take placed twice; its
 Save when the autosave had the clip; a recovered take not marked as one; files kept by Save and by
 Save As; recovered takes deleted by New and by Open; files forgotten by an open that fails; a take in
 the replaced version lost; the status line without the count.
+
+After the review of 2026-12-27 (a take is known by its clip), 4 mutations, all caught.
 
 Not run: a recording from a real input device or MIDI keyboard (HW-01, MIDI-01, E2E-03).

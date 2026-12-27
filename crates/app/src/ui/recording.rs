@@ -79,6 +79,8 @@ pub(crate) struct PlacedTake {
 pub(crate) struct RecordedAudio {
     pub wav_path: std::path::PathBuf,
     pub journal_path: std::path::PathBuf,
+    /// The id its clip gets (`TakeJournal::clip_id`).
+    pub clip: ClipId,
     pub track: TrackId,
     pub start_frame: i64,
     pub frames: u64,
@@ -666,7 +668,16 @@ impl App {
                     return;
                 }
                 let (frames, lost) = (journal.frames_written, journal.lost_frames);
-                self.take_ended(FinishedTake::Audio(RecordedAudio { wav_path, journal_path, track, start_frame, frames, lost, sample_rate }));
+                self.take_ended(FinishedTake::Audio(RecordedAudio {
+                    wav_path,
+                    journal_path,
+                    clip: journal.clip_id.unwrap_or_default(),
+                    track,
+                    start_frame,
+                    frames,
+                    lost,
+                    sample_rate,
+                }));
             }
             Err(e) => self.status_line = format!("Audio take failed: {e} (the file stays in recovery/takes)"),
         }
@@ -683,7 +694,7 @@ impl App {
     /// [`Self::place_take`]; `recovered` is the track that recovered takes share, made with the
     /// first of them that goes in.
     fn place_take_on(&mut self, audio: &RecordedAudio, recovered: Option<&Track>) -> bool {
-        let RecordedAudio { ref wav_path, ref journal_path, track, start_frame, frames, lost, sample_rate } = *audio;
+        let RecordedAudio { ref wav_path, ref journal_path, clip, track, start_frame, frames, lost, sample_rate } = *audio;
         let Some(dir) = self.working_dir() else {
             self.status_line = format!("The recording could not be placed: no writable project folder. It stays in {}", wav_path.display());
             return false;
@@ -723,7 +734,7 @@ impl App {
         };
         let clip = Clip {
             split_from: None,
-            id: ClipId::new(),
+            id: clip,
             track_id,
             start_tick: Tick(start_tick),
             length_ticks: Tick(length_ticks),
@@ -784,7 +795,7 @@ impl App {
         let track = Track { id: TrackId::new(), name: "Recovered".into(), color: Some([0xE6, 0x6E, 0x6E]), mute: false, solo: false, height: None, mixer_id: None };
         let tid = track.id;
         let mut found = Vec::new();
-        for (journal_path, journal) in rawdawg_audio_io::capture_writer::scan_unplaced(&dir) {
+        for (journal_path, mut journal) in rawdawg_audio_io::capture_writer::scan_unplaced(&dir) {
             if ours.contains(&journal_path) {
                 continue;
             }
@@ -793,6 +804,7 @@ impl App {
             let frames = if journal.finished { Ok(journal.frames_written) } else { rawdawg_audio_io::capture_writer::finalize_from_data(&wav_path) };
             match frames {
                 Ok(frames) if frames > 0 => found.push(RecordedAudio {
+                    clip: rawdawg_audio_io::capture_writer::clip_of(&journal_path, &mut journal),
                     wav_path,
                     journal_path,
                     track: tid,
@@ -806,10 +818,9 @@ impl App {
             }
         }
         // one whose clip the project has (an autosave from after it was placed) is only waiting
-        // for the project to be saved
+        // for the project to be saved. That very clip: another take may have the same samples
         found.retain(|a| {
-            let has = rawdawg_project::assets::hash_file(&a.wav_path)
-                .is_ok_and(|id| self.project.clips.iter().any(|c| matches!(&c.content, ClipContent::Audio { asset_id, .. } if *asset_id == id)));
+            let has = self.project.clips.iter().any(|c| c.id == a.clip);
             if has {
                 self.files.placed_takes.push(PlacedTake { journal: a.journal_path.clone(), wav: a.wav_path.clone(), recovered: true });
             }
