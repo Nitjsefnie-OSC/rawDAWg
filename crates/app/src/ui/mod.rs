@@ -488,15 +488,16 @@ pub(crate) struct App {
 /// before the project has it.
 fn import_media(dir: &std::path::Path, path: &std::path::Path) -> Result<rawdawg_project::Asset, String> {
     let sf2 = path.extension().and_then(|e| e.to_str()).and_then(rawdawg_project::assets::kind_for_extension) == Some(rawdawg_project::AssetKind::Sf2);
-    if sf2 {
-        let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-        if size > rawdawg_sampler::sf2::MAX_SF2_BYTES {
-            return Err(rawdawg_sampler::sf2::Sf2Error::TooLarge(size).to_string());
-        }
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        rawdawg_sampler::sf2::parse(&bytes).map_err(|e| e.to_string())?;
+    rawdawg_project::assets::import_asset_checked(dir, path, |copy| if sf2 { check_soundfont(copy) } else { Ok(()) }).map_err(|e| e.to_string())
+}
+
+fn check_soundfont(path: &std::path::Path) -> Result<(), String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > rawdawg_sampler::sf2::MAX_SF2_BYTES {
+        return Err(rawdawg_sampler::sf2::Sf2Error::TooLarge(size).to_string());
     }
-    rawdawg_project::assets::import_asset(dir, path).map_err(|e| e.to_string())
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    rawdawg_sampler::sf2::parse(&bytes).map(|_| ()).map_err(|e| e.to_string())
 }
 
 impl App {
