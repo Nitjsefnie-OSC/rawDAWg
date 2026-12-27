@@ -31,7 +31,12 @@ it. Everything that belongs to a position is delayed to the audio of that positi
 6. **MIDI takes** are moved earlier by the latency of the mix when the recording started, as
    audio takes already were: the player follows what is heard. A note played after a loop wrap to
    the end of the pattern still heard goes to that end.
-7. **Plan swaps** hand over each delay whose length did not change, and the waiting automation.
+   The engine sends that latency with the start of the recording (`Recorded::Start`): by the time
+   the app reads it, another plan may play.
+7. **Plan swaps** hand over each delay whose length did not change, and the waiting automation
+   with it: audio already on its way keeps the values it was played with, also those of a curve
+   that was deleted. The new plan goes on with the larger of the two queues, which has room for
+   both.
 
 ## Scope
 
@@ -62,6 +67,8 @@ empty: a gap as long as the latency, as for the other paths before this change).
 - A knob turned by hand, or by a MIDI controller, acts at once.
 - The playhead, the meters and what tempo-synced effects and hosted plugins are told of the
   transport follow the position being rendered, not the one heard.
+- A take uses the latency its recording started with to its end, also when an effect with latency
+  is added or removed meanwhile.
 - What a linear-phase effect gives before the start of the song (its pre-ringing) is dropped from
   an export.
 - In Song mode a note played just after the loop wrapped, to the end still heard, is placed just

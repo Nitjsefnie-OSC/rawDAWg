@@ -146,6 +146,19 @@ impl LateParams {
         }
         room
     }
+    /// Go on with what waits in `old`, the queue of the plan before: audio already on its way
+    /// keeps its values, also those of a curve this plan no longer has. In the larger of the two
+    /// buffers, which has room for both: at any time what waits is one stretch of automation,
+    /// its front from the old plan and the rest from this one, and each buffer has room for
+    /// twice the densest stretch of its own.
+    fn take_over(&mut self, old: &mut Self) {
+        if old.capacity >= self.capacity {
+            std::mem::swap(self, old);
+        } else {
+            // (fewer than fit in the smaller one)
+            self.queue.append(&mut old.queue);
+        }
+    }
     /// The next value due before frame `end`.
     pub fn pop_before(&mut self, end: u64) -> Option<LateParam> {
         if self.queue.front()?.due >= end { None } else { self.queue.pop_front() }
@@ -1153,13 +1166,7 @@ impl Plan {
                     std::mem::swap(&mut ins.sidechain_comp, &mut p.sidechain_comp);
                 }
                 if ins.input_latency == p.input_latency {
-                    // moved, not swapped: this plan's queue has the room its automation needs.
-                    // One that no longer fits is restored by the chase after the swap
-                    while let Some(v) = p.late.pop_before(u64::MAX) {
-                        if !ins.late.push(v) {
-                            break;
-                        }
-                    }
+                    ins.late.take_over(&mut p.late);
                 }
             }
             // the same edges in both plans: one merge over the key orders prepared at compile time

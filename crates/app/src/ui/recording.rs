@@ -299,7 +299,7 @@ impl App {
     pub(crate) fn record_poll(&mut self, recorded: Vec<Recorded>, rate: rawdawg_types::units::SampleRate) {
         for r in recorded {
             match r {
-                Recorded::Start { frame, clock, mode, revision } => {
+                Recorded::Start { frame, clock, mode, revision, latency } => {
                     // the recording that was starting has started: its take covers it now
                     self.record.start_sent = false;
                     // the engine ends a recording before it starts the next: a take still
@@ -307,9 +307,8 @@ impl App {
                     self.finish_take(clock);
                     self.start_take(frame, rate, mode, revision);
                     // played to what is heard: late by the mix's latency, the clicks too
-                    let late = self.engine_status().map_or(0, |s| i64::from(s.output_latency.load(std::sync::atomic::Ordering::Relaxed)));
                     if let Some(take) = self.record.take.as_mut() {
-                        take.heard_late(late, frame, clock);
+                        take.heard_late(i64::from(latency), frame, clock);
                     }
                 }
                 Recorded::Event(_) | Recorded::ArpRelease { .. } => {

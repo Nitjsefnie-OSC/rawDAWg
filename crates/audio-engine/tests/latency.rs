@@ -120,9 +120,16 @@ fn add_clips(tag: &str, p: &mut Project, to: &[Option<MixerChannelId>], start: i
 /// What a device would get: `frames` frames after `commands`, the plan published again (as an
 /// edit elsewhere does) before the blocks in `swaps`.
 fn played(p: &Project, dir: Option<&Path>, commands: Vec<EngineCommand>, frames: usize, swaps: &[usize]) -> Vec<f32> {
+    let swaps: Vec<_> = swaps.iter().map(|b| (*b, p)).collect();
+    played_edited(p, dir, commands, frames, &swaps)
+}
+
+/// [`played`], with the project each of the `edits` published before its block.
+fn played_edited(p: &Project, dir: Option<&Path>, commands: Vec<EngineCommand>, frames: usize, edits: &[(usize, &Project)]) -> Vec<f32> {
     let limits = EngineLimits::DEFAULT;
     // (the master limiter looks ahead 48 frames)
-    let p = &Project { mixer: rawdawg_project::Mixer { master_protection: false, ..p.mixer.clone() }, ..p.clone() };
+    let unprotected = |p: &Project| Project { mixer: rawdawg_project::Mixer { master_protection: false, ..p.mixer.clone() }, ..p.clone() };
+    let p = &unprotected(p);
     let mut cache = rawdawg_audio_engine::ProjectAssetCache::new(dir.map(Path::to_path_buf));
     cache.sync(dir.map(Path::to_path_buf), p);
     let first = compile(p, 1, 256, &limits, &Default::default(), &cache).unwrap();
@@ -135,8 +142,8 @@ fn played(p: &Project, dir: Option<&Path>, commands: Vec<EngineCommand>, frames:
     let mut out = Vec::with_capacity(frames + 256);
     let mut b = 0;
     while out.len() < frames {
-        if swaps.contains(&b) {
-            let next = compile(p, 2 + b as u64, 256, &limits, &first.fingerprints, &cache).unwrap();
+        if let Some((_, p)) = edits.iter().find(|(at, _)| *at == b) {
+            let next = compile(&unprotected(p), 2 + b as u64, 256, &limits, &first.fingerprints, &cache).unwrap();
             handle.publish_plan(next.plan).ok().unwrap();
         }
         let (_, allocations) = measure_rt(|| engine.render_block(&mut l, &mut r));
@@ -266,6 +273,51 @@ fn automation_reaches_each_insert_with_the_audio_it_acts_on() {
         let play = |p: &Project| played(p, None, vec![EngineCommand::Play], 260_000, swaps);
         assert_shifted("automation", &play(&late), &play(&prompt(&late)), LATENCY as usize);
     }
+}
+
+#[test]
+fn a_deleted_curve_still_reaches_the_audio_it_was_played_with() {
+    // the only curve of a gain behind the latency, deleted while its step (at 24 000 frames, in
+    // block 93) and what follows are on their way: that audio was played with it
+    let (mut p, id) = synth(&[(0, 3840, 57)], vec![latency_insert(4096), Instance::native("native.fx.stereo", serde_json::json!({}))]);
+    let deleted = p.clone();
+    let instance_id = p.mixer.channels.iter().find(|m| m.id == id).unwrap().inserts[1].id;
+    let point = |tick: i64, value: f32| rawdawg_project::AutomationPoint { id: rawdawg_types::PointId::new(), tick: Tick(tick), value, interpolation: Interpolation::Step };
+    // (also with more automation than there is room for in the plan after it, and replaced by a
+    // curve with more)
+    let mut sparse = p.clone();
+    for dense in [false, true] {
+        let mut points = vec![point(0, 0.7)];
+        points.extend((0..if dense { 900 } else { 1 }).map(|i| point(960 + i, if i % 2 == 0 { 0.2 } else { 0.5 })));
+        let curve = |param_id: u32| AutomationCurve {
+            id: rawdawg_types::CurveId::new(),
+            name: "gain".into(),
+            target: rawdawg_project::AutomationTarget { instance_id, param_id },
+            points: points.iter().map(|p| point(p.tick.0, p.value)).collect(),
+            mode: rawdawg_project::AutomationMode::Read,
+            disabled: false,
+            pattern_id: Some(p.patterns[0].id),
+        };
+        p.automation = vec![curve(rawdawg_effects::stereo::P_GAIN)];
+        if dense {
+            p.automation.push(curve(rawdawg_effects::stereo::P_WIDTH));
+        }
+        for edits in [&[95usize][..], &[95, 96], &[95, 97, 98]] {
+            // deleted, undone, deleted again
+            let play = |p: &Project, deleted: &Project| {
+                let edits: Vec<_> = edits.iter().enumerate().map(|(i, b)| (*b, if i % 2 == 0 { deleted } else { p })).collect();
+                played_edited(p, None, vec![EngineCommand::Play], 60_000, &edits)
+            };
+            let reference = play(&prompt(&p), &prompt(&deleted));
+            assert!(peak(&reference[20_000..23_000]) > 1.5 * peak(&reference[26_000..30_000]), "the step is heard");
+            assert_shifted(&format!("deleted, dense {dense}, {edits:?}"), &play(&p, &deleted), &reference, 4096);
+        }
+        if !dense {
+            sparse = p.clone();
+        }
+    }
+    let play = |a: &Project, b: &Project| played_edited(a, None, vec![EngineCommand::Play], 60_000, &[(95, b)]);
+    assert_shifted("made denser", &play(&sparse, &p), &play(&prompt(&sparse), &prompt(&p)), 4096);
 }
 
 #[test]

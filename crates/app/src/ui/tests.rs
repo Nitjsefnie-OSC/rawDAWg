@@ -20931,8 +20931,16 @@ fn a_take_holds_the_adjusted_velocity_and_replays_it_unscaled() {
 /// goes to the beat it was played to.
 #[test]
 fn a_midi_take_goes_to_the_beat_that_was_heard_when_an_effect_adds_latency() {
+    // (also when the mix became late, or no longer is, before the app heard of the start)
+    for (first, then) in [(1024u32, 1024u32), (0, 2048), (1024, 0)] {
+        take_heard_late(first, then);
+    }
+}
+
+fn take_heard_late(first: u32, then: u32) {
     let mut h = Harness::new(None);
-    let state = serde_json::json!({ "version": 1, "params": { "latency": 0.25 } });
+    let latency = |frames: u32| serde_json::json!({ "version": 1, "params": { "latency": f64::from(frames) / 4096.0 } });
+    let state = latency(first);
     let late = rawdawg_project::Instance::native(rawdawg_effects::testfx::TYPE_ID, state);
     let mixer_id = h.app.project.mixer.master_id;
     h.app.apply(rawdawg_project::Command::AddInsert { mixer_id, instance: late, index: None });
@@ -20940,13 +20948,24 @@ fn a_midi_take_goes_to_the_beat_that_was_heard_when_an_effect_adds_latency() {
     h.app.prefs.count_in_bars = 0;
     h.app.set_record_armed(true);
     h.app.play_pressed();
-    // beat 2 (frame 24 000) is heard 1 024 frames later
-    rig.note(1, 60, true, 24_000 + 1024);
-    rig.note(1, 60, false, 24_000 + 1024 + 2400);
+    // beat 2 (frame 24 000) is heard that much later
+    let at = 24_000 + u64::from(first);
+    rig.note(1, 60, true, at);
+    rig.note(1, 60, false, at + 2400);
     rig.render(120);
+    if then != first {
+        // the plan with another latency plays before the app polls
+        let mut p = h.app.project.clone();
+        p.mixer.channels.iter_mut().find(|m| m.id == mixer_id).unwrap().inserts[0].state = latency(then);
+        let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+        let plan = rawdawg_audio_engine::plan::compile(&p, 2, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+        h.app.test_engine.as_mut().unwrap().publish_plan(plan).ok().expect("published");
+        rig.render(2);
+        assert_eq!(h.app.engine_status().unwrap().output_latency.load(std::sync::atomic::Ordering::Relaxed), then);
+    }
     h.app.poll_record();
     h.app.set_record_armed(false);
     rig.render(1);
     h.app.poll_record();
-    assert_eq!(rig.notes(&h), [(60, 960, 96)]);
+    assert_eq!(rig.notes(&h), [(60, 960, 96)], "{first} frames late, then {then}");
 }
