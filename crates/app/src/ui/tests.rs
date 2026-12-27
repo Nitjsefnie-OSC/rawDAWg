@@ -7475,6 +7475,95 @@ fn a_write_pass_is_in_the_project_before_it_is_saved_or_left() {
 }
 
 #[test]
+fn a_project_is_not_saved_or_left_without_the_automation_that_waits_for_a_drag() {
+    use super::project_files::{OpenRequest, SaveResult};
+    use rawdawg_synthesizer::params::MASTER_GAIN;
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // review of 2026-12-27: Save said "Saved" and the pass was not in the file; Close did not ask
+    let music = save_as_fixture("write-pass-drag");
+    let mut h = Harness::new(None);
+    let (instance, curves) = armed_pattern_curves(&mut h, &[MASTER_GAIN], rawdawg_project::AutomationMode::Write);
+    let mapping = rawdawg_project::MidiMapping {
+        id: rawdawg_types::MappingId::new(),
+        device: None,
+        channel: None,
+        cc: 20,
+        target: rawdawg_project::AutomationTarget { instance_id: instance, param_id: rawdawg_synthesizer::params::FILTER_CUTOFF },
+        min: 0.0,
+        max: 1.0,
+        invert: false,
+    };
+    assert!(h.app.try_apply(rawdawg_project::Command::SetMidiMappings { mappings: vec![mapping] }));
+    h.app.save_project_as(music.join("Current"));
+    let dir = h.app.project_path.clone().unwrap();
+    let manifest = |dir: &std::path::Path| std::fs::read(dir.join("project.json")).unwrap();
+    // a Write pass that ended, or a controller that just moved, and a drag that is still open
+    for controller in [false, true] {
+        let value = if controller { 0.0 } else { 0.9 };
+        let mixer = h.app.project.mixer.channels[0].id;
+        let owner = rawdawg_project::GestureOwner(77);
+        h.app.history.begin_gesture(owner).unwrap();
+        h.app.history.preview(owner, &mut h.app.project, rawdawg_project::Command::RenameMixerChannel { id: mixer, name: "Dragged".into() }).unwrap();
+        if controller {
+            let cc = TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 20, value: 0.25 });
+            assert!(h.app.handle_midi_control(&cc));
+        } else {
+            move_control(&mut h, instance, MASTER_GAIN, &[(960, value), (1920, value)]);
+            playhead_at(&mut h, false, 40);
+            assert!(super::automation::capture_in_progress(&h.app), "it waits for the drag");
+        }
+        let before = manifest(&dir);
+        assert!(!h.app.history.is_dirty());
+        assert_eq!(h.app.save_project_checked(), SaveResult::NotSaved);
+        assert!(h.app.status_line.starts_with("Finish the edit"), "{}", h.app.status_line);
+        assert!(manifest(&dir) == before);
+        assert_eq!(h.app.request_open_expecting(dir.clone(), None), OpenRequest::Refused);
+        h.take_commands(egui::ViewportId::ROOT);
+        h.close_main_window();
+        assert!(!h.app.files.close_prompt && h.app.status_line.starts_with("Finish the edit"), "{}", h.app.status_line);
+        assert!(h.take_commands(egui::ViewportId::ROOT).contains(&egui::ViewportCommand::CancelClose), "rawDAWg stays open");
+        assert!(h.app.history.owns_gesture(owner), "the drag goes on");
+        // let go: both are in, and saved
+        h.app.history.commit_gesture(owner).unwrap();
+        assert_eq!(h.app.save_project_checked(), SaveResult::Saved, "{}", h.app.status_line);
+        let saved = rawdawg_project::load_project_dir(&dir).unwrap();
+        assert_eq!(saved.mixer.channels[0].name, "Dragged");
+        if controller {
+            assert_ne!(manifest(&dir), before);
+            assert_eq!(saved.channels[0].instrument.state, h.app.project.channels[0].instrument.state);
+            assert!(h.app.midi_dirty.is_empty());
+        } else {
+            assert!(saved.automation.iter().find(|c| c.id == curves[0]).unwrap().points.iter().any(|p| p.value == value), "saved with it");
+        }
+        // a drag alone holds nothing back: what is saved is the project without it
+        h.app.history.begin_gesture(owner).unwrap();
+        h.app.history.preview(owner, &mut h.app.project, rawdawg_project::Command::RenameMixerChannel { id: mixer, name: "Again".into() }).unwrap();
+        assert_eq!(h.app.save_project_checked(), SaveResult::Saved);
+        h.app.history.cancel_gesture(owner, &mut h.app.project).unwrap();
+    }
+    // a plugin window's edit waits as well, and an autosave does not replace what waits
+    let mut autosaved = h.app.project.clone();
+    autosaved.name = "Autosaved".into();
+    autosaved.revision = h.app.history.revision() + 5;
+    rawdawg_project::persist::autosave(&dir, &autosaved).unwrap();
+    assert!(h.app.open_project_checked(dir));
+    h.frame(vec![]);
+    assert_eq!(h.app.files.recovery.len(), 1);
+    let owner = rawdawg_project::GestureOwner(77);
+    h.app.history.begin_gesture(owner).unwrap();
+    h.app.plugin_editor_edits.insert(instance, std::time::Instant::now());
+    h.app.status_line.clear();
+    click(&mut h, "Recover");
+    assert!(h.app.status_line.starts_with("Finish the edit"), "{}", h.app.status_line);
+    assert_ne!(h.app.project.name, "Autosaved");
+    assert_eq!(h.app.files.recovery.len(), 1, "still offered");
+    h.app.history.commit_gesture(owner).unwrap();
+    click(&mut h, "Recover");
+    assert_eq!(h.app.project.name, "Autosaved", "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+#[test]
 fn pattern_automation_is_created_captured_in_both_modes_and_learns_from_midi_controllers() {
     use rawdawg_project::{AutomationMode, Clip, ClipContent, Command, MidiMapping, Track};
     use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
