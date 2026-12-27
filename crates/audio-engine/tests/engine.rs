@@ -6599,7 +6599,9 @@ fn an_export_that_does_not_finish_leaves_the_earlier_files_as_they_were() {
     let last = files.len();
     for at in [ExportStep::Rendering(5 * 256, 0), ExportStep::Writing(0, 0), ExportStep::Writing(last, 0), ExportStep::Publishing] {
         let go_on = |step: ExportStep| match (step, at) {
-            (ExportStep::Rendering(a, _), ExportStep::Rendering(b, _)) | (ExportStep::Writing(a, _), ExportStep::Writing(b, _)) => a != b,
+            // (the first report from there on: which frames are reported is the renderer's business)
+            (ExportStep::Rendering(a, _), ExportStep::Rendering(b, _)) => a < b,
+            (ExportStep::Writing(a, _), ExportStep::Writing(b, _)) => a != b,
             _ => step != at,
         };
         let cancelled = export_with_stems(&p, &opts, format, &mix, &dir, &old, &mut |s| go_on(s));
