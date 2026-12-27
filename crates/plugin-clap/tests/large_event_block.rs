@@ -1,6 +1,6 @@
 //! A host block with thousands of events: the exported CLAP plugin translates, sorts and plays
 //! them without allocating on the audio thread (AGENTS.md: no heap allocation in the audio
-//! callback), and they keep their order.
+//! callback), in the order the host sent them.
 
 use clack_host::events::event_types::*;
 use clack_host::prelude::*;
@@ -55,15 +55,36 @@ fn render(events: &EventBuffer) -> (u64, Vec<f32>) {
     (allocs, ol)
 }
 
-#[test]
-fn a_block_of_thousands_of_events_is_sorted_and_played_without_allocating() {
-    let mut events = EventBuffer::with_capacity(EVENTS as usize + 2);
-    for i in 0..EVENTS {
-        let at = i * BLOCK / EVENTS;
-        events.push(&ParamValueEvent::new(at, ClapId::new(params::FILTER_RESONANCE), Pckn::match_all(), f64::from(i % 7) / 7.0));
-    }
+/// A note, then the synth's filter cutoff at each `(frame, value)`: in time order, as a CLAP host
+/// must send them.
+fn block(cutoffs: &[(u32, f64)]) -> EventBuffer {
+    assert!(cutoffs.is_sorted_by_key(|(at, _)| *at));
+    let mut events = EventBuffer::with_capacity(cutoffs.len() + 1);
     events.push(&NoteOnEvent::new(0, Pckn::new(0u16, 0u16, 69u16, 1u32), 0.9));
-    let (allocs, out) = render(&events);
+    for (at, value) in cutoffs {
+        events.push(&ParamValueEvent::new(*at, ClapId::new(params::FILTER_CUTOFF), Pckn::match_all(), *value));
+    }
+    events
+}
+
+#[test]
+fn a_block_of_thousands_of_events_is_played_in_order_without_allocating() {
+    // about four cutoffs on every frame. The last of each frame is the one that counts: closed in
+    // the first half of the block, open in the second; the others say the opposite
+    let (closed, open) = (0.0, 1.0);
+    let frames: Vec<u32> = (0..EVENTS).map(|i| i * BLOCK / EVENTS).collect();
+    let last = |k: usize| frames.get(k + 1) != Some(&frames[k]);
+    let cutoffs: Vec<(u32, f64)> = (0..frames.len()).map(|k| (frames[k], if (frames[k] < BLOCK / 2) == last(k) { closed } else { open })).collect();
+    let counting: Vec<(u32, f64)> = (0..frames.len()).filter(|k| last(*k)).map(|k| cutoffs[k]).collect();
+    assert_eq!(counting.len(), BLOCK as usize);
+
+    let (allocs, out) = render(&block(&cutoffs));
     assert_eq!(allocs, 0, "the audio thread allocated or freed {allocs} times");
-    assert!(out.iter().all(|s| s.is_finite()) && out.iter().any(|s| s.abs() > 1e-4), "the note plays");
+    assert!(out.iter().all(|s| s.is_finite()));
+    // every cutoff was applied, in the order sent: it sounds as with only those that count
+    let (_, expected) = render(&block(&counting));
+    assert_eq!(out, expected);
+    let peak = |out: &[f32]| out.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+    let (first, second) = out.split_at(BLOCK as usize / 2);
+    assert!(peak(first) < 0.01 && peak(second) > 0.1, "closed ({}), then open ({})", peak(first), peak(second));
 }
