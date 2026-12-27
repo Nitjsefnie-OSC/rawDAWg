@@ -107,7 +107,7 @@ pub struct MixerNode {
     pub latency_in: u32,
     pub latency_out: u32,
     /// The audio clips playing into this node, delayed by `latency_in` like its other sources.
-    /// `None`: no clip plays here, or nothing here is late, and clips go straight into `buffer`.
+    /// `None`: nothing here is late, and clips go straight into `buffer`.
     pub clips: Option<ClipBus>,
 }
 
@@ -912,10 +912,11 @@ pub fn compile_with(
     let loop_frames = (song_schedule.loop_start_frame, song_schedule.loop_end_frame);
     let (audio_clips, stream_worker) = audio_clip_nodes(project, &tempo, rate, master_index, assets, loop_frames);
     let _ = Db::UNITY;
-    for clip in &audio_clips {
-        let node = &mut mixer[clip.mixer_index];
+    // (whether or not a clip plays there: when an edit takes the last one away, what of it is on
+    // its way still has to come out)
+    for node in mixer.iter_mut() {
         let need = node.latency_in as usize;
-        if need > 0 && node.clips.is_none() {
+        if need > 0 {
             node.clips = Some(ClipBus { buffer: AudioBuffer::new(2, max_frames), comp_frames: need, comp: [DelayLine::new(need), DelayLine::new(need)] });
         }
     }

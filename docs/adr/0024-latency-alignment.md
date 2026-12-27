@@ -19,6 +19,8 @@ it. Everything that belongs to a position is delayed to the audio of that positi
 
 1. **Audio clips** are summed in a bus of their mixer channel (`ClipBus`) and delayed by the
    channel's input latency. A channel without latency has no bus, and clips go straight into it.
+   A late one has it whether or not a clip plays there: the bus lives as long as the latency, so
+   what of a clip is on its way still comes out when an edit takes the last clip away.
 2. **Clicks.** The metronome and the count-in are delayed by the latency of the whole mix.
 3. **Sidechain.** A channel's sidechain signal is delayed by each insert it passes, bypassed or
    not, so the next one gets it with the audio.
@@ -62,6 +64,8 @@ empty: a gap as long as the latency, as for the other paths before this change).
 
 ## Accepted limitations
 
+- What is on its way over a connection that an edit removes (an instrument, a mixer channel, a
+  send, a sidechain) ends with the connection, as it did before.
 - **Monitored input is not delayed.** It would make singers and players hear themselves late. A
   channel that monitors and also plays late material does not line up at its inserts.
 - A knob turned by hand, or by a MIDI controller, acts at once.

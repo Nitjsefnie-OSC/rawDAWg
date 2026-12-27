@@ -321,6 +321,40 @@ fn a_deleted_curve_still_reaches_the_audio_it_was_played_with() {
 }
 
 #[test]
+fn a_deleted_clip_is_heard_up_to_where_it_was_deleted() {
+    // the only clip of the master, and of a late strip, is deleted while it plays (from 12 000
+    // frames, block 47, for 0.5 s): what of it was on its way still comes out
+    let (mut p, _) = synth(&[(0, 240, 69)], vec![latency_insert(4096)]);
+    let bus = strip(&mut p, "Bus", vec![]);
+    p.mixer.channels.iter_mut().find(|m| m.name == "Strip").unwrap().output_id = Some(bus);
+    for (on, to) in [("the master", None), ("a strip", Some(bus))] {
+        let mut p = p.clone();
+        let dir = add_clips("deleted", &mut p, &[to], 480);
+        let mut deleted = p.clone();
+        deleted.clips.clear();
+        // or moved to a mixer channel with nothing late
+        let mut moved = p.clone();
+        let prompt_strip = strip(&mut moved, "Prompt", vec![]);
+        moved.tracks[0].mixer_id = Some(prompt_strip);
+        let mut before_move = moved.clone();
+        before_move.tracks[0].mixer_id = to;
+        for (what, a, b) in [("deleted", &p, &deleted), ("moved", &before_move, &moved)] {
+            for edits in [&[70usize][..], &[70, 75], &[70, 71, 72, 90]] {
+                // deleted, undone, deleted again
+                let play = |a: &Project, b: &Project| {
+                    let edits: Vec<_> = edits.iter().enumerate().map(|(i, at)| (*at, if i % 2 == 0 { b } else { a })).collect();
+                    played_edited(a, Some(&dir), vec![EngineCommand::SetMode(TransportMode::Song), EngineCommand::Play], 60_000, &edits)
+                };
+                let reference = play(&prompt(a), &prompt(b));
+                assert!(peak(&reference[70 * 256 - 1000..70 * 256]) > 0.05, "it plays when it is {what}");
+                assert_shifted(&format!("{what} on {on}, {edits:?}"), &play(a, b), &reference, 4096);
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+}
+
+#[test]
 fn an_export_and_its_stems_start_with_the_song_and_hold_its_end() {
     let (late, dir) = {
         let (mut p, _) = synth(&[(0, 240, 69), (3360, 480, 64)], vec![latency_insert(LATENCY)]);
