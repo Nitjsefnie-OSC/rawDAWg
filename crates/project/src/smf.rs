@@ -21,6 +21,8 @@ pub enum SmfError {
     SmpteTiming,
     #[error("the file has no note events")]
     Empty,
+    #[error("the file is too long: its events reach past what a project can hold (about 18 years at 120 BPM)")]
+    TooLong,
     #[error("could not write MIDI: {0}")]
     Write(String),
 }
@@ -77,12 +79,15 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
     }
     let mut raws: Vec<Raw> = Vec::new();
     let mut sysex = 0usize;
+    // where the file ends: its last event of any kind, the End Of Track of its longest track included
+    let mut file_end = 0i64;
     for (ti, track) in smf.tracks.iter().enumerate() {
         let mut abs = 0u64;
         let mut raw = Raw { name: String::new(), events: Vec::new(), program: None };
         for ev in track {
             abs += u64::from(ev.delta.as_int());
             let tick = scale_tick(abs, ppq);
+            file_end = file_end.max(tick);
             match &ev.kind {
                 TrackEventKind::Midi { channel, message } => {
                     if let MidiMessage::ProgramChange { program } = message
@@ -167,6 +172,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
     }
     let mut tracks = Vec::new();
     let mut end_tick = 0i64;
+    let mut unfinished = 0usize;
     for raw in split {
         let mut notes: Vec<Note> = Vec::new();
         let mut controllers = Vec::new();
@@ -251,24 +257,31 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                 _ => {}
             }
         }
-        // notes still open at the end close at the last event
+        // notes never let go end where their key is struck again, or where the file ends. Those
+        // struck on one tick end together: one look ahead for all of them
         for (slot, q) in open.iter_mut().enumerate() {
-            while let Some((on, vel)) = q.pop_front() {
-                let dur = (end_tick - on).max(PPQ / 4);
-                notes.push(Note {
-                    unlatch_keeps: false,
-                    unlatch_spares_steps: false,
-                    unlatch: None,
-                    order: None,
-                    choke: None,
-                    id: NoteId::new(),
-                    tick: Tick(on),
-                    duration_ticks: Tick(dur),
-                    pitch: (slot % 128) as u8,
-                    velocity: vel,
-                    channel: (slot / 128) as u8,
-                });
-                warnings.push(format!("note {} without note-off closed at the end", slot % 128));
+            let mut hits = q.make_contiguous().chunk_by(|a, b| a.0 == b.0).peekable();
+            while let Some(together) = hits.next() {
+                let on = together[0].0;
+                let end = hits.peek().map_or(file_end, |next| next[0].0);
+                let dur = if end > on { end - on } else { PPQ / 4 };
+                end_tick = end_tick.max(on + dur);
+                unfinished += together.len();
+                for (_, vel) in together {
+                    notes.push(Note {
+                        unlatch_keeps: false,
+                        unlatch_spares_steps: false,
+                        unlatch: None,
+                        order: None,
+                        choke: None,
+                        id: NoteId::new(),
+                        tick: Tick(on),
+                        duration_ticks: Tick(dur),
+                        pitch: (slot % 128) as u8,
+                        velocity: *vel,
+                        channel: (slot / 128) as u8,
+                    });
+                }
             }
         }
         if notes.is_empty() && controllers.is_empty() {
@@ -277,11 +290,21 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
         notes.sort_by_key(|n| (n.tick.0, n.pitch));
         tracks.push(ImportedTrack { name: raw.name, midi_channel, program: raw.program, notes, controllers });
     }
+    if unfinished > 0 {
+        warnings.push(format!("{unfinished} note(s) without a note-off end at the next hit of their key, or where the file ends"));
+    }
     if tracks.iter().all(|t| t.notes.is_empty()) {
         return Err(SmfError::Empty);
     }
     let bar0 = i64::from(meter[0].numerator) * (4 * PPQ / i64::from(meter[0].denominator));
     let length = ((end_tick.max(1) + bar0 - 1) / bar0 * bar0).max(bar0);
+    // everything the import puts into the project lies within what a project can hold, or none of it
+    // goes in: a project past that is one that no save accepts. (Every note ends inside the length;
+    // a bend or a pressure may lie past it.)
+    let last = [Some(length), tempo.last().map(|t| t.tick.0), meter.last().map(|m| m.tick.0)].into_iter().flatten();
+    if last.chain(tracks.iter().flat_map(|t| t.controllers.last()).map(|c| c.tick.0)).any(|t| t > crate::validate::MAX_TICK) {
+        return Err(SmfError::TooLong);
+    }
     Ok(MidiImport { name: name.to_owned(), tempo, meter, tracks, length_ticks: Tick(length), warnings })
 }
 

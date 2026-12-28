@@ -3418,6 +3418,47 @@ fn browser_search_filters_and_favorites_sort_first_and_effects_add_to_the_select
 }
 
 #[test]
+fn a_rack_preset_too_many_and_a_midi_file_without_note_offs_leave_a_project_that_saves() {
+    // issues #114 and #112
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-saveable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut h = Harness::with_preset(None, Some("mixer"));
+    h.app.save_project_as(root.join("Song"));
+    let master = h.app.project.mixer.master_id;
+    let effects = |h: &Harness| h.app.project.mixer_channel(master).unwrap().inserts.len();
+    let gain = rawdawg_effects::CATALOG[0].type_id;
+    let chain: Vec<_> = (0..12).map(|_| rawdawg_project::Instance::native(gain, serde_json::Value::Null)).collect();
+    let rack = root.join("Rack.rawdawgpreset");
+    rawdawg_project::preset::write_preset(&rack, &rawdawg_project::preset::PresetManifest::new_rack("Rack", &chain), &[]).unwrap();
+    h.app.mixer.selected = Some(master);
+    h.app.mixer.rack_preset_path = rack.display().to_string();
+    for (loads, held) in [(1, 12), (2, 24), (3, 24)] {
+        click_menu_item(&mut h, "Rack preset…", "Load");
+        assert_eq!(effects(&h), held, "after {loads} loads: {}", h.app.status_line);
+    }
+    assert_eq!(h.app.status_line, "Edit rejected: Master holds 32 effects already, the most a mixer channel can");
+    // as a preset file opened from the browser
+    h.app.status_line.clear();
+    h.app.import_preset_file(&rack);
+    assert!(h.app.status_line.starts_with("Edit rejected"), "{}", h.app.status_line);
+    assert_eq!(effects(&h), 24);
+    // a drum file of note-ons only, three bars
+    let mut file = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x40".to_vec();
+    file.extend([0, 0x99, 36, 100]);
+    file.extend((1..12).flat_map(|_| [0x83, 0x60, 0x99, 36, 100]));
+    file.extend([0, 0xff, 0x2f, 0]);
+    file[21] = (file.len() - 22) as u8;
+    let midi = root.join("drums.mid");
+    std::fs::write(&midi, file).unwrap();
+    h.app.import_midi_file(&midi);
+    assert_eq!(h.app.project.patterns.last().unwrap().lanes.iter().map(|l| l.notes.len()).sum::<usize>(), 12, "{}", h.app.status_line);
+    h.app.save_project_checked();
+    assert!(!h.app.history.is_dirty(), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn projects_save_as_autosave_recover_lock_and_relink() {
     use rawdawg_project::{Command, Note};
     use rawdawg_types::NoteId;
@@ -21519,4 +21560,35 @@ fn a_damaged_soundfont_is_refused_without_a_crash() {
     assert!(h.app.status_line.contains("malformed chunk: RIFF size 0"), "{}", h.app.status_line);
     assert!(h.app.import_asset_only(&file).is_err_and(|e| e.contains("malformed chunk: RIFF size 0")));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_midi_file_with_more_than_a_project_can_hold_changes_nothing() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-midi-too-much-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // a type 1 file, one quarter note a tick: a track that begins a note and then holds `far` markers
+    // as far apart as the format allows, `tracks` times
+    let file = |name: &str, tracks: u16, far: usize| {
+        let mut track = vec![0x00, 0x90, 60, 100];
+        (0..far).for_each(|_| track.extend([0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0x06, 0x01, b'x']));
+        track.extend([0x01, 0xFF, 0x2F, 0x00]);
+        let mut bytes = [&b"MThd"[..], &[0, 0, 0, 6, 0, 1], &tracks.to_be_bytes(), &[0, 1]].concat();
+        for _ in 0..tracks {
+            bytes.extend([&b"MTrk"[..], &(track.len() as u32).to_be_bytes(), &track].concat());
+        }
+        let path = root.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let mut h = Harness::new(None);
+    let before = h.app.project.clone();
+    for (path, why) in [(file("long.mid", 1, 5), "too long"), (file("wide.mid", 200, 0), "limit exceeded: mixer channels")] {
+        h.app.import_midi_file(&path);
+        assert!(h.app.status_line.starts_with("MIDI import failed") && h.app.status_line.contains(why), "{}", h.app.status_line);
+        assert!(h.app.project == before && !h.app.history.can_undo(), "{why}");
+    }
+    h.app.import_midi_file(&file("fine.mid", 2, 0));
+    assert!(h.app.status_line.starts_with("Imported 2 MIDI track(s)"), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(&root);
 }

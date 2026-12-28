@@ -191,7 +191,7 @@ fn smf_seeds() -> Vec<Vec<u8>> {
 fn run_smf(bytes: &[u8]) {
     let Ok(imp) = rawdawg_project::smf::import(bytes, "fuzz") else { return };
     crate::mark_accepted();
-    assert!(imp.length_ticks.0 >= 0, "negative import length");
+    assert!((1..=rawdawg_project::validate::MAX_TICK).contains(&imp.length_ticks.0), "import length out of range");
     for t in &imp.tracks {
         for n in &t.notes {
             assert!(n.tick.0 >= 0 && n.duration_ticks.0 > 0 && n.pitch <= 127, "imported note out of range: {n:?}");
