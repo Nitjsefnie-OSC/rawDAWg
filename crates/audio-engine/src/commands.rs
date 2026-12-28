@@ -154,8 +154,9 @@ pub enum Recorded {
     /// Recording started with the block that begins at this project frame and transport clock,
     /// played in this transport mode with the plan of this revision (its tempo map): the first
     /// block recorded after Rec on and Play (a count-in records nothing). The take is of this
-    /// mode and tempo, whatever the toolbar and the project say by the time the reader takes it.
-    Start { frame: i64, clock: i64, mode: TransportMode, revision: u64 },
+    /// mode and tempo, whatever the toolbar and the project say by the time the reader takes it,
+    /// and was played to a mix heard `latency` frames late.
+    Start { frame: i64, clock: i64, mode: TransportMode, revision: u64, latency: u32 },
     /// A live event the engine applied while recording.
     Event(RecordedEvent),
     /// What an All Notes Off, a cancellation or a panic did in an arpeggiator to a press, at this
