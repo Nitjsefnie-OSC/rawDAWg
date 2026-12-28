@@ -22,6 +22,7 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - Commands after the review fixes (Ubuntu 22.04 on WSL2, 2026-12-27, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1529 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`).
 - `main` at `afb9c1d` merged in (2026-12-27); approved in review that day, no change of its own.
 - Commands after it, with `main` at `afb9c1d` merged in (Ubuntu 22.04 on WSL2, 2026-12-27, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1,532 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`).
+- Approved in the review of 2026-12-28; `main` at `fe2fcc8` merged in since, no change of its own. Commands (Ubuntu 22.04 on WSL2, 2026-12-28, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1,534 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`).
 
 ### A typed export name is a valid name in the folder it was typed for (2026-12-27, IO-06, issue #265, branch `fix/typed-export-filename`, a contributor's, from `main` at `9626518`)
 
