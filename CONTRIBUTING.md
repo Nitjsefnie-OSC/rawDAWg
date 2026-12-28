@@ -102,8 +102,9 @@ Longer runs, when your change touches them: `cargo xtask fuzz` (parsers),
   CLI, and the user-facing documentation (`docs/USER_GUIDE.md`) together.
 - Fill in the pull request template, including the commands you ran and their actual output.
 - CI must be green on Ubuntu and Windows.
-- Update `PROGRESS.md` and `docs/verification/requirements.md` with the evidence for the
-  requirement IDs you touched; add an ADR under `docs/adr/` for decisions.
+- Update `docs/verification/requirements.md` with the evidence for the requirement IDs you
+  touched, and `docs/verification/open-gates.md` when your change leaves a manual check open or closes one; add an ADR under
+  `docs/adr/` for decisions.
 - Commit messages say what changed and why, in the imperative or as a summary of the change.
 
 ## Releases

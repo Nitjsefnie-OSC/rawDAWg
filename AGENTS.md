@@ -44,8 +44,8 @@ choose the least surprising option consistent with the product requirements.
 
 Living records (keep them current as you work):
 
-- `PROGRESS.md`: current state, decisions, commands with exit statuses, open gates, next action.
-  Read **Current state**, **Open gates** and **Next action** first.
+- `docs/verification/open-gates.md`: what is not verified yet and how to verify it. Edit it only
+  when a gate opens, changes or closes.
 - `docs/verification/requirements.md`: per-requirement status and evidence.
 - `docs/adr/NNNN-*.md`: architecture decisions (context, decision, alternatives, compatibility;
   for a feature, also scope, invariants, failure model, accepted limitations and verification).
@@ -76,8 +76,9 @@ Code (Cargo workspace, toolchain pinned in `rust-toolchain.toml`):
 
 ## How to work
 
-1. **Orient.** Read the relevant docs, `PROGRESS.md`, the branch and the working tree. Inspect
-   upstream documentation and the actual dependency APIs (in `~/.cargo/registry`) before coding.
+1. **Orient.** Read the relevant docs, `docs/verification/open-gates.md`, the branch and its pull
+   request, recent history (`git log`) and the working tree. Inspect upstream documentation and
+   the actual dependency APIs (in `~/.cargo/registry`) before coding.
 2. **Plan nontrivial features before implementing them.** Write an implementation plan and, where
    the feature involves a decision, an ADR. Either one defines:
    - **Scope:** what the feature changes and what it leaves untouched.
@@ -93,13 +94,15 @@ Code (Cargo workspace, toolchain pinned in `rust-toolchain.toml`):
    behaviour, test it, connect it to the real UI or CLI flow, update the user guide and the
    evidence, then move on. Never build empty crates or scaffolding first. Every milestone has a
    usable checkpoint, even on a headless machine.
-4. **Keep the records.** `PROGRESS.md` holds facts only: milestone, requirement IDs, tasks and
-   their checkboxes, decisions, evidence paths, exact commands with exit statuses, open manual and
-   platform gates, blockers, and the next action. Update it, and `docs/verification/requirements.md`
-   (requirement IDs with evidence), as you go. Record decisions as ADRs.
+4. **Keep the records, each in one place.** What a change did, the exact commands with their exit
+   statuses, and what was not run go in its pull request's description (in the commit message for
+   a commit straight to `main`). Requirement IDs with evidence go in
+   `docs/verification/requirements.md`, open manual and platform gates in
+   `docs/verification/open-gates.md`, decisions in ADRs, bugs in GitHub issues. Do not start a
+   log that every change appends to: `PROGRESS.md` was one, and it conflicted at every merge.
 5. **Do not stop at a plan.** Implement, and continue with later work while time and context
    allow. Before your context runs out, write the exact status and the next concrete action to
-   `PROGRESS.md`.
+   the feature's plan in `docs/plans/`, or to the pull request when it has no plan.
 6. **Ask the owner** only for irreversible or product-level decisions; continue independent work
    meanwhile.
 
@@ -181,8 +184,9 @@ packages for Ubuntu and Windows.
   it. A test that survives its mutation is not evidence.
 - **Never fabricate evidence.** If the environment cannot run the GUI, real audio devices, MIDI
   hardware, Windows, external hosts, validators or packaging installs, run what is available, mark
-  the rest `BLOCKED` or `NOT RUN` in `PROGRESS.md`, and continue with independent work. Never
-  declare those gates passed.
+  the rest `BLOCKED` or `NOT RUN` in the pull request and, when it stays open after the merge, in
+  `docs/verification/open-gates.md`, and continue with independent work. Never declare those gates
+  passed.
 
 ## Definition of done
 
@@ -204,8 +208,8 @@ packages for Ubuntu and Windows.
   requires.
 - **Pushes:** push to `main` only after the owner explicitly approves that batch; approval for one
   push does not cover the next. If the remote has new commits, rebase onto it (never force).
-  After pushing, check the CI run (`gh run list`, `gh run view`) and record its result in
-  `PROGRESS.md`.
+  After pushing, check the CI run (`gh run list`, `gh run view`) and report its result; do not
+  commit it.
 - **Issues:** bugs found in manual GUI passes are filed as GitHub issues on `rawdawg-audio/rawDAWg`.
   Reference the fixing commit when closing one, and close issues only when the owner asks.
 - Never access secrets, publish packages or releases, run elevated commands, or install anything

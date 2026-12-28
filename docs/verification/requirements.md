@@ -2,7 +2,7 @@
 
 Status values: **PASS**, **FAIL**, **BLOCKED**, **NOT RUN**, or **PARTIAL** (implemented subset with passing evidence; remaining scope listed). Evidence paths are relative to the repository; `target/verification/` artifacts are produced by `cargo xtask verify`.
 
-Build under test: workspace at the commit recorded in `PROGRESS.md`; Rust 1.99.0; Ubuntu 22.04 (WSL2) locally. Windows evidence comes only from CI (`.github/workflows/ci.yml`) and is NOT RUN until the workflow has executed on a Windows runner.
+Build under test: the commit this file is in; Rust 1.99.0; Ubuntu 22.04 (WSL2) locally. Windows evidence comes only from CI (`.github/workflows/ci.yml`) and is NOT RUN until the workflow has executed on a Windows runner.
 
 | ID | Status | Milestone | Evidence / notes |
 |---|---|---|---|
@@ -79,4 +79,4 @@ Build under test: workspace at the commit recorded in `PROGRESS.md`; Rust 1.99.0
 
 ## Manual / platform gates currently open
 
-See `PROGRESS.md` → "Open gates" for HW-01, GUI-01, PL-03/04/05, Windows CI and packaging.
+See [`open-gates.md`](open-gates.md). Where a row says "see PROGRESS.md" it means the work log kept until 2026-12-28: `git show addba08:PROGRESS.md`.
