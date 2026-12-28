@@ -27,6 +27,6 @@
 - [ ] Nothing new on the audio thread allocates, locks, blocks, does I/O, logs or can panic.
 - [ ] Every new `unsafe` block has a `SAFETY:` comment stating its invariants.
 - [ ] Tests exercise the real behaviour (no hard-coded success, fake buffers or skipped assertions).
-- [ ] `docs/USER_GUIDE.md`, `PROGRESS.md` and `docs/verification/requirements.md` are updated where behaviour changed; decisions have an ADR.
+- [ ] `docs/USER_GUIDE.md` and `docs/verification/requirements.md` are updated where behaviour changed; decisions have an ADR; `docs/verification/open-gates.md` lists every new check that stays open after the merge.
 - [ ] New dependencies are from crates.io, pinned, and pass `cargo deny check`.
 - [ ] No copyrighted material that is not ours (sample libraries, plugins, other people's music) is added.

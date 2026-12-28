@@ -7,7 +7,8 @@ body:
     attributes:
       value: |
         Before asking, please check the user guide (`docs/USER_GUIDE.md`), especially the
-        keyboard map and troubleshooting sections, and `PROGRESS.md` for known limitations.
+        keyboard map and troubleshooting sections, and `docs/verification/open-gates.md` for what is not
+        verified yet.
   - type: textarea
     id: question
     attributes:
