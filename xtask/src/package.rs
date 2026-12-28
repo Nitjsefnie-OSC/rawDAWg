@@ -653,7 +653,7 @@ pub fn deb_changelog(root: &Path) -> String {
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| "Wed, 25 Nov 2026 00:00:00 +0000".into());
     format!(
-        "{PACKAGE} ({deb_ver}) unstable; urgency=medium\n\n  * {DISPLAY_NAME} {ver} built from source. See /usr/share/doc/{PACKAGE}/README.md\n    and the project's PROGRESS.md for what this version contains and which\n    release gates remain open.\n\n -- {MAINTAINER}  {date}\n",
+        "{PACKAGE} ({deb_ver}) unstable; urgency=medium\n\n  * {DISPLAY_NAME} {ver} built from source. See /usr/share/doc/{PACKAGE}/README.md\n    for what this version contains, and docs/verification/open-gates.md in\n    its source for which release gates remain open.\n\n -- {MAINTAINER}  {date}\n",
         ver = version(),
         deb_ver = deb_version()
     )
