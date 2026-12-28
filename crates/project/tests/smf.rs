@@ -2,9 +2,9 @@
 //! program), type 0 split, PPQ conversion, overlapping equal pitches, SMPTE rejection.
 
 use rawdawg_project::smf::{SmfError, export_song, import};
-use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, MeterPoint, Note, Project, TempoPoint, Track};
+use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, MeterPoint, Note, Pattern, Project, TempoPoint, Track};
 use rawdawg_types::units::{PPQ, Tick, UsPerQuarter};
-use rawdawg_types::{ClipId, ControllerEventId, NoteId, TrackId};
+use rawdawg_types::{ClipId, ControllerEventId, NoteId, PatternId, TrackId};
 
 fn song() -> Project {
     let mut p = Project::new_default("smf-song", serde_json::json!({}));
@@ -106,13 +106,17 @@ fn file(format: midly::Format, ppq: u16, tracks: Vec<Vec<(u32, midly::TrackEvent
     let mut smf = midly::Smf::new(midly::Header::new(format, midly::Timing::Metrical(midly::num::u15::new(ppq))));
     for t in tracks {
         let mut track: midly::Track = t.into_iter().map(|(d, kind)| midly::TrackEvent { delta: u28::new(d), kind }).collect();
-        track.push(midly::TrackEvent { delta: u28::new(0), kind: midly::TrackEventKind::Meta(midly::MetaMessage::EndOfTrack) });
+        if track.last().is_none_or(|e| e.kind != END) {
+            track.push(midly::TrackEvent { delta: u28::new(0), kind: END });
+        }
         smf.tracks.push(track);
     }
     let mut out = Vec::new();
     smf.write_std(&mut out).unwrap();
     out
 }
+
+const END: midly::TrackEventKind<'static> = midly::TrackEventKind::Meta(midly::MetaMessage::EndOfTrack);
 
 fn note_on(ch: u8, key: u8, vel: u8) -> midly::TrackEventKind<'static> {
     midly::TrackEventKind::Midi { channel: midly::num::u4::new(ch), message: midly::MidiMessage::NoteOn { key: midly::num::u7::new(key), vel: midly::num::u7::new(vel) } }
@@ -150,6 +154,105 @@ fn type0_splits_channels_scales_ppq_and_keeps_programs() {
     assert_eq!(drums.notes[0].duration_ticks, Tick(480));
     assert_eq!(imp.tempo[0].us_per_quarter, UsPerQuarter(600_000));
     assert_eq!(imp.length_ticks, Tick(PPQ * 4), "rounded up to a whole bar");
+}
+
+#[test]
+fn notes_without_a_note_off_end_inside_the_imported_pattern() {
+    // issue #112: they reached past the pattern's end, and the project could not be saved
+    let ends = |bytes: &[u8]| {
+        let imp = import(bytes, "open").unwrap();
+        let mut p = Project::new_default("m", serde_json::json!({}));
+        let lane = rawdawg_project::Lane { channel_id: p.channels[0].id, notes: imp.tracks[0].notes.clone(), controllers: vec![] };
+        let pattern = Pattern { id: PatternId::new(), name: "midi".into(), color: None, length_ticks: imp.length_ticks, steps: 16, step_ticks: Tick(PPQ / 4), lanes: vec![lane] };
+        p.patterns.push(pattern);
+        rawdawg_project::validate(&p).unwrap();
+        (imp.length_ticks.0, imp.tracks[0].notes.iter().map(|n| (n.pitch, n.tick.0, n.end_tick().0)).collect::<Vec<_>>())
+    };
+    // a drum track of note-ons only, three bars long: a hit lasts to the next one on its key
+    let mut hits = vec![(0, note_on(9, 36, 100)), (0, note_on(9, 42, 100))];
+    hits.extend((1..12).map(|_| (960, note_on(9, 36, 100))));
+    let (length, notes) = ends(&file(midly::Format::Parallel, 960, vec![hits]));
+    assert_eq!(length, 3 * 3840);
+    assert_eq!(notes.len(), 13);
+    assert_eq!(notes[..3], [(36, 0, 960), (42, 0, 10_560), (36, 960, 1920)]);
+    assert_eq!(notes[12], (36, 10_560, 10_800));
+    // the last note of a song lost its note-off just before the bar's end: it ends with the file
+    let (length, notes) = ends(&file(midly::Format::Parallel, 960, vec![vec![(0, note_on(0, 60, 100)), (3788, note_on(0, 64, 100)), (52, note_off(0, 60))]]));
+    assert_eq!((length, notes[1]), (3840, (64, 3788, 3840)));
+    // the file goes on after its last note, to an End Of Track (one bar, PPQ 480), its own or that
+    // of a longer track (three bars): that is where the note ends
+    let one = || vec![(0, note_on(0, 60, 100)), (1920, END)];
+    assert_eq!(ends(&file(midly::Format::Parallel, 480, vec![one()])), (3840, vec![(60, 0, 3840)]));
+    assert_eq!(ends(&file(midly::Format::SingleTrack, 480, vec![one()])), (3840, vec![(60, 0, 3840)]));
+    assert_eq!(ends(&file(midly::Format::Parallel, 480, vec![one(), vec![(5760, END)]])), (11_520, vec![(60, 0, 11_520)]));
+    // struck together, they end together; one struck where the file ends is still heard
+    let hits = vec![(0, note_on(0, 60, 100)), (0, note_on(0, 60, 90)), (960, note_on(0, 60, 80)), (0, note_on(0, 60, 70))];
+    assert_eq!(ends(&file(midly::Format::Parallel, 960, vec![hits])).1, [(60, 0, 960), (60, 0, 960), (60, 960, 1200), (60, 960, 1200)]);
+}
+
+#[test]
+fn a_file_longer_than_a_project_can_be_is_refused() {
+    use rawdawg_project::smf::SmfError;
+    use rawdawg_project::validate::MAX_TICK;
+    // one quarter note a tick: each step is as long as the format allows
+    const STEP: u32 = (1 << 28) - 1;
+    let text = || midly::TrackEventKind::Meta(midly::MetaMessage::Marker(b"x"));
+    let bend = || midly::TrackEventKind::Midi { channel: midly::num::u4::new(0), message: midly::MidiMessage::PitchBend { bend: midly::PitchBend::from_int(100) } };
+    let tempo = || midly::TrackEventKind::Meta(midly::MetaMessage::Tempo(midly::num::u24::new(400_000)));
+    let meter = || midly::TrackEventKind::Meta(midly::MetaMessage::TimeSignature(3, 2, 24, 8));
+    let far = |last: midly::TrackEventKind<'static>, open: bool| {
+        let mut track = vec![(0, note_on(0, 60, 100))];
+        if !open {
+            track.push((1, note_off(0, 60)));
+        }
+        track.extend((0..4).map(|_| (STEP, text())));
+        track.push((STEP, last));
+        import(&file(midly::Format::Parallel, 1, vec![track]), "far")
+    };
+    // an unfinished note would last to there; a tempo, a meter or a bend would lie there
+    for (what, last, open) in [("a note", text(), true), ("a note-off", note_off(0, 60), true), ("a tempo", tempo(), false), ("a meter", meter(), false), ("a bend", bend(), false)]
+    {
+        assert!(matches!(far(last, open), Err(SmfError::TooLong)), "{what}");
+    }
+    // text alone puts nothing into the project
+    assert_eq!(far(text(), false).unwrap().length_ticks, Tick(4 * PPQ));
+    // the limit itself is in reach, in whole bars: the last bar that fits, and the one after it
+    let bars = MAX_TICK / (4 * PPQ);
+    for (bar, fits) in [(bars, true), (bars + 1, false)] {
+        let mut left = u32::try_from(bar * 4).unwrap();
+        let mut track = vec![(0, note_on(0, 60, 100))];
+        while left > STEP {
+            track.push((STEP, text()));
+            left -= STEP;
+        }
+        track.push((left, note_off(0, 60)));
+        let imp = import(&file(midly::Format::Parallel, 1, vec![track]), "limit");
+        assert_eq!(imp.as_ref().map(|i| i.length_ticks.0 <= MAX_TICK).unwrap_or(false), fits, "{bar} bars: {imp:?}");
+    }
+}
+
+#[test]
+fn a_file_of_note_ons_on_one_tick_imports_in_one_pass() {
+    // looking ahead for each of them would compare each with all that follow: 31 billion times
+    const NOTES: usize = 250_000;
+    let bytes = file(midly::Format::Parallel, 960, vec![vec![(0, note_on(0, 60, 100)); NOTES]]);
+    let started = std::time::Instant::now();
+    let imp = import(&bytes, "chord").unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+    assert_eq!((imp.tracks[0].notes.len(), imp.warnings.len()), (NOTES, 1), "one warning says how many");
+}
+
+#[test]
+fn a_pattern_with_a_note_past_its_end_is_refused() {
+    let mut p = Project::new_default("m", serde_json::json!({}));
+    let bytes = file(midly::Format::Parallel, 960, vec![vec![(0, note_on(0, 60, 100)), (4000, note_off(0, 60))]]);
+    let imp = import(&bytes, "x").unwrap();
+    let lane = rawdawg_project::Lane { channel_id: p.channels[0].id, notes: imp.tracks[0].notes.clone(), controllers: vec![] };
+    let pattern = Pattern { id: PatternId::new(), name: "x".into(), color: None, length_ticks: Tick(3840), steps: 16, step_ticks: Tick(PPQ / 4), lanes: vec![lane] };
+    let before = p.clone();
+    assert!(rawdawg_project::Command::AddPattern { pattern: pattern.clone() }.apply(&mut p).is_err());
+    assert_eq!(p, before);
+    rawdawg_project::Command::AddPattern { pattern: Pattern { length_ticks: Tick(7680), ..pattern } }.apply(&mut p).unwrap();
 }
 
 #[test]
