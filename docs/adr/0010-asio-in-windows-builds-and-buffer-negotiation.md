@@ -578,7 +578,7 @@ project licence ever changes to something GPL-incompatible, Windows builds need 
   package run in GitHub Actions on `windows-2022`; that run is pending a push.
 - No ASIO driver, no Scarlett and no Windows machine were available: enumeration and selection
   of the Focusrite driver, the negotiated buffer, the reported latency and stability at 64 and
-  128 frames are gate **HW-02** in `PROGRESS.md`, with the exact steps.
+  128 frames are gate **HW-02** in `docs/verification/open-gates.md`, with the exact steps.
 - An input and an output on one ASIO driver: the order they are built and started in (input
   paused, output, input started) follows from CPAL's source, not from a run on a driver; nor
   was the refusal to list ASIO drivers while an ASIO input is open (no test can hold an open

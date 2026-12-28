@@ -323,7 +323,7 @@ jobs:
 
           > Packages are **unsigned** (Windows SmartScreen will warn). Release gates that need real
           > audio hardware, a manual GUI pass or independent plugin hosts are tracked as open in
-          > [PROGRESS.md](https://github.com/${{ github.repository }}/blob/${TAG}/PROGRESS.md).
+          > [the list of open gates](https://github.com/${{ github.repository }}/blob/${TAG}/docs/verification/open-gates.md).
 
           | Platform | File |
           |---|---|

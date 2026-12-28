@@ -600,7 +600,7 @@ checkpoint.
 | U5 | The rack row shows **ARP** while on and not while off; clicking it opens the channel's instrument view |
 | U6 | Escape (panic) with a latched arpeggio playing: the channel falls silent and stays silent |
 
-### Not provable here (stays open, recorded in `PROGRESS.md`)
+### Not provable here (stays open, recorded in `docs/verification/open-gates.md`)
 
 - Listening with a real MIDI keyboard and sustain pedal: feel of the first step, pedal
   behaviour, latch (MIDI-01, HW-02).
