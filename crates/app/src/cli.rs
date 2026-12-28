@@ -224,6 +224,9 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
             stats.dropped_events,
             stats.realtime_factor
         );
+        for f in &stats.still_there {
+            eprintln!("warning: a file of an earlier export could not be removed: {}", f.display());
+        }
         let warnings = stats.warnings();
         for w in &warnings {
             eprintln!("warning: {w}");

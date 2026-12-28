@@ -6694,6 +6694,71 @@ fn an_export_can_have_the_longest_name_a_file_can_have() {
 }
 
 #[test]
+fn an_export_names_the_earlier_stems_it_could_not_remove() {
+    use rawdawg_audio_engine::offline::{ExportFormat, export_with_stems};
+    // review of 2026-12-28 (6526474417): it reported success, with a stem of a deleted strip beside
+    // the new ones, and said nothing
+    let root = std::env::temp_dir().join(format!("rawdawg-export-stuck-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (dir, held) = (root.join("stems"), root.join("held"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&held).unwrap();
+    let p = project_with_notes(&[(0, 960, 69)]);
+    let opts = OfflineOptions { tail_seconds: 0.1, ..Default::default() };
+    let (mix, goes) = (root.join("mix.wav"), dir.join("08-gone.wav"));
+    // one that cannot be renamed: another program has it open (Windows), its folder is locked (Linux)
+    let stays = if cfg!(windows) { dir.join("07-open.wav") } else { held.join("07-open.wav") };
+    std::fs::write(&stays, b"earlier").unwrap();
+    std::fs::write(&goes, b"earlier").unwrap();
+    #[cfg(windows)]
+    let open = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // (FILE_SHARE_READ | FILE_SHARE_WRITE, not DELETE)
+        std::fs::OpenOptions::new().read(true).share_mode(3).open(&stays).unwrap()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::os::unix::fs::symlink(dir.join("01-Master.wav"), held.join("01-again.wav")).unwrap();
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(held.join("probe"), b"").is_ok() {
+            eprintln!("skipped: this user (root) may write anywhere");
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
+    }
+    let export = |old: &[std::path::PathBuf]| export_with_stems(&p, &opts, ExportFormat::Wav(WavFormat::Pcm16), &mix, &dir, old, &mut |_| true).unwrap();
+    // one that stays, but is a new stem now (here a link to it), is not left over
+    let (files, stats) = export(&[]);
+    assert!(stats.still_there.is_empty());
+    let mut old = vec![goes.clone(), stays.clone()];
+    if cfg!(unix) {
+        old.push(held.join("01-again.wav"));
+        assert_eq!(old[2].canonicalize().unwrap(), files[0].path.canonicalize().unwrap());
+    }
+    let (files, stats) = export(&old);
+    assert_eq!(stats.still_there, [stays.clone()]);
+    assert!(stats.warnings().is_empty(), "the new files are complete");
+    assert!(!goes.exists() && std::fs::read(&stays).unwrap() == b"earlier");
+    let extra = usize::from(cfg!(windows));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files.len() + extra, "nothing else is left");
+    #[cfg(windows)]
+    drop(open);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // let go: the next export removes it, and has nothing to say
+    let old: Vec<_> = files.iter().map(|f| f.path.clone()).chain([stays.clone()]).collect();
+    let (files, stats) = export(&old);
+    assert!(stats.still_there.is_empty(), "{:?}", stats.still_there);
+    assert!(!stays.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files.len());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn an_export_that_does_not_finish_leaves_the_earlier_files_as_they_were() {
     use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, RenderError, export_project, export_with_stems};
     let root = std::env::temp_dir().join(format!("rawdawg-stems-kept-{}", std::process::id()));

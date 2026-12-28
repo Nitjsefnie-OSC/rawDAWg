@@ -41,6 +41,8 @@ pub(crate) struct ExportState {
     pub last_result: Option<String>,
     /// What the exported file lacks (shown under the result).
     pub warnings: Vec<String>,
+    /// Files of the earlier export that could not be removed (shown under the result).
+    pub still_there: Vec<PathBuf>,
 }
 
 /// What waits for the overwrite confirmation.
@@ -86,6 +88,7 @@ impl Default for ExportState {
             job: None,
             last_result: None,
             warnings: Vec::new(),
+            still_there: Vec::new(),
         }
     }
 }
@@ -405,6 +408,7 @@ pub(crate) fn start(app: &mut App) {
         })
         .ok();
     app.export.warnings.clear();
+    app.export.still_there.clear();
     app.export.job = Some(Job { progress, result, path, handle });
     app.export.last_result = None;
 }
@@ -422,6 +426,7 @@ pub(crate) fn poll(app: &mut App) {
     }
     let outcome = job.result.lock().ok().and_then(|mut r| r.take());
     app.export.warnings.clear();
+    app.export.still_there.clear();
     app.export.last_result = Some(match outcome {
         Some(Ok((stats, files))) => {
             let stems = if files.is_empty() {
@@ -430,6 +435,7 @@ pub(crate) fn poll(app: &mut App) {
                 format!(", {} stems in {}", files.len(), files[0].path.parent().map(|p| p.display().to_string()).unwrap_or_default())
             };
             app.export.warnings = stats.warnings();
+            app.export.still_there = stats.still_there;
             format!(
                 "Exported {} frames at {} Hz to {} (peak {:.3}, clipped samples {}{}){}",
                 stats.frames,
@@ -578,6 +584,12 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                 ui.colored_label(theme::WARNING, "The file is not complete:");
                 for w in &app.export.warnings {
                     ui.colored_label(theme::WARNING, format!("• {w}"));
+                }
+            }
+            if r.starts_with("Exported") && !app.export.still_there.is_empty() {
+                ui.colored_label(theme::WARNING, "These files of the earlier export could not be removed and do not belong to this one (does another program have them open?):");
+                for f in &app.export.still_there {
+                    ui.colored_label(theme::WARNING, format!("• {}", f.display()));
                 }
             }
         }

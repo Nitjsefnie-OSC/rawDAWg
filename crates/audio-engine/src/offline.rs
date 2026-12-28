@@ -56,6 +56,9 @@ pub struct RenderStats {
     /// What the file lacks, a line each: plugins the render had to do without, media files
     /// that could not be loaded.
     pub left_out: Vec<String>,
+    /// Files of an earlier export that this one was to replace and that could not be removed
+    /// (another program has them open): what was exported is complete, but they lie beside it.
+    pub still_there: Vec<PathBuf>,
     pub render_seconds: f64,
     pub realtime_factor: f64,
 }
@@ -279,6 +282,7 @@ pub fn render_project_with(
         dropped_events: st.dropped_events.get(),
         stream_dropouts: st.stream_dropouts.get(),
         left_out,
+        still_there: Vec::new(),
         render_seconds: elapsed,
         realtime_factor: if elapsed > 0.0 { seconds / elapsed } else { f64::INFINITY },
     };
@@ -303,8 +307,8 @@ pub fn render_project_to_wav(project: &Project, opts: &OfflineOptions, format: W
 /// Render and write an audio file in `format` (WAV or FLAC). An earlier file at `path` stays as it
 /// was unless the export goes through.
 pub fn export_project(project: &Project, opts: &OfflineOptions, format: ExportFormat, path: &Path, on_step: OnStep<'_>) -> Result<RenderStats, RenderError> {
-    let (l, r, stats) = render_project_with(project, opts, &mut |d, t| on_step(ExportStep::Rendering(d, t)), None)?;
-    write_together(&[(path, &l, &r)], None, &[], stats.sample_rate, format, on_step)?;
+    let (l, r, mut stats) = render_project_with(project, opts, &mut |d, t| on_step(ExportStep::Rendering(d, t)), None)?;
+    stats.still_there = write_together(&[(path, &l, &r)], None, &[], stats.sample_rate, format, on_step)?;
     Ok(stats)
 }
 
@@ -315,14 +319,15 @@ pub fn export_project(project: &Project, opts: &OfflineOptions, format: ExportFo
 pub fn export_stems(project: &Project, opts: &OfflineOptions, format: ExportFormat, dir: &Path, on_step: OnStep<'_>) -> Result<(Vec<StemFile>, RenderStats), RenderError> {
     let mut stems: StemBuffers = Vec::new();
     let files = stem_files(project, format, dir);
-    let (_, _, stats) = render_project_with(project, opts, &mut |d, t| on_step(ExportStep::Rendering(d, t)), Some(&mut stems))?;
+    let (_, _, mut stats) = render_project_with(project, opts, &mut |d, t| on_step(ExportStep::Rendering(d, t)), Some(&mut stems))?;
     let outputs = stem_outputs(&files, &stems);
-    write_together(&outputs, Some(dir), &[], stats.sample_rate, format, on_step)?;
+    stats.still_there = write_together(&outputs, Some(dir), &[], stats.sample_rate, format, on_step)?;
     Ok((files, stats))
 }
 
 /// Render once and write the mix to `path` and its stems into `dir` (as [`export_stems`] does).
-/// `superseded` are the files of an earlier export that this one replaces. An export that is
+/// `superseded` are the files of an earlier export that this one replaces; those that could not be
+/// removed are named in the statistics ([`RenderStats::still_there`]). An export that is
 /// cancelled or fails, at whatever step, leaves them all as they were.
 pub fn export_with_stems(
     project: &Project,
@@ -337,10 +342,10 @@ pub fn export_with_stems(
     let files = stem_files(project, format, dir);
     // (asked before a render that may take minutes, and again once the folder is there)
     each_its_own_file(std::iter::once(path).chain(files.iter().map(|f| f.path.as_path())))?;
-    let (l, r, stats) = render_project_with(project, opts, &mut |d, t| on_step(ExportStep::Rendering(d, t)), Some(&mut stems))?;
+    let (l, r, mut stats) = render_project_with(project, opts, &mut |d, t| on_step(ExportStep::Rendering(d, t)), Some(&mut stems))?;
     let mut outputs: Vec<Output<'_>> = vec![(path, &l, &r)];
     outputs.extend(stem_outputs(&files, &stems));
-    write_together(&outputs, Some(dir), superseded, stats.sample_rate, format, on_step)?;
+    stats.still_there = write_together(&outputs, Some(dir), superseded, stats.sample_rate, format, on_step)?;
     Ok((files, stats))
 }
 
@@ -393,14 +398,22 @@ fn each_its_own_file<'a>(paths: impl Iterator<Item = &'a Path>) -> Result<(), Re
 /// Write every output under a temporary name, then give them all their names in place of what they
 /// supersede ([`Publication`]). Until all of them are written, nothing that was there is touched:
 /// each temporary file is a new one ([`new_file_beside`]), and only those are removed again.
-/// `dir`, the stems' folder, is made when it is not there.
-fn write_together(outputs: &[Output<'_>], dir: Option<&Path>, superseded: &[PathBuf], sample_rate: u32, format: ExportFormat, on_step: OnStep<'_>) -> Result<(), RenderError> {
+/// `dir`, the stems' folder, is made when it is not there. The answer: the earlier files that could
+/// not be removed.
+fn write_together(
+    outputs: &[Output<'_>],
+    dir: Option<&Path>,
+    superseded: &[PathBuf],
+    sample_rate: u32,
+    format: ExportFormat,
+    on_step: OnStep<'_>,
+) -> Result<Vec<PathBuf>, RenderError> {
     let new_dir = dir.filter(|d| !d.exists());
     if let Some(d) = new_dir {
         std::fs::create_dir_all(d).map_err(|e| not_written(d, &e))?;
     }
     let mut parts: Vec<PathBuf> = Vec::with_capacity(outputs.len());
-    let mut all = || -> Result<(), RenderError> {
+    let mut all = || -> Result<Vec<PathBuf>, RenderError> {
         each_its_own_file(outputs.iter().map(|(path, ..)| *path))?;
         for (i, (path, l, r)) in outputs.iter().enumerate() {
             if !on_step(ExportStep::Writing(i, outputs.len())) {
@@ -415,10 +428,9 @@ fn write_together(outputs: &[Output<'_>], dir: Option<&Path>, superseded: &[Path
         }
         let mut publication = Publication::default();
         match publication.publish(parts.iter().zip(outputs).map(|(part, (path, ..))| (part.as_path(), *path)), superseded) {
-            Ok(()) => publication.finish(),
-            Err(e) => return Err(publication.undo(e)),
+            Ok(()) => Ok(publication.finish()),
+            Err(e) => Err(publication.undo(e)),
         }
-        Ok(())
     };
     let all = all();
     if all.is_err() {
@@ -462,20 +474,27 @@ struct Publication {
     aside: Vec<(PathBuf, PathBuf)>,
     /// Where new files were put, or were about to be.
     placed: Vec<PathBuf>,
+    /// The superseded files that could not be set aside.
+    stuck: Vec<PathBuf>,
 }
 
 impl Publication {
     fn publish<'a>(&mut self, files: impl Iterator<Item = (&'a Path, &'a Path)>, superseded: &[PathBuf]) -> Result<(), RenderError> {
         // the superseded go before the new ones get their names: on a file system that ignores
         // case, one of them may be the same file under another spelling. One that cannot be moved
-        // stays (another program has it open), unless a new file needs its name
+        // stays (another program has it open) and is named ([`Self::finish`]), unless a new file
+        // needs its name
         for old in superseded {
             if std::fs::symlink_metadata(old).is_ok_and(|m| !m.is_dir()) {
-                let Ok(to) = new_file_beside(old, "old") else { continue };
-                if std::fs::rename(old, &to).is_ok() {
-                    self.aside.push((old.clone(), to));
-                } else {
-                    let _ = std::fs::remove_file(&to);
+                let moved = new_file_beside(old, "old").and_then(|to| {
+                    std::fs::rename(old, &to).inspect_err(|_| {
+                        let _ = std::fs::remove_file(&to);
+                    })?;
+                    Ok(to)
+                });
+                match moved {
+                    Ok(to) => self.aside.push((old.clone(), to)),
+                    Err(_) => self.stuck.push(old.clone()),
                 }
             }
         }
@@ -514,11 +533,13 @@ impl Publication {
         Ok(())
     }
 
-    /// Every new file is in its place: the earlier ones go.
-    fn finish(self) {
-        for (_, aside) in self.aside {
-            let _ = std::fs::remove_file(aside);
-        }
+    /// Every new file is in its place: the earlier ones go. Those that do not are the answer (not one
+    /// whose name a new file has now: that is the new file).
+    fn finish(self) -> Vec<PathBuf> {
+        let new: Vec<PathBuf> = self.placed.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
+        let stuck = self.stuck.into_iter().filter(|old| !std::fs::canonicalize(old).is_ok_and(|old| new.contains(&old)));
+        let aside = self.aside.into_iter().map(|(_, aside)| aside).filter(|aside| std::fs::remove_file(aside).is_err());
+        stuck.chain(aside).filter(|left| std::fs::symlink_metadata(left).is_ok()).collect()
     }
 
     /// `why` it failed: the earlier files get their places back. One that cannot is named.

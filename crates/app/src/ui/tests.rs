@@ -21555,6 +21555,59 @@ fn cancelling_a_replace_keeps_the_stems_and_an_incomplete_export_says_what_it_la
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn the_export_dialog_names_the_earlier_stems_it_could_not_remove() {
+    // review of 2026-12-28 (6526474417)
+    let (root, dir) = song_copy("export-stuck");
+    let mut h = Harness::new(Some(dir.to_str().unwrap()));
+    h.app.export.open = true;
+    h.app.export.stems = true;
+    h.app.export.tail_seconds = 0.0;
+    h.app.export.path = root.join("mix.wav").display().to_string();
+    h.app.export.path_custom_for_tests();
+    let old = root.join("mix-stems").join("97-Deleted.wav");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, b"earlier").unwrap();
+    // another program has it open and does not let it be removed (FILE_SHARE_READ | _WRITE)
+    #[cfg(windows)]
+    let open = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(3).open(&old).unwrap()
+    };
+    let export = |h: &mut Harness| {
+        super::export::start(&mut h.app);
+        let started = std::time::Instant::now();
+        while h.app.export.running() && started.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frame(vec![]);
+        }
+        assert!(h.app.export.last_result.as_ref().is_some_and(|r| r.starts_with("Exported")), "{:?}", h.app.export.last_result);
+    };
+    let named = |h: &mut Harness| {
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let texts = h.drawn_texts();
+        assert!(!texts.iter().any(|t| t.contains("not complete")), "{texts:?}");
+        texts.iter().any(|t| t.contains("could not be removed")) && texts.iter().any(|t| t.contains("97-Deleted.wav"))
+    };
+    export(&mut h);
+    // (no file resists a rename on Linux alone: there, what the engine would say of one)
+    #[cfg(not(windows))]
+    {
+        assert!(h.app.export.still_there.is_empty() && !old.exists());
+        h.app.export.still_there.push(old.clone());
+    }
+    assert!(named(&mut h));
+    #[cfg(windows)]
+    {
+        assert!(old.exists());
+        drop(open);
+    }
+    export(&mut h);
+    assert!(!named(&mut h) && !old.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A copy of the song fixture, in a folder of its own: the folder and the project in it.
 fn song_copy(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!("rawdawg-{tag}-{}", std::process::id()));
