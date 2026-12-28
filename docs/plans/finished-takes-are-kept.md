@@ -45,7 +45,9 @@ engine, the recorder, the recorded files, the alignment of takes, the project fo
 7. A MIDI take the project refuses (its channel was deleted, and the mixer has no room for a new
    one's strip) is kept with the reason (`RecordState::refused`), and a window says so. The user makes
    room and clicks **Try again**, or **Discard…**, which asks. Nothing is tried on its own, and the
-   takes after it do not wait for it. (An audio take has its files: design 4.)
+   takes after it do not wait for it. An attempt only reads the take, so the next one starts from what
+   was recorded (review 6526477501: the first made a Song take's times relative to its clip, and the
+   second put it a bar early). (An audio take has its files: design 4.)
 
 ## Invariants
 
@@ -54,6 +56,7 @@ engine, the recorder, the recorded files, the alignment of takes, the project fo
   work it was in.
 - A take is in the project at most once, and a take that is not in it adds nothing to it.
 - Save, Save As, Open, New and Close wait while a finished take is not in the project yet.
+- A take goes in where it was played, whatever number of attempts it took.
 - A MIDI take leaves the app's memory only when the project has it, or the user discarded it.
 - A take goes in as one undo step, and never among the notes of a pattern or channel it was not
   recorded on.
@@ -101,6 +104,7 @@ capture writer, fed by a mock input.
 | `a_midi_take_goes_in_while_the_quantize_preview_is_on` | the preview steps aside, comes back, and Cancel restores the notes |
 | `a_midi_take_past_the_end_of_a_shortened_pattern_makes_it_long_enough_again` | length, and one Undo |
 | `a_midi_take_whose_channel_or_pattern_was_deleted_gets_a_new_one` | both modes |
+| `a_song_take_that_was_refused_goes_in_where_it_was_played` | design 7: a take of bar two, refused twice; the song position of its note and controller |
 | `a_midi_take_the_project_refuses_is_kept_until_there_is_room_or_it_is_discarded` | design 7 in both modes: 128 strips, refused again, another take meanwhile, room made; discarded |
 
 Mutations, each alone, all 16 caught: the arm kept for a deleted track; no new track; a refused audio
@@ -121,5 +125,7 @@ the replaced version lost; the status line without the count.
 After the review of 2026-12-27 (a take is known by its clip), 4 mutations, all caught.
 
 After the review of 2026-12-28 (a refused MIDI take is kept), 8 mutations, all caught, one of them only after a case was added (the deletion undone).
+
+After review 6526477501 (a refused Song take keeps its times), 4 mutations, all caught.
 
 Not run: a recording from a real input device or MIDI keyboard (HW-01, MIDI-01, E2E-03).

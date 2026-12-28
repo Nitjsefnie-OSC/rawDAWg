@@ -246,7 +246,10 @@ pub(crate) fn aligned_start_frame(position_frame: i64, output_latency_frames: i6
 const MIDI_COMMIT_QUIET: Duration = Duration::from_millis(300);
 
 /// The pattern `id` holding `take` on its channel, `length` ticks long.
-fn take_pattern(take: &Take, id: PatternId, name: String, length: i64) -> Pattern {
+fn take_pattern(take: &Take, channel_id: rawdawg_types::ChannelId, origin: i64, id: PatternId, name: String, length: i64) -> Pattern {
+    let (mut notes, mut controllers) = (take.notes.clone(), take.controllers.clone());
+    notes.iter_mut().for_each(|n| n.tick.0 -= origin);
+    controllers.iter_mut().for_each(|c| c.tick.0 -= origin);
     Pattern {
         id,
         name,
@@ -254,7 +257,7 @@ fn take_pattern(take: &Take, id: PatternId, name: String, length: i64) -> Patter
         length_ticks: Tick(length),
         steps: (length / (PPQ / 4)).clamp(1, 1024) as u16,
         step_ticks: Tick(PPQ / 4),
-        lanes: vec![Lane { channel_id: take.channel, notes: take.notes.clone(), controllers: take.controllers.clone() }],
+        lanes: vec![Lane { channel_id, notes, controllers }],
     }
 }
 
@@ -481,8 +484,8 @@ impl App {
         while let Some(finished) = self.record.finished.pop_front() {
             match finished {
                 FinishedTake::Midi { take, song_pattern } => {
-                    if let Err(refused) = self.place_midi_take(take, song_pattern) {
-                        self.record.refused.push(refused);
+                    if let Err(why) = self.place_midi_take(&take, song_pattern.as_ref()) {
+                        self.record.refused.push(RefusedTake { take, song_pattern, why });
                     }
                 }
                 FinishedTake::Audio(audio) => {
@@ -503,10 +506,11 @@ impl App {
 
     /// Put a finished MIDI take into the project as it is now: into the pattern it was recorded
     /// in, made as long again as it was when notes lie past its end, or a new pattern (Song mode,
-    /// or its pattern was deleted), on its channel, or a new one when that was deleted. A take
-    /// the project refuses comes back as it was, and the project is as it was too.
-    fn place_midi_take(&mut self, mut take: Box<Take>, song_pattern: Option<(PatternId, String)>) -> Result<(), RefusedTake> {
-        let recorded_on = take.channel;
+    /// or its pattern was deleted), on its channel, or a new one when that was deleted. When the
+    /// project refuses it (the error says why), the project is as it was. The take is only read, so
+    /// that every attempt starts from what was recorded.
+    fn place_midi_take(&mut self, take: &Take, song_pattern: Option<&(PatternId, String)>) -> Result<(), String> {
+        let mut channel = take.channel;
         let note_ids: Vec<_> = take.notes.iter().map(|n| n.id).collect();
         let count = take.notes.len();
         let mut batch = Vec::new();
@@ -514,10 +518,10 @@ impl App {
         if self.project.channel(take.channel).is_none() {
             let (command, id) = super::channels::new_synth_channel(&self.project, None);
             batch.push(command);
-            take.channel = id;
+            channel = id;
             moved.push_str(", on a new channel (its own was deleted)");
         }
-        match &song_pattern {
+        match song_pattern {
             None => match self.project.pattern(take.pattern) {
                 Some(pattern) => {
                     let end = take.notes.iter().map(|n| n.end_tick().0).chain(take.controllers.iter().map(|c| c.tick.0)).max().unwrap_or(0);
@@ -533,16 +537,16 @@ impl App {
                         moved.push_str(", the pattern made longer again to hold it");
                     }
                     if !take.notes.is_empty() {
-                        batch.push(Command::AddNotes { pattern_id: take.pattern, channel_id: take.channel, notes: take.notes.clone() });
+                        batch.push(Command::AddNotes { pattern_id: take.pattern, channel_id: channel, notes: take.notes.clone() });
                     }
                     if !take.controllers.is_empty() {
-                        batch.push(Command::AddControllerEvents { pattern_id: take.pattern, channel_id: take.channel, events: take.controllers.clone() });
+                        batch.push(Command::AddControllerEvents { pattern_id: take.pattern, channel_id: channel, events: take.controllers.clone() });
                     }
                 }
                 None => {
                     let pid = PatternId::new();
                     let name = format!("Take {}", self.project.patterns.len() + 1);
-                    batch.push(Command::AddPattern { pattern: take_pattern(&take, pid, name, take.length_ticks) });
+                    batch.push(Command::AddPattern { pattern: take_pattern(take, channel, 0, pid, name, take.length_ticks) });
                     batch.push(Command::SelectPattern { id: Some(pid) });
                     moved.push_str(", in a new pattern (its own was deleted)");
                 }
@@ -563,9 +567,9 @@ impl App {
                     .map(|n| n.tick.0 + n.duration_ticks.0.max(n.choke.map_or(0, |c| c.0)).max(n.unlatch.map_or(0, |u| u.0)))
                     .chain(take.controllers.iter().map(|c| c.tick.0))
                     .max()
-                    .unwrap_or(0);
+                    .map_or(0, |last| last - origin);
                 let length = ((last / bar) + 1).max(1) * bar;
-                batch.push(Command::AddPattern { pattern: take_pattern(&take, pid, name.clone(), length) });
+                batch.push(Command::AddPattern { pattern: take_pattern(take, channel, origin, pid, name.clone(), length) });
                 // a clip at the take origin on the first track (created when the playlist is empty)
                 let track_id = match self.project.tracks.first() {
                     Some(t) => t.id,
@@ -596,14 +600,13 @@ impl App {
             let why = self.status_line.trim_start_matches("Edit rejected: ").to_owned();
             log::warn!("a finished MIDI take was refused: {why}");
             self.status_line = format!("The recording is not in the project yet: {why}");
-            take.channel = recorded_on;
-            return Err(RefusedTake { take, song_pattern, why });
+            return Err(why);
         }
         if self.selected_channel.is_none_or(|c| self.project.channel(c).is_none()) {
-            self.selected_channel = Some(take.channel);
+            self.selected_channel = Some(channel);
         }
         self.piano_roll.selection = note_ids.into_iter().collect();
-        self.piano_roll.channel = Some(take.channel);
+        self.piano_roll.channel = Some(channel);
         let late = if take.late_events > 0 { format!(", {} late", take.late_events) } else { String::new() };
         self.status_line = format!("Recorded {count} note(s), {} controller event(s){late}{moved} — raw timing kept; use Quantize… (F7) to snap", take.controllers.len());
         if count > 0 && self.editor_view == EditorView::Rack {

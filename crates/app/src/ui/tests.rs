@@ -3810,19 +3810,60 @@ fn a_midi_take_whose_channel_or_pattern_was_deleted_gets_a_new_one() {
     assert_eq!(h.app.project.selected_pattern, Some(notes[0].0));
 }
 
+/// A mixer strip more, as a bus.
+fn add_strip(h: &mut Harness, n: usize) -> rawdawg_types::MixerChannelId {
+    let master = h.app.project.mixer.master_id;
+    let mut strip = h.app.project.mixer.channels.iter().find(|m| m.id != master).unwrap().clone();
+    (strip.id, strip.name) = (rawdawg_types::MixerChannelId::new(), format!("Bus {n}"));
+    let id = strip.id;
+    assert!(h.app.try_apply(rawdawg_project::Command::AddMixerChannel { channel: strip, index: None }), "{}", h.app.status_line);
+    id
+}
+
+#[test]
+fn a_song_take_that_was_refused_goes_in_where_it_was_played() {
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    // review of 2026-12-28 (6526477501): the refused attempt made the take's times relative to its
+    // clip, and the next one took them for the song's: a take of bar two went in a bar early
+    let mut h = Harness::new(None);
+    let gone = h.app.selected_channel.unwrap();
+    let last = (h.app.project.mixer.channels.len()..128).map(|n| add_strip(&mut h, n)).last().unwrap();
+    let (tempo, sr) = (h.app.project.tempo_map().unwrap(), h.app.project.sample_rate_hz);
+    let new = rawdawg_types::PatternId::new();
+    let mut take = rawdawg_audio_engine::record::Take::new(new, gone, i64::MAX / 4, 3840, false, tempo, sr, 0.0);
+    let dev = EventSource::MidiDevice(0);
+    // 25 frames a tick (120 BPM, 48 kHz): the note from tick 4320 to 4800, the mod wheel at 4080
+    for (frame, event) in [
+        (102_000, TimedEvent::new(0, dev, 0, EventKind::Control { cc: 1, value: 0.5 })),
+        (108_000, TimedEvent::note_on(0, dev, 0, 1, 72, 0.8)),
+        (120_000, TimedEvent::note_off(0, dev, 0, 1, 72)),
+    ] {
+        take.push(rawdawg_audio_engine::commands::RecordedEvent { frame, clock: frame, event });
+    }
+    h.app.record.take = Some(take);
+    h.app.record.song_pattern = Some((new, "Take 2".into()));
+    assert!(h.app.try_apply(rawdawg_project::Command::RemoveChannel { id: gone }));
+    h.app.finish_take(130_000);
+    for _ in 0..2 {
+        assert_eq!(h.app.record.refused.len(), 1, "{}", h.app.status_line);
+        h.app.retry_refused_takes();
+    }
+    assert!(h.app.try_apply(rawdawg_project::Command::RemoveMixerChannel { id: last }));
+    h.app.retry_refused_takes();
+    assert!(h.app.record.refused.is_empty(), "{}", h.app.status_line);
+    let clip = h.app.project.clips.last().unwrap();
+    let pattern = h.app.project.pattern(new).unwrap();
+    let lane = &pattern.lanes[0];
+    assert_eq!((clip.start_tick.0, clip.length_ticks.0, pattern.length_ticks.0), (3840, 3840, 3840));
+    assert_eq!(lane.notes.iter().map(|n| (clip.start_tick.0 + n.tick.0, n.duration_ticks.0)).collect::<Vec<_>>(), [(4320, 480)]);
+    assert_eq!(lane.controllers.iter().map(|c| clip.start_tick.0 + c.tick.0).collect::<Vec<_>>(), [4080]);
+}
+
 #[test]
 fn a_midi_take_the_project_refuses_is_kept_until_there_is_room_or_it_is_discarded() {
     use rawdawg_project::Command;
     // review of 2026-12-28: the mixer is full, the channel is deleted while it is recorded and its
     // strip stays (it has an effect): the new channel's strip was refused, and the take was gone
-    let add_strip = |h: &mut Harness, n: usize| {
-        let master = h.app.project.mixer.master_id;
-        let mut strip = h.app.project.mixer.channels.iter().find(|m| m.id != master).unwrap().clone();
-        (strip.id, strip.name) = (rawdawg_types::MixerChannelId::new(), format!("Bus {n}"));
-        let id = strip.id;
-        assert!(h.app.try_apply(Command::AddMixerChannel { channel: strip, index: None }), "{}", h.app.status_line);
-        id
-    };
     let click = |h: &mut Harness, label: &str| {
         h.frame(vec![]);
         let at = h.node(label).unwrap_or_else(|| panic!("no {label}")).center();
