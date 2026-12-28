@@ -1167,6 +1167,11 @@ impl Synth {
             self.tick_xfades(chunk);
             pos = end;
         }
+        for (l, r) in out_l.iter_mut().zip(out_r.iter_mut()) {
+            let g = self.master.next();
+            *l *= g;
+            *r *= g;
+        }
     }
 }
 
@@ -1304,11 +1309,6 @@ impl Processor for Synth {
         }
         if pos < frames {
             self.render_span(&mut out_l[pos..], &mut out_r[pos..]);
-        }
-        for i in 0..frames {
-            let g = self.master.next();
-            out_l[i] *= g;
-            out_r[i] *= g;
         }
         let bad = sanitize(out_l) + sanitize(out_r);
         if bad > 0 {

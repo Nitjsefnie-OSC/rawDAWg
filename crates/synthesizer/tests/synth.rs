@@ -283,6 +283,19 @@ fn param_event_in_block_applies_at_offset() {
     let buf = h.render(24_000, 256, &[(0, on(1, 60, 1.0)), (12_000, mute)]);
     assert!(rms(&buf[6000..12_000]) > 0.02);
     assert!(rms(&buf[18_000..]) < 0.002);
+
+    // Master gain must take effect at the exact event frame regardless of block size,
+    // and a short mid-block mute must not vanish in large blocks.
+    let restore = TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(params::MASTER_GAIN), value: gain_desc.to_normalized(-10.0) });
+    let baseline = Harness::new(sine_patch(), SR, 4096).render(24_000, 4096, &[(0, on(1, 60, 1.0))]);
+    for block in [64usize, 256, 2048, 4096] {
+        let stepped = Harness::new(sine_patch(), SR, block).render(24_000, block, &[(0, on(1, 60, 1.0)), (12_000, mute)]);
+        let first_diff = stepped.iter().zip(&baseline).position(|(a, b)| (a - b).abs() > 1e-6);
+        assert_eq!(first_diff, Some(12_000), "block {block}: master gain step shifted");
+
+        let muted = Harness::new(sine_patch(), SR, block).render(24_000, block, &[(0, on(1, 60, 1.0)), (13_000, mute), (15_000, restore)]);
+        assert!(rms(&muted[14_000..15_000]) < rms(&baseline[14_000..15_000]) * 0.2, "block {block}: short mid-block mute vanished");
+    }
 }
 
 #[test]
