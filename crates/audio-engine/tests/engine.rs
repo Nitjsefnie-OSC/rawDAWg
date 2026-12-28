@@ -6624,12 +6624,12 @@ fn an_export_leaves_files_it_did_not_make_alone() {
     // someone else's, with the names an export would take first (left by an export that was killed,
     // of a process that had this one's number), and a folder
     let pid = std::process::id();
-    let mut others: Vec<_> = ["part", "old"].iter().flat_map(|e| [format!("mix.wav.{pid}.{e}"), format!("mix.wav.{pid}-0.{e}")]).map(|n| root.join(n)).collect();
+    let mut others: Vec<_> = ["part", "old"].iter().flat_map(|e| [format!("rawdawg-{pid}.{e}"), format!("rawdawg-{pid}-0.{e}")]).map(|n| root.join(n)).collect();
     others.sort();
     for o in &others {
         std::fs::write(o, b"mine").unwrap();
     }
-    let folders = [root.join(format!("mix.wav.{pid}-1.part")), root.join(format!("mix.wav.{pid}-1.old"))];
+    let folders = [root.join(format!("rawdawg-{pid}-1.part")), root.join(format!("rawdawg-{pid}-1.old"))];
     folders.iter().for_each(|f| std::fs::create_dir(f).unwrap());
     let alone = || {
         assert!(others.iter().all(|o| std::fs::read(o).is_ok_and(|b| b == b"mine")), "{others:?}");
@@ -6644,6 +6644,42 @@ fn an_export_leaves_files_it_did_not_make_alone() {
     export_project(&p, &opts, ExportFormat::Flac16, &mix, &mut |_| true).unwrap();
     alone();
     assert!(std::fs::read(&mix).unwrap().starts_with(b"fLaC"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_export_can_have_the_longest_name_a_file_can_have() {
+    use rawdawg_audio_engine::offline::{ExportFormat, RenderError, export_project, export_with_stems};
+    // review of 2026-12-28: the temporary names were made longer than the export's own
+    let root = std::env::temp_dir().join(format!("rawdawg-export-long-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let p = project_with_notes(&[(0, 960, 69)]);
+    let opts = OfflineOptions { tail_seconds: 0.1, ..Default::default() };
+    let mix = root.join(format!("{}.wav", "m".repeat(251)));
+    // (every file here is as long: 255 is the most a name can have on the usual file systems)
+    std::fs::write(&mix, b"earlier").unwrap();
+    let dir = root.join("stems");
+    let (files, _) = export_with_stems(&p, &opts, ExportFormat::Flac16, &root.join("short.flac"), &dir, &[], &mut |_| true).unwrap();
+    std::fs::remove_file(root.join("short.flac")).unwrap();
+    let superseded = dir.join(format!("07-{}.wav", "s".repeat(248)));
+    std::fs::write(&superseded, b"earlier").unwrap();
+    let old = [superseded.clone()];
+    // set aside, and given back when the last stem finds a folder in its place
+    let taken = &files.last().unwrap().path;
+    std::fs::remove_file(taken).unwrap();
+    std::fs::create_dir(taken).unwrap();
+    let refused = export_with_stems(&p, &opts, ExportFormat::Flac16, &mix, &dir, &old, &mut |_| true);
+    assert!(matches!(&refused, Err(RenderError::WriteOther { reason, .. }) if reason.contains("a folder has that name")), "{:?}", refused.err());
+    assert!([&mix, &superseded].iter().all(|f| std::fs::read(f).unwrap() == b"earlier"));
+    std::fs::remove_dir(taken).unwrap();
+    // replaced, alone and with stems
+    export_project(&p, &opts, ExportFormat::Flac16, &mix, &mut |_| true).unwrap();
+    assert!(std::fs::read(&mix).unwrap().starts_with(b"fLaC"));
+    export_with_stems(&p, &opts, ExportFormat::Wav(WavFormat::Pcm16), &mix, &dir, &old, &mut |_| true).unwrap();
+    assert!(std::fs::read(&mix).unwrap().starts_with(b"RIFF"));
+    assert!(!superseded.exists());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2, "nothing else is left");
     let _ = std::fs::remove_dir_all(root);
 }
 

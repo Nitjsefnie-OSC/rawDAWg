@@ -423,14 +423,13 @@ fn not_written(path: &Path, why: &dyn std::fmt::Display) -> RenderError {
     RenderError::WriteOther { path: path.display().to_string(), reason: why.to_string() }
 }
 
-/// A new, empty file beside `path`, named after it: `<name>.<process>-<n>.<ending>`, with the first
-/// `n` that no file has. It is made here, so it is ours to write over and to remove.
+/// A new, empty file in the folder of `path`: `rawdawg-<process>-<n>.<ending>`, with the first `n`
+/// that no file has. It is made here, so it is ours to write over and to remove. Its name does not
+/// hold that of `path`, which may be as long as the file system allows already.
 fn new_file_beside(path: &Path, ending: &str) -> std::io::Result<PathBuf> {
     let mut n = 0u32;
     loop {
-        let mut name = path.file_name().unwrap_or_default().to_owned();
-        name.push(format!(".{}-{n}.{ending}", std::process::id()));
-        let new = path.with_file_name(name);
+        let new = path.with_file_name(format!("rawdawg-{}-{n}.{ending}", std::process::id()));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&new) {
             Ok(_) => return Ok(new),
             // (Windows answers "access denied" for a name that a folder has)
@@ -442,7 +441,7 @@ fn new_file_beside(path: &Path, ending: &str) -> std::io::Result<PathBuf> {
 
 /// The step from written files to the export: each earlier file is set aside under another name
 /// until every new one has its place, so a failure on the way gives them all back. (If rawDAWg is
-/// killed in the middle, the earlier files are still there, as `<name>.<process>-<n>.old`.)
+/// killed in the middle, the earlier files are still there, as `rawdawg-<process>-<n>.old`.)
 #[derive(Default)]
 struct Publication {
     /// The earlier files: where they were, and where they are.
