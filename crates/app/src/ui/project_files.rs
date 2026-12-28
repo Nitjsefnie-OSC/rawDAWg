@@ -292,7 +292,9 @@ impl App {
             return OpenRequest::Refused;
         }
         // a controller's or a plugin window's last change counts as unsaved work too
-        self.commit_deferred_edits();
+        if !self.commit_work_in_hand() {
+            return OpenRequest::Refused;
+        }
         if self.history.is_dirty() {
             self.files.open_prompt = Some(OpenPrompt::new(choice));
             OpenRequest::Waiting
@@ -616,6 +618,7 @@ impl App {
                 self.history = History::continuing_from(floor);
                 self.history.mark_dirty();
                 self.session += 1;
+                super::automation::forget_captures(self);
                 self.project = p;
                 self.mixer.close_rename();
                 super::piano_roll::close_quantize(self);
@@ -679,6 +682,7 @@ impl App {
             return;
         }
         self.session += 1;
+        super::automation::forget_captures(self);
         self.send(EngineCommand::Panic { source: None });
         self.end_compare();
         // the user chose to lose the unsaved work: no crash offer for it later
@@ -712,8 +716,10 @@ impl App {
             self.status_line = format!("Read-only: {r} — take over the lock to save");
             return SaveResult::NotSaved;
         }
-        // what a controller or a plugin window changed last is saved too
-        self.commit_deferred_edits();
+        // what a controller or a plugin window changed last is saved too, or nothing is
+        if !self.commit_work_in_hand() {
+            return SaveResult::NotSaved;
+        }
         // a never-saved project (also one with media in its per-user folder) asks where to go
         let Some(path) = self.project_path.clone().filter(|_| !self.is_never_saved()) else {
             // never the per-user folder, nor a path typed for something else
@@ -1078,8 +1084,12 @@ impl App {
         if matches!(self.files.dialog, Some(FileDialog::SaveAs | FileDialog::Open)) {
             self.close_file_dialog();
         }
-        if !self.files.closing {
-            self.commit_deferred_edits();
+        // work that cannot go into the project yet (an edit is open) would be lost without a
+        // question: rawDAWg stays open and says so
+        if !self.files.closing && !self.commit_work_in_hand() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_taken_back = true;
+            return;
         }
         // unsaved work waits for an answer: every close request is held back while it does (the
         // prompt being open already is no answer; Save or Discard is)
@@ -1198,6 +1208,33 @@ impl App {
             self.plugin_editor_edits.remove(&id);
             self.commit_plugin_state(id, "plugin window edit");
         }
+    }
+
+    /// Everything done that is not in the project yet goes in, before it is saved, or asked about
+    /// because the project is about to be left: what [`Self::commit_deferred_edits`] commits, and
+    /// the automation pass being written (it ends here; playback goes on). `false` when some of it
+    /// cannot go in now, because another edit is open: nothing has changed, the status line says
+    /// what to do, and the caller neither saves nor leaves the project.
+    #[must_use]
+    pub(crate) fn commit_work_in_hand(&mut self) -> bool {
+        if self.work_waits_for_an_edit() {
+            return false;
+        }
+        super::automation::finish_pass(self);
+        self.commit_deferred_edits();
+        true
+    }
+
+    /// What was played or turned meanwhile (automation, a controller, a plugin window) waits for an
+    /// edit that is open (a drag, the quantize preview) to go into the project. Says so when it does.
+    fn work_waits_for_an_edit(&mut self) -> bool {
+        let waiting = super::automation::capture_in_progress(self) || !self.midi_dirty.is_empty() || !self.plugin_editor_edits.is_empty();
+        if !waiting || !self.history.gesture_active() {
+            return false;
+        }
+        let first = if super::piano_roll::quantize_previewing(self) { "Apply or cancel the quantize preview" } else { "Finish the edit (let go of what you are dragging)" };
+        self.status_line = format!("{first} first: the automation or controller changes made meanwhile are not in the project yet");
+        true
     }
 
     /// A recording session is on ([`Self::recording_session`]): project persistence (Save,
@@ -1663,8 +1700,9 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                 if ui.button(recover_label).clicked() {
                     // edits made while this offer was open are not replaced without asking (also
                     // ones a controller or a plugin window has not handed in yet)
-                    app.commit_deferred_edits();
-                    if app.history.is_dirty() && !app.files.recover_confirm {
+                    if !app.commit_work_in_hand() {
+                        // (the status line says why)
+                    } else if app.history.is_dirty() && !app.files.recover_confirm {
                         app.files.recover_confirm = true;
                     } else {
                         recover = Some(c.clone());
