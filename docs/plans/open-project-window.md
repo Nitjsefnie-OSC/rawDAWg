@@ -189,7 +189,7 @@ Commands, all exit 0 before a push is proposed: `cargo fmt --all -- --check`, bo
 invocations (host and `x86_64-pc-windows-msvc`), `cargo test --workspace --locked`,
 `cargo xtask verify --suite headless`, `xvfb-run -a cargo xtask verify --suite plugins`.
 
-**Not provable here (BLOCKED, stay open in `PROGRESS.md`):** on Windows 11 and an Ubuntu desktop,
+**Not provable here (BLOCKED, stay open in `docs/verification/open-gates.md`):** on Windows 11 and an Ubuntu desktop,
 the Open window appears dark-titled, centred and above the main window, out of the taskbar;
 clicking the main window brings it back; typing, Enter, Escape, arrows and Backspace work in it;
 a project on a network share lists without freezing the window.

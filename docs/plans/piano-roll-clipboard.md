@@ -266,7 +266,7 @@ or out of view).
 Checks: `cargo fmt --all -- --check`, both `clippy` runs (Linux and the Windows target),
 `cargo test --workspace --locked`, `cargo xtask verify --suite headless`.
 
-Manual gates, `NOT RUN` in `PROGRESS.md` until someone does them with a real keyboard, on
+Manual gates, `NOT RUN` in `docs/verification/open-gates.md` until someone does them with a real keyboard, on
 Windows and on Ubuntu (the development machine cannot inject keys into a window):
 
 - Select notes, Ctrl+C, Ctrl+V, drag the group; Ctrl+X, Ctrl+V. This is the only evidence that

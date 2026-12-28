@@ -1,6 +1,6 @@
 # rawDAWg — User guide
 
-**rawDAWg** — *Less thinking. More noise.* This guide describes what the current build (0.1.0, release candidate work in progress) actually does. Open gates and known limits are listed in `PROGRESS.md`.
+**rawDAWg** — *Less thinking. More noise.* This guide describes what the current build (0.1.0, release candidate work in progress) actually does. What is not verified yet is listed in `docs/verification/open-gates.md`.
 
 ## Quickstart (ten minutes)
 
@@ -174,7 +174,7 @@ Third-party plugins run inside rawDAWg as native code: the scanner isolation is 
 
 Each plugin opens its own editor window in the host with the same controls as in rawDAWg. The **EQ** window shows its response: click empty space to add a band there, drag a band for frequency and gain, use the wheel over a band for Q and right-click to switch it off. The **Synth** window shows the amp envelope (drag the peak for attack, the sustain point for decay and sustain, the end for release) and the filter curve (drag its handle left/right for cutoff, up/down for resonance). The synth also takes per-note expression from hosts that send it (see "Expressive controllers").
 
-Validation with `clap-validator`, the VST3 validator and independent hosts is tracked as open gates in `PROGRESS.md`.
+Validation with `clap-validator`, the VST3 validator and independent hosts is tracked as open gates in `docs/verification/open-gates.md`.
 
 ## Installing
 

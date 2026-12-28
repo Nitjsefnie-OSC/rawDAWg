@@ -302,4 +302,5 @@ real-time threads; they parse, lock briefly and push.
 No MIDI hardware: the latency above is from the timing model and its tests
 (`placed_by_the_device_thread_the_latency_is_a_block_and_the_margin_not_a_ui_frame`,
 `a_note_reaches_the_engine_from_the_device_thread_without_the_ui`), not from a measurement with
-the Korg microKEY2. Gate **HW-02** in `PROGRESS.md` covers it.
+the Korg microKEY2. Gate **HW-02** in
+`docs/verification/open-gates.md` covers it.
