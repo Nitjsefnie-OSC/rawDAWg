@@ -214,7 +214,8 @@ Automated (every new test mutation-checked: break the code, see the test fail, r
   `require_icon` passing on `windows-2022`.
 
 Manual gates (BLOCKED on this WSL2 machine, which has no Windows desktop and is not GUI-01
-evidence; they stay open in PROGRESS.md until run):
+evidence; they stay open in
+`docs/verification/open-gates.md` until run):
 
 - Windows 11: the title bar, taskbar, Alt-Tab and Task Manager show the icon at 100 % and 200 %.
   So do `rawdawg.exe` in Explorer (portable zip), the Start-menu shortcut, Apps & features, the

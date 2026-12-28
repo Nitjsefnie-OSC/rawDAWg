@@ -7,7 +7,7 @@
 [![Rust 1.99](https://img.shields.io/badge/rust-1.99-orange.svg)](rust-toolchain.toml)
 [![Platforms: Windows | Ubuntu](https://img.shields.io/badge/platforms-Windows%20%7C%20Ubuntu-lightgrey.svg)](#install)
 [![Plugins: CLAP | VST3](https://img.shields.io/badge/plugins-CLAP%20%7C%20VST3-purple.svg)](#plugins)
-[![Status: pre-release](https://img.shields.io/badge/status-pre--release-yellow.svg)](PROGRESS.md)
+[![Status: pre-release](https://img.shields.io/badge/status-pre--release-yellow.svg)](docs/verification/open-gates.md)
 
 rawDAWg is a native experimental digital audio workstation for Windows and Ubuntu. It is built
 for playing with sound rather than reasoning about how to make it: a playable synth on start-up,
@@ -44,7 +44,7 @@ Pre-release. Milestones M0–M7 of the [roadmap](docs/ROADMAP.md) are implemente
 automated gates passing, and M8 (packaging, robustness, performance, releases) is in progress. CI
 builds, tests and packages every commit on Ubuntu 24.04 and Windows. Gates that need real audio
 hardware, a manual GUI pass on both systems, plugin validators and independent hosts are still
-open; [`PROGRESS.md`](PROGRESS.md) lists exactly what has and has not been verified, and
+open; [`open-gates.md`](docs/verification/open-gates.md) lists each one and how to run it, and
 [`docs/verification/requirements.md`](docs/verification/requirements.md) links every requirement
 to its evidence.
 
@@ -112,7 +112,7 @@ checks CI runs is in [CONTRIBUTING.md](CONTRIBUTING.md).
 | [Plugin API](docs/PLUGIN_API.md), [Project format](docs/PROJECT_FORMAT.md) | Plugin export and hosting, files |
 | [Testing](docs/TESTING.md), [Roadmap](docs/ROADMAP.md) | Acceptance gates, milestones |
 | [Decisions](docs/adr/) | Architecture decision records |
-| [Progress](PROGRESS.md), [Evidence](docs/verification/requirements.md) | What is verified and what is open |
+| [Evidence](docs/verification/requirements.md), [Open gates](docs/verification/open-gates.md) | What is verified and what is open |
 
 ## Contributing
 
