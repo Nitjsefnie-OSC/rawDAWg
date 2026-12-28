@@ -1,6 +1,6 @@
 # rawDAWg — Implementation roadmap
 
-Follow this dependency order. Each milestone delivers an executable or headless vertical slice, tests and evidence. Implement platform CI from day one, not as a final port. Do not skip a milestone simply because a later UI can be mocked. Independent later work can proceed with hardware/manual gates still open, but never mark those gates passed. Maintain `PROGRESS.md`, `docs/verification/requirements.md`, ADRs and a working build at every checkpoint.
+Follow this dependency order. Each milestone delivers an executable or headless vertical slice, tests and evidence. Implement platform CI from day one, not as a final port. Do not skip a milestone simply because a later UI can be mocked. Independent later work can proceed with hardware/manual gates still open, but never mark those gates passed. Maintain `docs/verification/open-gates.md`, `docs/verification/requirements.md`, ADRs and a working build at every checkpoint.
 
 ## M0 — Bootstrap and risk reduction
 

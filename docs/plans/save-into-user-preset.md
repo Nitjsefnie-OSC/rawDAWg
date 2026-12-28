@@ -385,7 +385,7 @@ UI (`crates/app/src/ui/tests.rs`, driven through the Harness):
 - The six checks in AGENTS.md, on Ubuntu 24.04 and Windows 2022 CI.
 
 Manual gates (BLOCKED on this WSL2 machine, which is not GUI-01 evidence; they stay open in
-PROGRESS.md until run):
+`docs/verification/open-gates.md` until run):
 
 - **Windows 11 and an Ubuntu desktop.**
   - Load a 👤 preset, change it, **Save preset**, **Replace**; the change is heard after reloading.
