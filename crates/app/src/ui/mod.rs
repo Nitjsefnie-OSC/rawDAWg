@@ -1334,7 +1334,16 @@ impl App {
         // (shown as part of the import: its Undo shows the pattern before it again, and the roll's
         // selection follows both switches; review 6470233535)
         commands.push(Command::SelectPattern { id: Some(pid) });
-        if !self.try_apply(Command::Batch { commands }) {
+        let import = Command::Batch { commands };
+        // all of it or nothing: a file can hold more than a project may (tracks, notes), and with
+        // that in it no save would accept the project
+        let mut with_it = self.project.clone();
+        let fits = import.clone().apply(&mut with_it).map_err(|e| e.to_string()).and_then(|_| rawdawg_project::validate(&with_it).map_err(|e| e.to_string()));
+        if let Err(e) = fits {
+            self.status_line = format!("MIDI import failed: the project could not be saved with it ({e})");
+            return;
+        }
+        if !self.try_apply(import) {
             return;
         }
         let mut msg = format!("Imported {} MIDI track(s) from {} as pattern “{name}” on a new playlist track", imp.tracks.len(), path.display());
@@ -1994,16 +2003,20 @@ impl App {
         self.live_route.set_destination(self.selected_channel, &ui_controls);
     }
 
-    /// The transport plays or counts in: what Stop ends (the toolbar's Stop, Space).
-    pub(crate) fn transport_running(&self) -> bool {
-        let status = match &self.audio {
+    /// What the running engine reports, if one runs.
+    pub(crate) fn engine_status(&self) -> Option<&rawdawg_audio_engine::EngineStatus> {
+        match &self.audio {
             AudioState::Running(s) => Some(&s.handle.status),
             #[cfg(test)]
-            _ => self.test_engine.as_ref().map(|e| &e.status),
+            _ => self.test_engine.as_ref().map(|e| &*e.status),
             #[cfg(not(test))]
             _ => None,
-        };
-        status.is_some_and(|s| s.count_in_frames.load(std::sync::atomic::Ordering::Relaxed) > 0 || s.playing.load(std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    /// The transport plays or counts in: what Stop ends (the toolbar's Stop, Space).
+    pub(crate) fn transport_running(&self) -> bool {
+        self.engine_status().is_some_and(|s| s.count_in_frames.load(std::sync::atomic::Ordering::Relaxed) > 0 || s.playing.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub(crate) fn is_playing(&self) -> bool {
@@ -2465,9 +2478,10 @@ impl App {
                         let mut inst = rawdawg_project::Instance::native(fx.type_id, serde_json::Value::Null);
                         inst.display_name = fx.name.to_owned();
                         let iid = inst.id;
-                        self.apply(Command::AddInsert { mixer_id: target, instance: inst, index: None });
-                        self.effect_editor = Some(iid);
-                        self.editor_view = EditorView::Effect;
+                        if self.try_apply(Command::AddInsert { mixer_id: target, instance: inst, index: None }) {
+                            self.effect_editor = Some(iid);
+                            self.editor_view = EditorView::Effect;
+                        }
                     }
                 });
             }
@@ -2583,6 +2597,7 @@ impl App {
             }
             Ok(p) => {
                 self.session += 1;
+                automation::forget_captures(self);
                 self.send(EngineCommand::Panic { source: None });
                 // numbered after the saved revision and every autosave left in the folder
                 self.history = History::continuing_from(p.revision.max(rawdawg_project::persist::highest_autosave_revision(&path)));
@@ -3673,9 +3688,10 @@ impl App {
             self.apply(Command::SetInstrument { channel_id, instance: inst });
             self.editor_view = EditorView::Synth;
         } else {
-            self.apply(Command::AddInsert { mixer_id: mixer_target, instance: inst, index: None });
-            self.effect_editor = Some(iid);
-            self.editor_view = EditorView::Effect;
+            if self.try_apply(Command::AddInsert { mixer_id: mixer_target, instance: inst, index: None }) {
+                self.effect_editor = Some(iid);
+                self.editor_view = EditorView::Effect;
+            }
         }
     }
 }

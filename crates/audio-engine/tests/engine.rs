@@ -713,17 +713,17 @@ fn insert_latency_is_compensated_at_summing_points_within_one_frame() {
     let r = render_song_or_pattern(&reference);
     let out = render_song_or_pattern(&p);
     let (on_ref, on_out) = (first_onset(&r), first_onset(&out));
-    assert_eq!(on_out, on_ref + 1000, "master output is delayed by the longest path (1000 frames) once, not twice");
+    assert_eq!(on_out, on_ref, "an export starts with the song: the longest path (1000 frames) counts once, not twice, and is dropped");
     // the summed signal is exactly twice the reference (both paths aligned): compare shapes
     let n = 20_000;
-    let err = (0..n).map(|i| (out[i + 1000] - 2.0 * r[i]).abs()).fold(0.0f32, f32::max);
+    let err = (0..n).map(|i| (out[i] - 2.0 * r[i]).abs()).fold(0.0f32, f32::max);
     assert!(err < 1e-4, "misaligned parallel paths: max error {err}");
     // bypassing the latency insert keeps the alignment (true bypass retains latency)
     let mut bypassed = p.clone();
     bypassed.mixer_channel_mut(bus).unwrap().inserts[0].bypass = true;
     let outb = render_song_or_pattern(&bypassed);
-    assert_eq!(first_onset(&outb), on_ref + 1000);
-    let errb = (0..n).map(|i| (outb[i + 1000] - 2.0 * r[i]).abs()).fold(0.0f32, f32::max);
+    assert_eq!(first_onset(&outb), on_ref);
+    let errb = (0..n).map(|i| (outb[i] - 2.0 * r[i]).abs()).fold(0.0f32, f32::max);
     assert!(errb < 1e-4, "bypass broke the alignment: {errb}");
     // compile reports the output latency
     let limits = EngineLimits::DEFAULT;
@@ -1539,10 +1539,14 @@ fn render_with_swaps(project: &Project, swaps: &[(&Project, usize)], blocks: usi
     out
 }
 
-/// The first `blocks` blocks of the project's export, laid out like [`render_with_swaps`].
+/// The first `blocks` blocks of the project's export, laid out like [`render_with_swaps`] and as
+/// late: playback has its effects' latency and the master limiter's lookahead (48 frames), which
+/// an export drops.
 fn export_blocks(project: &Project, blocks: usize) -> Vec<f32> {
     let (l, r, _) = render_project(project, &OfflineOptions { block_frames: 256, ..Default::default() }).unwrap();
     assert!(l.len() >= blocks * 256);
+    let late = compile(project, 1, 256, &EngineLimits::DEFAULT, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().output_latency as usize + 48;
+    let [l, r] = [l, r].map(|x| [vec![0.0f32; late], x].concat());
     (0..blocks).flat_map(|b| l[b * 256..(b + 1) * 256].iter().chain(&r[b * 256..(b + 1) * 256]).copied()).collect()
 }
 
@@ -1554,7 +1558,13 @@ fn assert_heard(what: &str, base: &Project, swaps: &[(&Project, usize)], result:
     let first = swaps[0].1;
     let settled = swaps.iter().map(|s| s.1).max().unwrap() + 60; // 0.32 s: every smoother at its target
     let before = render_with_swaps(base, &[], BLOCKS);
-    assert_eq!(before, export_blocks(base, BLOCKS), "{what}: playing the project unedited is its export");
+    // (an oversampled effect rings a little ahead of a note: that of the first one lies before the
+    // song's start, which an export does not hold)
+    let export = export_blocks(base, BLOCKS);
+    let start = export.iter().position(|v| *v != 0.0).unwrap();
+    assert!(peak(&before[..start]) < 1e-4);
+    assert_eq!(before[start..256], export[start..256], "{what}: playing the project unedited is its export");
+    assert_eq!(before[512..], export[512..], "{what}: playing the project unedited is its export");
     let after = export_blocks(result, BLOCKS);
     let live = render_with_swaps(base, swaps, BLOCKS);
     let window = settled * 512..BLOCKS * 512;
@@ -3052,7 +3062,7 @@ fn the_engine_ends_each_recording_on_its_record_queue_after_every_event_it_recor
     render_peak(&mut engine, 256, 1);
     let rec = drain(&mut handle);
     assert!(
-        matches!(rec.as_slice(), [Recorded::Start { frame: 0, clock: 0, mode: TransportMode::Pattern, revision: 1 }, Recorded::Event(e), Recorded::End { clock: 512 }] if e.clock == 266),
+        matches!(rec.as_slice(), [Recorded::Start { frame: 0, clock: 0, mode: TransportMode::Pattern, revision: 1, latency: 0 }, Recorded::Event(e), Recorded::End { clock: 512 }] if e.clock == 266),
         "{rec:?}"
     );
     handle.send(EngineCommand::SetRecording(true)).unwrap();
@@ -3118,7 +3128,7 @@ fn a_block_records_by_the_state_its_commands_leave_also_for_live_input_staged_be
     assert!(render_peak(&mut engine, 256, 1) > 0.0, "the note plays in that block");
     let rec: Vec<_> = std::iter::from_fn(|| handle.poll_record()).collect();
     assert!(
-        matches!(rec.as_slice(), [Recorded::Start { frame: 256, clock: 256, mode: TransportMode::Pattern, revision: 1 }, Recorded::Event(e)] if e.clock == 256 + 50 && matches!(e.event.kind, rawdawg_types::events::EventKind::NoteOn { .. })),
+        matches!(rec.as_slice(), [Recorded::Start { frame: 256, clock: 256, mode: TransportMode::Pattern, revision: 1, latency: 0 }, Recorded::Event(e)] if e.clock == 256 + 50 && matches!(e.event.kind, rawdawg_types::events::EventKind::NoteOn { .. })),
         "{rec:?}"
     );
     // and the other way: Rec off in the block of a note staged while recording: the block is
@@ -6777,4 +6787,50 @@ fn an_export_that_does_not_finish_leaves_the_earlier_files_as_they_were() {
         assert!(std::fs::read_dir(&root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".old")));
     }
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn the_playhead_says_whether_the_transport_looped_or_was_moved() {
+    let limits = EngineLimits::DEFAULT;
+    let p = rawdawg_project::Project::new_default("P", serde_json::to_value(rawdawg_synthesizer::Patch::default()).unwrap());
+    let length = p.patterns[0].length_ticks.0;
+    let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut run = |handle: &mut rawdawg_audio_engine::EngineHandle, command: Option<EngineCommand>| {
+        if let Some(c) = command {
+            assert!(handle.send(c).is_ok());
+        }
+        engine.render_block(&mut l, &mut r);
+        let at = handle.status.playhead();
+        assert_eq!(at.tick, handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed));
+        at
+    };
+    run(&mut handle, Some(EngineCommand::SetMode(TransportMode::Pattern)));
+    let start = run(&mut handle, Some(EngineCommand::Play));
+    let mut before = start;
+    // on, block after block, then round the end: one loop, no jump
+    let round = loop {
+        let at = run(&mut handle, None);
+        if at.tick < before.tick {
+            break at;
+        }
+        assert_eq!((at.loops, at.jumps), (start.loops, start.jumps), "playing on");
+        before = at;
+    };
+    assert!(before.tick > length - 20 && round.tick < 20, "{before:?} {round:?}");
+    assert_eq!((round.loops_since(&before), round.jumps), (1, before.jumps));
+    // the same two places with a seek between them: a jump, no loop
+    let near_the_end = run(&mut handle, Some(EngineCommand::SeekTick(length - 40)));
+    assert_eq!((near_the_end.loops, near_the_end.jumps), (round.loops, round.jumps + 1));
+    let back = run(&mut handle, Some(EngineCommand::SeekTick(0)));
+    assert!(back.tick < 20 && back.loops == round.loops && back.jumps == round.jumps + 2, "{back:?}");
+    // so are a Stop and a change of mode; a pause is neither
+    let paused = run(&mut handle, Some(EngineCommand::Pause));
+    let on = run(&mut handle, Some(EngineCommand::Play));
+    assert_eq!((paused.jumps, on.jumps, on.loops), (back.jumps, back.jumps, back.loops));
+    let song = run(&mut handle, Some(EngineCommand::SetMode(TransportMode::Song)));
+    let stopped = run(&mut handle, Some(EngineCommand::Stop));
+    assert_eq!((song.jumps, stopped.jumps, stopped.tick), (on.jumps + 1, on.jumps + 2, 0));
 }
