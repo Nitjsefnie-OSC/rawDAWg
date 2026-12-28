@@ -860,7 +860,9 @@ mod tests {
         // the review's case: the queue completely full, a cancellation asked for, one batch
         // drains, then a fresh key on that source. It must play: the cancellation is a
         // position in the stream, not a flag cleared when the queue happens to be empty
-        let (mut engine, _handle, route, channel) = rig();
+        let (mut engine, mut handle, route, channel) = rig();
+        handle.send(rawdawg_audio_engine::EngineCommand::SetRecording(true)).unwrap();
+        handle.send(rawdawg_audio_engine::EngineCommand::Play).unwrap();
         render(&mut engine, 1);
         route.set_destination(Some(channel), &UiControls::default());
         let mut tap = route.tap("microKEY2");
@@ -886,8 +888,11 @@ mod tests {
         assert!(tap(&TimedEvent::note_on(0, src, 0, 2, 64, 0.9), now(), true));
         // (the traffic before it is placed by the clock: it takes longer when this thread was slow to
         // fill the queue)
-        let heard = (0..4000).any(|_| render(&mut engine, 1) > 0.01);
-        assert!(heard, "the key sent after the cancellation was erased");
+        let played = (0..4000).any(|_| {
+            render(&mut engine, 1);
+            std::iter::from_fn(|| handle.poll_recorded()).any(|r| matches!(r.event.kind, EventKind::NoteOn { note_id: 2, .. }))
+        });
+        assert!(played && render(&mut engine, 40) > 0.01, "the key sent after the cancellation was erased");
         assert!(tap(&TimedEvent::note_off(0, src, 0, 2, 64), now(), true));
         render(&mut engine, 4000);
         assert!(render(&mut engine, 20) < 1e-3, "note 1, sent before the cancellation, still sounds");
