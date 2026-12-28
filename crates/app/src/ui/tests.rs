@@ -21635,3 +21635,30 @@ fn a_midi_file_with_more_than_a_project_can_hold_changes_nothing() {
     assert!(h.app.status_line.starts_with("Imported 2 MIDI track(s)"), "{}", h.app.status_line);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn new_project_dialog_clears_previous_open_error() {
+    let missing = std::env::temp_dir().join(format!("rawdawg-missing-{}.rawdawg", std::process::id()));
+    let _ = std::fs::remove_dir_all(&missing);
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    open_window_from_the_menu(&mut h);
+    type_and_enter(&mut h, open, &missing.to_string_lossy());
+    h.settle_open();
+    let err = h.app.files.error.clone().expect("failed Open sets files.error");
+    assert!(h.window_texts(open).iter().any(|t| t == &err), "error shown in Open window: {err}");
+    h.window_close(open);
+    h.frame(vec![]);
+    let file = h.node("File").expect("File menu");
+    h.click_at(file.center(), egui::PointerButton::Primary);
+    let new = h.node("New…").expect("New… in the File menu");
+    h.click_at(new.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::New));
+    assert!(h.app.files.error.is_none(), "old Open error leaked: {:?}", h.app.files.error);
+    let prompt = h.node("Start a new empty project? Unsaved changes in the current project will be lost.").expect("New dialog prompt");
+    let cancel = h.node("Cancel").expect("Cancel in New dialog");
+    let error_under_new =
+        h.drawn_nodes().into_iter().any(|(t, r)| t == err && r.left() >= prompt.left() - 20.0 && r.top() >= cancel.bottom() - 4.0 && r.top() <= cancel.bottom() + 120.0);
+    assert!(!error_under_new, "old Open error drawn in New dialog: {err}");
+}

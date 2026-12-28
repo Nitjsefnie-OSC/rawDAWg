@@ -3021,6 +3021,7 @@ impl App {
         match choice {
             MenuChoice::New => {
                 self.leave_open_window();
+                self.files.error = None;
                 self.files.dialog = Some(project_files::FileDialog::New);
             }
             MenuChoice::Open => self.show_open_window(),
