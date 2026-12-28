@@ -3507,6 +3507,7 @@ impl App {
             self.save_project_checked();
         }
         recording::latency_window(self, ui.ctx());
+        recording::refused_takes_window(self, ui.ctx());
         if self.show_help {
             let mut open = self.show_help;
             egui::Window::new("User guide").open(&mut open).default_size([640.0, 520.0]).resizable(true).show(ui.ctx(), |ui| {

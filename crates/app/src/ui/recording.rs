@@ -25,6 +25,12 @@ pub(crate) struct RecordState {
     /// Takes that ended and are not in the project yet, in the order they ended. One leaves
     /// this queue only when the project accepted it ([`App::place_finished_takes`]).
     pub finished: std::collections::VecDeque<FinishedTake>,
+    /// MIDI takes the project refused (it is full, for example). They are nowhere else, so they
+    /// stay until the user tries again with room made for them, or discards them
+    /// ([`refused_takes_window`]).
+    pub refused: Vec<RefusedTake>,
+    /// "Discard…" was clicked in that window: it asks.
+    pub confirm_discard: bool,
     /// Last take's report (lost frames, placement) for the status line.
     pub last_audio_report: Option<String>,
     /// Loopback latency measurement of a take (shown in its own window until closed).
@@ -60,6 +66,13 @@ pub(crate) enum FinishedTake {
         song_pattern: Option<(PatternId, String)>,
     },
     Audio(RecordedAudio),
+}
+
+/// A MIDI take the project refused, and why ([`RecordState::refused`]).
+pub(crate) struct RefusedTake {
+    take: Box<Take>,
+    song_pattern: Option<(PatternId, String)>,
+    pub why: String,
 }
 
 /// The files of an audio take whose clip is in the project, but not saved yet: a crash, or an
@@ -306,6 +319,7 @@ impl App {
         self.record.take.is_some()
             || self.record.audio.is_some()
             || !self.record.finished.is_empty()
+            || !self.record.refused.is_empty()
             || self.record.start_sent
             || self.record.fence.is_some()
             || !self.record.pending.is_empty()
@@ -449,7 +463,9 @@ impl App {
     /// Put the takes that ended into the project, in order (each a single undo step). The project
     /// refuses edits while another edit is open, so they wait for a drag to end; the quantize
     /// preview, which stays open for as long as the user likes, steps aside instead (it starts
-    /// again on its next frame). Called when a take ends and every UI frame.
+    /// again on its next frame). Called when a take ends and every UI frame. A MIDI take the
+    /// project refuses is kept ([`RecordState::refused`]), and does not hold up the ones after it;
+    /// an audio take has its files.
     pub(crate) fn place_finished_takes(&mut self) {
         if self.record.finished.is_empty() || self.history.is_held() {
             return;
@@ -460,7 +476,11 @@ impl App {
         }
         while let Some(finished) = self.record.finished.pop_front() {
             match finished {
-                FinishedTake::Midi { take, song_pattern } => self.place_midi_take(*take, song_pattern),
+                FinishedTake::Midi { take, song_pattern } => {
+                    if let Err(refused) = self.place_midi_take(take, song_pattern) {
+                        self.record.refused.push(refused);
+                    }
+                }
                 FinishedTake::Audio(audio) => {
                     self.place_take(&audio);
                 }
@@ -468,10 +488,21 @@ impl App {
         }
     }
 
+    /// Try the refused takes again, in order, into the project as it is now.
+    pub(crate) fn retry_refused_takes(&mut self) {
+        self.record.confirm_discard = false;
+        for RefusedTake { take, song_pattern, .. } in std::mem::take(&mut self.record.refused).into_iter().rev() {
+            self.record.finished.push_front(FinishedTake::Midi { take, song_pattern });
+        }
+        self.place_finished_takes();
+    }
+
     /// Put a finished MIDI take into the project as it is now: into the pattern it was recorded
     /// in, made as long again as it was when notes lie past its end, or a new pattern (Song mode,
-    /// or its pattern was deleted), on its channel, or a new one when that was deleted.
-    fn place_midi_take(&mut self, mut take: Take, song_pattern: Option<(PatternId, String)>) {
+    /// or its pattern was deleted), on its channel, or a new one when that was deleted. A take
+    /// the project refuses comes back as it was, and the project is as it was too.
+    fn place_midi_take(&mut self, mut take: Box<Take>, song_pattern: Option<(PatternId, String)>) -> Result<(), RefusedTake> {
+        let recorded_on = take.channel;
         let note_ids: Vec<_> = take.notes.iter().map(|n| n.id).collect();
         let count = take.notes.len();
         let mut batch = Vec::new();
@@ -482,7 +513,7 @@ impl App {
             take.channel = id;
             moved.push_str(", on a new channel (its own was deleted)");
         }
-        match song_pattern {
+        match &song_pattern {
             None => match self.project.pattern(take.pattern) {
                 Some(pattern) => {
                     let end = take.notes.iter().map(|n| n.end_tick().0).chain(take.controllers.iter().map(|c| c.tick.0)).max().unwrap_or(0);
@@ -513,6 +544,7 @@ impl App {
                 }
             },
             Some((pid, name)) => {
+                let pid = *pid;
                 // the clip starts at the bar where recording started, or earlier when a loop
                 // brought the playhead back before it; the pattern is whole bars covering the take
                 let bar = self.project.meter_map().ok().map(|m| m.bar_start_tick(1).0).filter(|t| *t > 0).unwrap_or(PPQ * 4);
@@ -529,7 +561,7 @@ impl App {
                     .max()
                     .unwrap_or(0);
                 let length = ((last / bar) + 1).max(1) * bar;
-                batch.push(Command::AddPattern { pattern: take_pattern(&take, pid, name, length) });
+                batch.push(Command::AddPattern { pattern: take_pattern(&take, pid, name.clone(), length) });
                 // a clip at the take origin on the first track (created when the playlist is empty)
                 let track_id = match self.project.tracks.first() {
                     Some(t) => t.id,
@@ -557,10 +589,11 @@ impl App {
             }
         }
         if !self.try_apply(Command::Batch { commands: batch }) {
-            // nothing above makes an edit the project refuses: said as what it is if one ever is
-            log::error!("a finished MIDI take was refused: {}", self.status_line);
-            self.status_line = format!("The recording could not be put into the project. {}", self.status_line);
-            return;
+            let why = self.status_line.trim_start_matches("Edit rejected: ").to_owned();
+            log::warn!("a finished MIDI take was refused: {why}");
+            self.status_line = format!("The recording is not in the project yet: {why}");
+            take.channel = recorded_on;
+            return Err(RefusedTake { take, song_pattern, why });
         }
         if self.selected_channel.is_none_or(|c| self.project.channel(c).is_none()) {
             self.selected_channel = Some(take.channel);
@@ -572,6 +605,7 @@ impl App {
         if count > 0 && self.editor_view == EditorView::Rack {
             self.editor_view = EditorView::PianoRoll;
         }
+        Ok(())
     }
 
     /// MIDI learn arming (from a parameter's context menu).
@@ -1074,6 +1108,48 @@ pub(crate) fn input_meter(app: &mut App, ui: &mut egui::Ui, width: f32) {
     ));
     if resp.clicked() {
         app.record.input_clipped = false;
+    }
+}
+
+/// The window of the MIDI takes the project refused ([`RecordState::refused`]): why, and what can be
+/// done. It cannot be closed without an answer: they are nowhere else. The project can be edited
+/// behind it, to make room.
+pub(crate) fn refused_takes_window(app: &mut App, ctx: &egui::Context) {
+    use crate::theme;
+    let Some(first) = app.record.refused.first() else { return };
+    let (count, why) = (app.record.refused.len(), first.why.clone());
+    let them = if count == 1 { "the recording".to_owned() } else { format!("the {count} recordings") };
+    let asks = app.record.confirm_discard;
+    let (mut retry, mut discard) = (false, false);
+    egui::Window::new("Recording not in the project").collapsible(false).resizable(false).show(ctx, |ui| {
+        ui.set_max_width(420.0);
+        ui.colored_label(theme::WARNING, format!("The project does not take {them}: {why}"));
+        if asks {
+            ui.label(format!("Discard {them}? This cannot be undone."));
+        } else {
+            ui.label(format!("Make room in the project (delete what is too many), then try again. Saving, opening and closing wait until then, or until you discard {them}."));
+        }
+        ui.horizontal(|ui| {
+            if asks {
+                discard = ui.button("Discard for good").clicked();
+                if ui.button("Keep").clicked() {
+                    app.record.confirm_discard = false;
+                }
+            } else {
+                retry = ui.button("Try again").clicked();
+                if ui.button("Discard…").clicked() {
+                    app.record.confirm_discard = true;
+                }
+            }
+        });
+    });
+    if retry {
+        app.retry_refused_takes();
+    }
+    if discard {
+        app.record.refused.clear();
+        app.record.confirm_discard = false;
+        app.status_line = "Recording discarded".into();
     }
 }
 

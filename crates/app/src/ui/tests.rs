@@ -3811,6 +3811,113 @@ fn a_midi_take_whose_channel_or_pattern_was_deleted_gets_a_new_one() {
 }
 
 #[test]
+fn a_midi_take_the_project_refuses_is_kept_until_there_is_room_or_it_is_discarded() {
+    use rawdawg_project::Command;
+    // review of 2026-12-28: the mixer is full, the channel is deleted while it is recorded and its
+    // strip stays (it has an effect): the new channel's strip was refused, and the take was gone
+    let add_strip = |h: &mut Harness, n: usize| {
+        let master = h.app.project.mixer.master_id;
+        let mut strip = h.app.project.mixer.channels.iter().find(|m| m.id != master).unwrap().clone();
+        (strip.id, strip.name) = (rawdawg_types::MixerChannelId::new(), format!("Bus {n}"));
+        let id = strip.id;
+        assert!(h.app.try_apply(Command::AddMixerChannel { channel: strip, index: None }), "{}", h.app.status_line);
+        id
+    };
+    let click = |h: &mut Harness, label: &str| {
+        h.frame(vec![]);
+        let at = h.node(label).unwrap_or_else(|| panic!("no {label}")).center();
+        h.click_at(at, egui::PointerButton::Primary);
+        h.frame(vec![]);
+    };
+    for song in [false, true] {
+        let mut h = Harness::new(None);
+        let gone = h.app.selected_channel.unwrap();
+        // one more channel, on a strip there is
+        let other = rawdawg_project::Channel { id: rawdawg_types::ChannelId::new(), name: "Other".into(), ..h.app.project.channel(gone).unwrap().clone() };
+        let other = rawdawg_project::Channel { instrument: rawdawg_project::Instance::native(rawdawg_types::ids::native_types::SYNTH, other.instrument.state.clone()), ..other };
+        let other_id = other.id;
+        assert!(h.app.try_apply(Command::AddChannel { channel: other, index: None }), "{}", h.app.status_line);
+        let mut last = None;
+        for n in h.app.project.mixer.channels.len()..128 {
+            last = Some(add_strip(&mut h, n));
+        }
+        record_a_late_note(&mut h, song, |h| assert!(h.app.try_apply(Command::RemoveChannel { id: gone })));
+        assert!(recorded_notes(&h).is_empty());
+        assert_eq!(h.app.record.refused.len(), 1, "kept");
+        assert!(h.app.status_line.starts_with("The recording is not in the project yet: "), "{}", h.app.status_line);
+        let before = h.app.project.clone();
+        // nothing leaves the project without it, and frames alone change nothing
+        for leave in [App::new_project as fn(&mut App), |a| {
+            let _ = a.save_project_checked();
+        }] {
+            leave(&mut h.app);
+            assert!(h.app.status_line.starts_with("A recording is not in the project yet"), "{}", h.app.status_line);
+        }
+        h.frame(vec![]);
+        assert_eq!(h.app.record.refused.len(), 1);
+        // no room yet
+        click(&mut h, "Try again");
+        assert_eq!(h.app.record.refused.len(), 1);
+        let now = rawdawg_project::Project { revision: before.revision, ..h.app.project.clone() };
+        assert!(now == before, "a refused take leaves the project as it was");
+        // another recording goes in meanwhile
+        h.app.selected_channel = Some(other_id);
+        record_a_late_note(&mut h, false, |_| {});
+        assert_eq!(recorded_notes(&h).iter().map(|n| n.1).collect::<Vec<_>>(), [other_id], "{}", h.app.status_line);
+        // Discard asks
+        click(&mut h, "Discard…");
+        click(&mut h, "Keep");
+        assert_eq!(h.app.record.refused.len(), 1);
+        // room made: it goes in where it was recorded, on a new channel, as one step
+        assert!(h.app.try_apply(Command::RemoveMixerChannel { id: last.unwrap() }), "{}", h.app.status_line);
+        assert_eq!(h.app.record.refused.len(), 1, "it waits for the user");
+        click(&mut h, "Try again");
+        assert!(h.app.record.refused.is_empty(), "{}", h.app.status_line);
+        let notes = recorded_notes(&h);
+        assert_eq!(notes.len(), 2, "song {song}");
+        let new = notes.iter().find(|n| n.1 != other_id).expect("on a channel of its own");
+        assert!(h.app.project.channel(new.1).is_some_and(|c| c.id != gone));
+        assert_eq!(h.app.project.clips.len(), before.clips.len() + usize::from(song));
+        rawdawg_project::validate(&h.app.project).unwrap();
+        assert!(!h.app.recording_session() && !h.drawn_texts().iter().any(|t| t == "Recording not in the project"));
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        assert_eq!(recorded_notes(&h).len(), 1);
+        assert_eq!(h.app.project.channels.len(), 1);
+    }
+    // the deletion undone: it goes on the channel it was recorded on
+    let mut h = Harness::new(None);
+    let channel = h.app.selected_channel.unwrap();
+    for n in h.app.project.mixer.channels.len()..128 {
+        add_strip(&mut h, n);
+    }
+    record_a_late_note(&mut h, false, |h| assert!(h.app.try_apply(Command::RemoveChannel { id: channel })));
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    click(&mut h, "Try again");
+    assert_eq!(recorded_notes(&h).iter().map(|n| n.1).collect::<Vec<_>>(), [channel], "{}", h.app.status_line);
+    assert_eq!(h.app.project.channels.len(), 1);
+    // discarded: the project is free again
+    let mut h = Harness::new(None);
+    let gone = h.app.selected_channel.unwrap();
+    for n in h.app.project.mixer.channels.len()..128 {
+        add_strip(&mut h, n);
+    }
+    for _ in 0..2 {
+        h.app.selected_channel = Some(gone);
+        record_a_late_note(&mut h, false, |h| {
+            if h.app.project.channel(gone).is_some() {
+                assert!(h.app.try_apply(Command::RemoveChannel { id: gone }));
+            }
+        });
+    }
+    assert_eq!(h.app.record.refused.len(), 2);
+    click(&mut h, "Discard…");
+    assert_eq!(h.app.record.refused.len(), 2);
+    click(&mut h, "Discard for good");
+    assert!(h.app.record.refused.is_empty() && !h.app.recording_session());
+    assert!(recorded_notes(&h).is_empty());
+}
+
+#[test]
 fn audio_takes_are_aligned_placed_as_clips_and_recovered_after_a_crash() {
     use rawdawg_audio_io::capture::{CaptureProducer, InputChannels};
     use rawdawg_audio_io::capture_writer::CaptureWriter;

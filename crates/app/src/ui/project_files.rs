@@ -1252,8 +1252,12 @@ impl App {
         if !self.recording_session() {
             return false;
         }
-        // (a take that ended waits only for another edit's drag to end)
-        self.status_line = if self.record.take.is_none() && self.record.audio.is_none() && !self.record.finished.is_empty() {
+        // (a take that ended waits for another edit's drag to end, or for the user when the project
+        // refused it)
+        let ended = self.record.take.is_none() && self.record.audio.is_none();
+        self.status_line = if ended && !self.record.refused.is_empty() {
+            "A recording is not in the project yet: try again or discard it first (its window says why); saving, opening and closing wait".into()
+        } else if ended && !self.record.finished.is_empty() {
             "Finish the edit first: saving, opening and closing wait until the recording is in the project".into()
         } else {
             "Recording… stop recording first: saving, opening and closing wait until the take is in".into()
