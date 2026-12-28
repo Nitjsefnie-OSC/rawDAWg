@@ -8,6 +8,16 @@ Live checkpoint for the implementation agent. Facts only; see `docs/verification
 - **Environment used:** Ubuntu 22.04 (WSL2, WSLg), Rust 1.99.0, 16 cores. Audio output available through WSLg's PulseAudio bridge via ALSA (`Default Audio Device`), which is *not* a real Ubuntu desktop/hardware device. No Windows machine, no display screenshots captured, no MIDI hardware, no independent plugin hosts or validators installed.
 - **Build label:** pre-release (version 0.1.0 in `Cargo.toml`; releases are versioned by tag through `.github/workflows/release.yml`).
 
+### A typed export name is a valid name in the folder it was typed for (2026-12-27, IO-06, issue #265, branch `fix/typed-export-filename`, a contributor's, from `main` at `9626518`)
+
+- Fixed by the contributor: a name typed in the Export dialog keeps its folder and has the characters Windows refuses replaced, as names made from the project already did.
+- Review of 2026-12-26 (one finding, confirmed from the path rules, fixed): on Windows `D:take.wav` is relative, yet joined to the project folder it replaces it, so the export went to the folder drive D was last used in, with the colon gone from the name that was checked. A path is on another drive only when a slash follows the drive; `D:take` is a name (`typed_path`).
+- Tests: `a_typed_export_name_is_made_valid_and_stays_in_the_folder_it_was_typed_for` through `audio_path` and `midi_path` (three more cases on Windows), `a_drive_without_a_slash_is_part_of_a_name_on_windows` (the Windows rule, on every system). Four mutations, all caught on Ubuntu.
+- Not run: the Windows cases of the first test (they compile; CI on Windows runs them).
+- Commands (Ubuntu 22.04 on WSL2, 2026-12-27, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1529 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`).
+- Review of 2026-12-27 on `1fc033f` (one finding, confirmed from the Windows naming rules, fixed): a name Windows takes for a device (`NUL.wav`, `aux.mix.mid`) was kept. The project window's check is shared now (`names_a_device`, with `COM¹` to `LPT³`), and an export's name gets an underscore: `NUL_.wav`, `aux_.mix.mid`. Tests extended: the file name rules, the project names, and both export paths; 3 mutations, all caught.
+- Commands after it, with `main` at `afb9c1d` merged in (Ubuntu 22.04 on WSL2, 2026-12-27, all exit 0): `cargo fmt --all -- --check`; clippy for the workspace and for `x86_64-pc-windows-msvc`; `cargo test --workspace --locked` (1,532 passed, 8 ignored); `cargo xtask verify --suite headless` (MIDI-02 `BLOCKED`: no ALSA sequencer) and `--suite plugins` (PL-03, PL-04 and PL-05 `BLOCKED`).
+
 ### Three crashes (2026-12-25, CORE-04, IO-05, issues #205, #206, #176, branch `fix/crashes` from `main` at `9626518`)
 
 - Fixed (#205): the tempo and time-signature windows remembered their marker's place in the list. After an undo, **Remove** was out of range and crashed, and **Apply** or **Remove** could take another marker. They go by the marker's tick now, and close when no marker is there.
