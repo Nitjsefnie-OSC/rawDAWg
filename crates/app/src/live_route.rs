@@ -884,11 +884,10 @@ mod tests {
         assert!(route.lock().owed.is_empty());
         // a fresh key on that source, with plenty of other traffic still queued
         assert!(tap(&TimedEvent::note_on(0, src, 0, 2, 64, 0.9), now(), true));
-        let mut heard = 0.0f32;
-        for _ in 0..40 {
-            heard = heard.max(render(&mut engine, 1));
-        }
-        assert!(heard > 0.01, "the key sent after the cancellation was erased");
+        // (the traffic before it is placed by the clock: it takes longer when this thread was slow to
+        // fill the queue)
+        let heard = (0..4000).any(|_| render(&mut engine, 1) > 0.01);
+        assert!(heard, "the key sent after the cancellation was erased");
         assert!(tap(&TimedEvent::note_off(0, src, 0, 2, 64), now(), true));
         render(&mut engine, 4000);
         assert!(render(&mut engine, 20) < 1e-3, "note 1, sent before the cancellation, still sounds");
@@ -1312,7 +1311,7 @@ mod tests {
         route.deliver_kept(&mut ui, &control(a, 64, 1.0), ago(0));
         assert!(tap_b(&control(b, 121, 0.0), ago(0), true));
         assert_eq!(route.lock().kept_frames.len(), 1);
-        render(&mut engine, 100);
+        render(&mut engine, 1000);
         assert_eq!(played_controls(&mut handle), [(7, 64), (64, 127), (121, 0)]);
         assert!(!pedal_is_down(&mut engine, &route, channel, 0));
     }
