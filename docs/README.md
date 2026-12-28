@@ -16,7 +16,7 @@ Product name and display brand: **rawDAWg** (case-sensitive); tagline: **Less th
 
 1. Extract this directory into the root of a new Git repository (or copy its contents into the intended existing repository). Keep the filenames unchanged.
 2. Open Claude Code in that repository. Give it the complete text of `BUILD_PROMPT.md`. Claude Code should automatically pick up `CLAUDE.md` as repository instructions.
-3. The agent starts at M0 in `ROADMAP.md`, creates implementation and evidence, and advances only when the relevant engineering gates pass. A context reset is not a reason to restart: resume using the committed `PROGRESS.md` and actual code.
+3. The agent starts at M0 in `ROADMAP.md`, creates implementation and evidence, and advances only when the relevant engineering gates pass. A context reset is not a reason to restart: resume using the committed plans, `verification/open-gates.md`, the pull requests and actual code.
 4. Do not pre-create skeleton crates or install arbitrary tools just to satisfy these documents; M0 chooses compatible pinned versions and records them. Inspect diffs and hardware/host validation evidence before shipping.
 
 These files are a specification, not a DAW implementation. No compiled application, plugins, or test results are included. Full delivery is a multi-milestone engineering project; a single agent session is not assumed to finish it.

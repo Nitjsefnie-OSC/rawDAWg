@@ -7,5 +7,5 @@ contact_links:
     url: https://github.com/rawdawg-audio/rawDAWg/blob/main/docs/USER_GUIDE.md
     about: Keyboard map, CLI options, plugins, installing and troubleshooting.
   - name: Known open gates
-    url: https://github.com/rawdawg-audio/rawDAWg/blob/main/PROGRESS.md
-    about: What has been verified, what has not been run yet, and the known issues.
+    url: https://github.com/rawdawg-audio/rawDAWg/blob/main/docs/verification/open-gates.md
+    about: What has not been verified yet, and how to verify it.
