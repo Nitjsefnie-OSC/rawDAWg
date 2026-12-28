@@ -179,22 +179,48 @@ pub(crate) fn options_for(app: &App, st: &ExportState) -> OfflineOptions {
 }
 
 /// A name that is a valid file name on Windows and Ubuntu (no `<>:"/\|?*`, control characters
-/// or trailing dots and spaces).
+/// or trailing dots and spaces), and no device's on Windows, whatever extension follows it
+/// (`NUL` → `NUL_`, `aux.mix` → `aux_.mix`).
 pub(crate) fn safe_file_name(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_control() || super::file_browser::FORBIDDEN_IN_NAMES.contains(c) { '_' } else { c }).collect();
-    let s = s.trim_end_matches(['.', ' ']).trim().to_owned();
+    let mut s = s.trim_end_matches(['.', ' ']).trim().to_owned();
+    if super::file_browser::names_a_device(&s) {
+        let base = s.split('.').next().unwrap_or(&s).trim_end().len();
+        s.insert(base, '_');
+    }
     if s.is_empty() { "export".to_owned() } else { s }
+}
+
+/// Sanitize only the final component of an export path, preserving its parent directory.
+fn sanitize_target_stem(mut stem: PathBuf) -> PathBuf {
+    if let Some(name) = stem.file_name().map(|name| name.to_string_lossy().into_owned()) {
+        stem.set_file_name(safe_file_name(&name));
+    }
+    stem
+}
+
+/// The typed text as a path. On Windows (`windows`) a path is on another drive only when a slash
+/// follows the drive (`D:\Mixes\take`). `D:take` would mean the folder that drive was last used in,
+/// which nobody sees here, and joined to the project folder it replaces it: its colon is one of the
+/// characters a name cannot have, like any other.
+fn typed_path(typed: &str, windows: bool) -> PathBuf {
+    let after_drive = typed.strip_prefix(|c: char| c.is_ascii_alphabetic()).and_then(|rest| rest.strip_prefix(':'));
+    match after_drive {
+        Some(rest) if windows && !rest.starts_with(['/', '\\']) => PathBuf::from(format!("{}_{rest}", &typed[..1])),
+        _ => PathBuf::from(typed),
+    }
 }
 
 /// What the typed path means, without a known export extension (`mix.wav` → `mix`): a
 /// relative path lies in the project folder (else the folder rawDAWg started in), a folder
-/// gets the project's name inside it.
+/// gets the project's name inside it. The file's name is made a valid one, its folder is taken as
+/// typed.
 fn target_stem(app: &App) -> Option<PathBuf> {
     let typed = app.export.path.trim();
     if typed.is_empty() {
         return None;
     }
-    let mut p = PathBuf::from(typed);
+    let mut p = typed_path(typed, cfg!(windows));
     if p.is_relative() {
         let base = app.project_path.clone().or_else(|| std::env::current_dir().ok())?;
         p = base.join(p);
@@ -203,7 +229,8 @@ fn target_stem(app: &App) -> Option<PathBuf> {
         p = p.join(safe_file_name(&app.project.name));
     }
     let known = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).is_some_and(|e| matches!(e.as_str(), "wav" | "flac" | "mid" | "midi"));
-    Some(if known { p.with_extension("") } else { p })
+    let stem = if known { p.with_extension("") } else { p };
+    Some(sanitize_target_stem(stem))
 }
 
 /// `stem` with `.ext` added (not replacing a dot already in the name).
@@ -563,11 +590,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_drive_without_a_slash_is_part_of_a_name_on_windows() {
+        for (typed, windows, ubuntu) in [
+            ("D:take.wav", "D_take.wav", "D:take.wav"),
+            ("d:", "d_", "d:"),
+            ("D:Mixes\\take.wav", "D_Mixes\\take.wav", "D:Mixes\\take.wav"),
+            // another drive, a share, the project folder: as typed
+            ("D:\\take.wav", "D:\\take.wav", "D:\\take.wav"),
+            ("D:/take.wav", "D:/take.wav", "D:/take.wav"),
+            ("\\\\server\\share\\take.wav", "\\\\server\\share\\take.wav", "\\\\server\\share\\take.wav"),
+            ("Mixes/take: 2.wav", "Mixes/take: 2.wav", "Mixes/take: 2.wav"),
+            ("Mix: final.wav", "Mix: final.wav", "Mix: final.wav"),
+            ("ü:take.wav", "ü:take.wav", "ü:take.wav"),
+        ] {
+            assert_eq!(typed_path(typed, true), PathBuf::from(windows), "{typed} on Windows");
+            assert_eq!(typed_path(typed, false), PathBuf::from(ubuntu), "{typed} on Ubuntu");
+        }
+    }
+
+    #[test]
     fn names_are_safe_on_windows_and_old_stems_are_told_apart_from_other_files() {
         assert_eq!(safe_file_name("Mix: final?"), "Mix_ final_");
         assert_eq!(safe_file_name("a/b\\c<d>e|f*g\"h"), "a_b_c_d_e_f_g_h");
         assert_eq!(safe_file_name("trailing. . "), "trailing");
         assert_eq!(safe_file_name("..."), "export");
+        for (name, safe) in
+            [("NUL", "NUL_"), ("aux.mix", "aux_.mix"), ("Com1 .take.2", "Com1_ .take.2"), (" con. ", "con_"), ("LPT³", "LPT³_"), ("nullify", "nullify"), ("my.nul", "my.nul")]
+        {
+            assert_eq!(safe_file_name(name), safe, "{name}");
+            assert!(!super::super::file_browser::names_a_device(&format!("{safe}.wav")), "{name}");
+        }
+        let typed_path = PathBuf::from("exports").join("Mix: final?");
+        assert_eq!(sanitize_target_stem(typed_path), PathBuf::from("exports").join("Mix_ final_"));
         assert!(is_stem_file(std::path::Path::new("/x/06-Bass.wav")));
         assert!(is_stem_file(std::path::Path::new("12-Lead-2.FLAC")));
         assert!(!is_stem_file(std::path::Path::new("notes.txt")));
