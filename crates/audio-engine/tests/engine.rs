@@ -6475,3 +6475,49 @@ fn clips_that_meet_without_a_split_keep_their_notes_to_their_own_ends() {
         assert_eq!(off(&p), [480 * 25], "a right half that no longer carries on its left ({moved:?}): the note ends at 480");
     }
 }
+
+#[test]
+fn the_playhead_says_whether_the_transport_looped_or_was_moved() {
+    let limits = EngineLimits::DEFAULT;
+    let p = rawdawg_project::Project::new_default("P", serde_json::to_value(rawdawg_synthesizer::Patch::default()).unwrap());
+    let length = p.patterns[0].length_ticks.0;
+    let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(plan);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut run = |handle: &mut rawdawg_audio_engine::EngineHandle, command: Option<EngineCommand>| {
+        if let Some(c) = command {
+            assert!(handle.send(c).is_ok());
+        }
+        engine.render_block(&mut l, &mut r);
+        let at = handle.status.playhead();
+        assert_eq!(at.tick, handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed));
+        at
+    };
+    run(&mut handle, Some(EngineCommand::SetMode(TransportMode::Pattern)));
+    let start = run(&mut handle, Some(EngineCommand::Play));
+    let mut before = start;
+    // on, block after block, then round the end: one loop, no jump
+    let round = loop {
+        let at = run(&mut handle, None);
+        if at.tick < before.tick {
+            break at;
+        }
+        assert_eq!((at.loops, at.jumps), (start.loops, start.jumps), "playing on");
+        before = at;
+    };
+    assert!(before.tick > length - 20 && round.tick < 20, "{before:?} {round:?}");
+    assert_eq!((round.loops_since(&before), round.jumps), (1, before.jumps));
+    // the same two places with a seek between them: a jump, no loop
+    let near_the_end = run(&mut handle, Some(EngineCommand::SeekTick(length - 40)));
+    assert_eq!((near_the_end.loops, near_the_end.jumps), (round.loops, round.jumps + 1));
+    let back = run(&mut handle, Some(EngineCommand::SeekTick(0)));
+    assert!(back.tick < 20 && back.loops == round.loops && back.jumps == round.jumps + 2, "{back:?}");
+    // so are a Stop and a change of mode; a pause is neither
+    let paused = run(&mut handle, Some(EngineCommand::Pause));
+    let on = run(&mut handle, Some(EngineCommand::Play));
+    assert_eq!((paused.jumps, on.jumps, on.loops), (back.jumps, back.jumps, back.loops));
+    let song = run(&mut handle, Some(EngineCommand::SetMode(TransportMode::Song)));
+    let stopped = run(&mut handle, Some(EngineCommand::Stop));
+    assert_eq!((song.jumps, stopped.jumps, stopped.tick), (on.jumps + 1, on.jumps + 2, 0));
+}

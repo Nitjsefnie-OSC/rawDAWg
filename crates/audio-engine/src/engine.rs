@@ -20,6 +20,37 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 
+/// Where the playhead is, and how it got there: how often the transport has come round its loop and
+/// how often it was moved (a Stop, a seek, a change of mode). Both counts wrap around; what tells
+/// two readings apart is that a count changed. A position alone cannot tell a loop from a seek.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Playhead {
+    pub tick: i64,
+    pub loops: u16,
+    pub jumps: u16,
+}
+
+impl Playhead {
+    const COUNT_BITS: u32 = 12;
+    const COUNT_MASK: u16 = (1 << Self::COUNT_BITS) - 1;
+    /// The largest tick published (2^40 − 1: years of music).
+    const MAX_TICK: i64 = (1 << (64 - 2 * Self::COUNT_BITS)) - 1;
+
+    fn pack(self) -> u64 {
+        let tick = self.tick.clamp(0, Self::MAX_TICK) as u64;
+        tick << (2 * Self::COUNT_BITS) | u64::from(self.loops & Self::COUNT_MASK) << Self::COUNT_BITS | u64::from(self.jumps & Self::COUNT_MASK)
+    }
+
+    fn unpack(word: u64) -> Self {
+        Self { tick: (word >> (2 * Self::COUNT_BITS)) as i64, loops: (word >> Self::COUNT_BITS) as u16 & Self::COUNT_MASK, jumps: word as u16 & Self::COUNT_MASK }
+    }
+
+    /// How often the transport came round its loop between `earlier` and this reading.
+    pub fn loops_since(&self, earlier: &Self) -> u16 {
+        self.loops.wrapping_sub(earlier.loops) & Self::COUNT_MASK
+    }
+}
+
 /// Status visible to the UI (atomics only; no locks).
 #[derive(Debug)]
 pub struct EngineStatus {
@@ -28,6 +59,9 @@ pub struct EngineStatus {
     /// Playhead position in project frames.
     pub position_frame: AtomicI64,
     pub position_tick: AtomicI64,
+    /// The [`Playhead`] in one word, so that no reader pairs the position of one block with the
+    /// counts of another ([`Self::playhead`]).
+    playhead: AtomicU64,
     /// Frames the transport has played since the engine began, never set back by a loop wrap
     /// or a seek (published with the position): the clock recorded durations are measured on.
     pub transport_clock: AtomicI64,
@@ -96,6 +130,7 @@ impl Default for EngineStatus {
             mode: AtomicU8::new(0),
             position_frame: AtomicI64::new(0),
             position_tick: AtomicI64::new(0),
+            playhead: AtomicU64::new(0),
             transport_clock: AtomicI64::new(0),
             plan_revision: AtomicU64::new(0),
             commands_applied: AtomicU64::new(0),
@@ -145,6 +180,11 @@ pub struct BlockStamp {
 }
 
 impl EngineStatus {
+    /// The playhead at the end of the last block, with the counts that tell a loop from a jump.
+    pub fn playhead(&self) -> Playhead {
+        Playhead::unpack(self.playhead.load(Ordering::Relaxed))
+    }
+
     /// The last block's stamp, read as one consistent value from any thread but the audio
     /// thread, or `None` when no consistent value could be read.
     ///
@@ -1130,6 +1170,9 @@ pub struct Engine {
     rendered: u64,
     /// Frames the transport has played (see [`EngineStatus::transport_clock`]).
     transport_clock: i64,
+    /// How often the transport came round its loop, and how often it was moved ([`Playhead`]).
+    loops: u16,
+    jumps: u16,
     /// Length of the block being rendered.
     block_frames: usize,
     /// Timed live events due in a later block (bounded; capacity reserved in `new`).
@@ -1354,6 +1397,8 @@ impl Engine {
             chase_keep_pedal: [0; crate::schedule::MAX_CHASED_CONTROLLERS / 64],
             rendered: 0,
             transport_clock: 0,
+            loops: 0,
+            jumps: 0,
             block_frames: 0,
             pending_live: Vec::with_capacity(MAX_PENDING_LIVE),
             release_fences: Vec::with_capacity(MAX_RELEASE_FENCES),
@@ -2398,6 +2443,7 @@ impl Engine {
                 self.playing = false;
                 self.pending_stop_release = true;
                 self.position = 0;
+                self.jumps = self.jumps.wrapping_add(1);
                 self.reseek_cursor();
             }
             EngineCommand::Pause => {
@@ -2411,6 +2457,7 @@ impl Engine {
                 // a count-in after it is timed at the new position. Only the release of the
                 // scheduled notes waits for the end of the commands, as for Stop
                 self.position = self.plan.tempo_for(self.mode).tick_to_frame(rawdawg_types::units::Tick(t.max(0)), self.sample_rate);
+                self.jumps = self.jumps.wrapping_add(1);
                 self.pending_stop_release = true;
                 self.reseek_cursor();
             }
@@ -2421,6 +2468,7 @@ impl Engine {
                     let tick = rawdawg_types::units::Tick(self.current_tick());
                     self.mode = m;
                     self.position = self.plan.tempo_for(m).tick_to_frame(tick, self.sample_rate);
+                    self.jumps = self.jumps.wrapping_add(1);
                     self.publish_tempo();
                     self.pending_stop_release = true;
                     self.reseek_cursor();
@@ -3097,6 +3145,7 @@ impl Engine {
                 }
                 self.later_chokes = 0;
                 self.position = self.schedule().loop_start_frame;
+                self.loops = self.loops.wrapping_add(1);
                 // every later span of the block is a pass of the loop from its start
                 self.block_map.loop_start = self.position;
                 self.block_map.loop_len = (sched_end - self.position).max(1) as usize;
@@ -3901,7 +3950,9 @@ impl Engine {
         self.status.count_in_frames.store(self.count_in_left.max(0), Ordering::Release);
         self.status.mode.store(self.mode as u8, Ordering::Relaxed);
         self.status.position_frame.store(self.position, Ordering::Relaxed);
-        self.status.position_tick.store(self.current_tick(), Ordering::Relaxed);
+        let tick = self.current_tick();
+        self.status.position_tick.store(tick, Ordering::Relaxed);
+        self.status.playhead.store(Playhead { tick, loops: self.loops, jumps: self.jumps }.pack(), Ordering::Relaxed);
         self.status.transport_clock.store(self.transport_clock, Ordering::Relaxed);
         // last of the block's transport state: a reader that sees these commands applied also
         // sees what the block recorded and the transport it left (EngineHandle::applied)
