@@ -6737,7 +6737,7 @@ fn an_export_names_the_earlier_stems_it_could_not_remove() {
         assert_eq!(old[2].canonicalize().unwrap(), files[0].path.canonicalize().unwrap());
     }
     let (files, stats) = export(&old);
-    assert_eq!(stats.still_there, [stays.clone()]);
+    assert_eq!(stats.still_there, std::slice::from_ref(&stays));
     assert!(stats.warnings().is_empty(), "the new files are complete");
     assert!(!goes.exists() && std::fs::read(&stays).unwrap() == b"earlier");
     let extra = usize::from(cfg!(windows));
