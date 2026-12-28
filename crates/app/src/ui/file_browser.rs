@@ -263,6 +263,14 @@ pub(crate) fn with_project_suffix(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Whether Windows takes a file called `name` for a device, in whatever folder: what is before the
+/// first dot decides (`NUL`, `aux.mix.mid`, `COM1.wav`).
+pub(crate) fn names_a_device(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
+    let port = |n: &str| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³");
+    matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") || base.strip_prefix("COM").or_else(|| base.strip_prefix("LPT")).is_some_and(port)
+}
+
 /// Why a project folder name cannot be used on Windows or Ubuntu, if it cannot.
 pub(crate) fn name_problem(name: &str) -> Option<String> {
     let stem = name.strip_suffix(".rawdawg").unwrap_or(name);
@@ -276,10 +284,7 @@ pub(crate) fn name_problem(name: &str) -> Option<String> {
     if name.ends_with(['.', ' ']) || stem.ends_with(['.', ' ']) {
         return Some("A name cannot end with a dot or a space".into());
     }
-    let base = stem.split('.').next().unwrap_or(stem).trim_end().to_ascii_uppercase();
-    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base.as_bytes()[3].is_ascii_digit() && base.as_bytes()[3] != b'0');
-    if reserved {
+    if names_a_device(stem) {
         return Some(format!("“{stem}” is a reserved name on Windows"));
     }
     if stem.len() + ".rawdawg".len() > 255 {
@@ -630,10 +635,10 @@ mod tests {
         }
         assert!(name_problem("Song.").unwrap().contains("dot or a space"));
         assert!(name_problem("Song ").unwrap().contains("dot or a space"));
-        for reserved in ["CON", "nul", "Aux.mix", "COM1", "lpt9", "com3.rawdawg"] {
+        for reserved in ["CON", "nul", "Aux.mix", "COM1", "lpt9", "com3.rawdawg", "COM²", "nul .x"] {
             assert!(name_problem(reserved).is_some_and(|p| p.contains("reserved")), "{reserved}");
         }
-        for fine in ["CONCERT", "COM0", "COM10", "nullify", "Lpt"] {
+        for fine in ["CONCERT", "COM0", "COM10", "nullify", "Lpt", "COM¼", "my.nul"] {
             assert_eq!(name_problem(fine), None, "{fine}");
         }
         assert!(name_problem(&"x".repeat(250)).unwrap().contains("too long"));
