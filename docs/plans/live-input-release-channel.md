@@ -35,13 +35,19 @@ Changes: the last three rows. Untouched: the engine, the note stage, the project
    down, whichever thread saw it.
 4. A controller has one way at a time (review of 2026-12-26). While the UI still has a message of
    it, the device's next messages of that controller follow it through the UI, also once the route
-   could send them itself (`RouteState::with_ui`; CC 121 counts as the pedal's). The UI says when it
+   could send them itself (`RouteState::with_ui`). The UI says when it
    has used a message or sent it back, under the lock the device's thread decides with. A message
    that does not arrive there after all is given up at the device's next event.
    When the queue to the UI has no room, nothing is left to it (review of 2026-12-27): the route sends
    the message itself, at once, and the messages of that controller the UI still has are older, so
    they are not played when they come back (`WithUi::outdated`). Only a message a mapping uses is
-   dropped then: it moves a control on the screen and plays nothing.
+   dropped then: it moves a control on the screen and plays nothing. Data increment and decrement
+   (CC 96, 97) are steps: a later one does not replace the ones before it.
+   Reset All Controllers (CC 121) never goes through the UI, unless a mapping uses it (review of
+   2026-12-28): it acts on many controllers and the pitch bend, so no message of one controller
+   stands for it, and played late it would undo what came after it. The route sends it at once, and
+   what the UI still has of the controllers it resets (MIDI RP-015: 1, 11, 64 to 67, 98 to 101) is
+   older and not played. MIDI learn does not take it: it is no control to turn.
 5. Both ways share one order of stream frames per device (`RouteState::last_frames`): what the UI
    places late is not overtaken by what the device's thread places after it.
 
@@ -53,6 +59,8 @@ Changes: the last three rows. Untouched: the engine, the note stage, the project
 - Each key press gets one release.
 - Two messages of one controller of a device reach the engine in the order the device sent them,
   whichever way each went, or the older one is left out.
+- A Reset All Controllers that plays reaches the engine in its place among everything its device
+  sends straight there, and nothing it resets is played after it from before it.
 - The last message of a controller that plays always reaches the engine, or its device is cancelled
   there (ADR 0011): no queue drops a pedal-up without a word.
 
@@ -71,7 +79,9 @@ the messages of a pedal.
   there again. Whether a wheel should follow its notes or the selection is a product decision.
 - Notes do not wait for a controller that is on its way through the UI (a frame): a pedal pressed
   while MIDI learn waits holds the notes let go after the UI has sent it on.
-- MIDI learn takes the next controller, whatever it is: a pedal lifted while learn waits is learned,
+- A parameter message sent as several controllers (CC 98 to 101, then 6, 38, 96 or 97) keeps the
+  order of each controller, not of the group, while MIDI learn has a part of it with the UI.
+- MIDI learn takes the next controller, whatever it is (but no reset): a pedal lifted while learn waits is learned,
   not played, so the pedal stays down where it was (as before).
 
 ## Verification
@@ -86,7 +96,9 @@ of 0.08 to 0.09, more than 8 s after its key or pedal was up).
 | `a_typed_note_a_midi_pedal_holds_ends_with_the_pedal_after_another_channel_is_selected` | a typed note held by a MIDI pedal |
 | `a_pedal_the_ui_played_and_one_the_device_played_lift_where_they_went_down` | the pedal pressed and lifted through the UI and the device's thread, all four ways |
 | `a_pedal_pressed_as_midi_learn_ends_is_lifted_when_it_comes_up` | a pedal down left to the UI, learn ended, the pedal up before the UI came to the down; a mapping removed; a message lost |
-| `live_route.rs`: `a_pedal_up_never_overtakes_the_pedal_down_that_the_ui_still_has` | the same on the route, with CC 64 and CC 121; what does not wait |
+| `live_route.rs`: `a_pedal_up_never_overtakes_the_pedal_down_that_the_ui_still_has` | the same on the route; what does not wait |
+| `live_route.rs`: `a_reset_of_all_controllers_never_waits_and_only_what_it_resets_is_outdated` | the reviewer's order (bend, reset, pedal without room), with and without room for the reset; what the UI has when a reset comes; steps; a mapped reset |
+| `midi_learn_waits_for_a_control_and_a_reset_of_all_controllers_is_played` | a connected device, MIDI learn on |
 | `a_pedal_that_comes_up_with_the_way_to_the_ui_full_is_lifted` | a connected device, the real queue filled to its last place by a mapped fader |
 | `live_route.rs`: `a_controller_the_ui_has_no_room_for_is_sent_at_once_and_outdates_what_the_ui_has` | the same on the route, with MIDI learn on or over; a mapped controller |
 | `midi/input.rs`: `the_tap_is_told_when_the_coordinator_cannot_get_the_event` | what the device's thread says about room is what happens |
@@ -105,5 +117,7 @@ sent back, used, lost, or left by an ended device waited for on; frames of its o
 kept over to the next engine.
 
 For the review of 2026-12-27, 6 mutations, all caught.
+
+For the review of 2026-12-28, 11 mutations, all caught.
 
 Not run: a real keyboard and pedal (MIDI-01), a desktop (GUI-01).

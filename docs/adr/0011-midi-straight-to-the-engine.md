@@ -216,7 +216,8 @@ finding can be judged against it.
   back to the route (`LiveRoute::deliver_kept`) instead of the command queue. Until the UI has
   dealt with it, the device's next messages of that controller go through the UI too, and both
   ways share one order of stream frames, so a pedal-up never overtakes its pedal-down (review of
-  2026-12-26).
+  2026-12-26). Reset All Controllers acts on many controllers and the pitch bend, so it never waits:
+  the route sends it at once, unless a mapping uses it (review of 2026-12-28).
 - *Ending a device releases its notes*, in rawDAWg's instruments and in hosted plugins.
   Disabling and unplugging queue a note-off for each note the device holds, on the MIDI
   channel it was played on, before the device's cancellation, so a plugin gets the same
@@ -246,7 +247,7 @@ finding can be judged against it.
 - *Controllers other than the sustain pedal follow the selection*: pitch bend, mod wheel, pressure
   and the rest go to the channel selected when they arrive. A wheel held off centre while **IN**
   changes leaves the first channel bent until the wheel moves there again.
-- *MIDI learn takes the next controller, whatever it is*: a pedal lifted while learn waits is
+- *MIDI learn takes the next controller, whatever it is* (but no Reset All Controllers): a pedal lifted while learn waits is
   learned, not played, and stays down where it was. A pedal pressed while it waits reaches the
   engine a UI frame late: notes let go within that frame are not held.
 - *Transport notes across a plan swap* follow the plan's channel index, not the instrument

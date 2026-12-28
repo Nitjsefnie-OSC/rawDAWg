@@ -21189,6 +21189,54 @@ fn a_pedal_that_comes_up_with_the_way_to_the_ui_full_is_lifted() {
 }
 
 #[test]
+fn midi_learn_waits_for_a_control_and_a_reset_of_all_controllers_is_played() {
+    // review of 2026-12-28: a reset left to the UI for MIDI learn could be lost, and what was
+    // played before it stayed. It goes to the engine at once, and learn waits on
+    let (mut h, ..) = two_synths();
+    let mut device = h.app.midi.add_test_device("20:0", "Keys");
+    let instance_id = h.app.project.channels[0].instrument.id;
+    device.send(1_000, &[0xB0, 64, 127, 0x90, 60, 110]);
+    h.play_blocks(40);
+    device.send(2_000, &[0x80, 60, 0]);
+    assert!(loudness_later(&mut h) > 0.01, "the pedal holds the note");
+    h.app.arm_midi_learn(instance_id, rawdawg_synthesizer::params::MASTER_GAIN);
+    h.app.sync_live_route();
+    device.send(3_000, &[0xB0, 121, 0]);
+    assert!(loudness_later(&mut h) < 1e-3, "reset with no frame of the window in between");
+    let events = h.app.midi.poll();
+    events.into_iter().for_each(|e| h.app.midi_event(e));
+    assert!(h.app.midi_learn.is_some() && h.app.project.midi_mappings.is_empty(), "not learned");
+    device.send(4_000, &[0xB0, 74, 64]);
+    let events = h.app.midi.poll();
+    events.into_iter().for_each(|e| h.app.midi_event(e));
+    assert!(h.app.midi_learn.is_none());
+    assert_eq!(h.app.project.midi_mappings.iter().map(|m| m.cc).collect::<Vec<_>>(), [74]);
+    // a project may have one mapped (a button that sends it): it moves its parameter, also while
+    // learn waits for another
+    let target = |param_id| rawdawg_project::AutomationTarget { instance_id, param_id };
+    let button = rawdawg_project::MidiMapping {
+        id: rawdawg_types::MappingId::new(),
+        device: None,
+        channel: None,
+        cc: 121,
+        target: target(rawdawg_synthesizer::params::VELOCITY_SENS),
+        min: 0.0,
+        max: 1.0,
+        invert: false,
+    };
+    assert!(h.app.try_apply(rawdawg_project::Command::SetMidiMappings { mappings: vec![button.clone()] }));
+    h.app.midi_learn = Some(target(rawdawg_synthesizer::params::MASTER_GAIN));
+    h.app.sync_live_route();
+    device.send(5_000, &[0xB0, 121, 127]);
+    let events = h.app.midi.poll();
+    assert!(!events[0].routed, "the mapping's");
+    events.into_iter().for_each(|e| h.app.midi_event(e));
+    assert!(h.app.midi_learn.is_some());
+    assert_eq!(h.app.project.midi_mappings, [button]);
+    assert!(h.app.midi_dirty.contains_key(&instance_id), "its parameter moved");
+}
+
+#[test]
 fn an_on_screen_piano_note_ends_when_the_button_is_let_go_whatever_is_selected_or_shown() {
     let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     // the piano hidden with the button down (F6 shows the piano roll), and shown again or not;

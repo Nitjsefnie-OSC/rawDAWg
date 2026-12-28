@@ -24,6 +24,8 @@
 //! pedal-down before it. A message for which the UI's queue has no room does not go that way and get
 //! lost: the route sends it at once, and what the UI still has of that controller, which is older,
 //! is not played when it comes back. So the last state of a pedal or a wheel always arrives.
+//! Reset All Controllers (CC 121) never waits: it is the route's own unless a mapping uses it, and
+//! what the UI still has of the controllers it resets is older, and not played either.
 
 use rawdawg_audio_engine::LiveInputSender;
 use rawdawg_audio_engine::timing::{JitterBuffer, place_event};
@@ -94,9 +96,10 @@ pub struct UiControl {
 
 impl UiControls {
     /// Whether the UI handles controller `cc` on MIDI channel `channel` of the device named
-    /// `device`. Everything else travels with the notes, in the device's order.
+    /// `device`. Everything else travels with the notes, in the device's order. MIDI learn takes no
+    /// Reset All Controllers: it is no control to turn, and would reset what was played after it.
     pub fn takes(&self, device: Option<&str>, channel: u8, cc: u8) -> bool {
-        self.learn || self.maps(device, channel, cc)
+        (self.learn && cc != RESET_ALL_CONTROLLERS) || self.maps(device, channel, cc)
     }
 
     /// Whether a mapping uses that controller: it never plays the instrument.
@@ -112,22 +115,33 @@ struct WithUi {
     midi_channel: u8,
     controller: u8,
     count: usize,
-    /// How many of them, the first ones, are older than one the route has sent since (there was no
-    /// room for it on that way): they are not played any more.
+    /// How many of them, the first ones, are older than one the route has sent since that replaces
+    /// them (there was no room for it on that way, or it reset them): they are not played any more.
     outdated: usize,
     /// When the last of them arrived.
     arrival_us: u64,
 }
 
-/// Which controller a message of `cc` must keep its order with: its own, for a late message would
-/// undo the one after it, and the sustain pedal (CC 64) for Reset All Controllers (CC 121), which
-/// lifts it. `None` for the other channel mode messages: they end notes, which never wait for the UI.
-fn ordered_with(cc: u8) -> Option<u8> {
-    match cc {
-        64 | 121 => Some(64),
-        120.. => None,
-        _ => Some(cc),
-    }
+/// The channel mode message that puts a MIDI channel's controllers back ([`is_reset`]).
+pub(crate) const RESET_ALL_CONTROLLERS: u8 = 121;
+
+/// Whether messages of `cc` keep their order while the UI has some of them: a late one would undo
+/// the one after it. Not the channel mode messages: they end notes, which never wait for the UI,
+/// or reset the controllers, which [`LiveRoute::deliver`] does at once.
+fn keeps_order(cc: u8) -> bool {
+    cc < 120
+}
+
+/// Whether a message of `cc` says all there is to say about that controller, so that an earlier
+/// one need not be played any more. Data increment and decrement are steps: each counts.
+fn replaces_earlier(cc: u8) -> bool {
+    !matches!(cc, 96 | 97)
+}
+
+/// Whether Reset All Controllers puts `cc` back (MIDI RP-015: mod wheel, expression, the pedals 64
+/// to 67, the parameter selection; not volume, pan, sounds or effects).
+fn is_reset(cc: u8) -> bool {
+    matches!(cc, 1 | 11 | 64..=67 | 98..=101)
 }
 
 #[derive(Default)]
@@ -343,12 +357,18 @@ impl LiveRoute {
         }
         let mut st = self.lock();
         if let EventKind::Control { cc, .. } = event.kind {
-            let ordered = ordered_with(cc);
             let maps = st.ui_controls.maps(timing.device.as_deref(), event.channel, cc);
             let takes = st.ui_controls.takes(timing.device.as_deref(), event.channel, cc);
-            let waiting = st.with_ui.iter_mut().find(|w| (w.source, w.midi_channel, Some(w.controller)) == (event.source, event.channel, ordered));
+            if cc == RESET_ALL_CONTROLLERS && !takes {
+                for w in st.with_ui.iter_mut().filter(|w| (w.source, w.midi_channel) == (event.source, event.channel) && is_reset(w.controller)) {
+                    w.outdated = w.count;
+                }
+                Self::place(&mut st, timing, event, time);
+                return true;
+            }
+            let waiting = st.with_ui.iter_mut().find(|w| (w.source, w.midi_channel, w.controller) == (event.source, event.channel, cc));
             if !ui_has_room {
-                if let Some(w) = waiting {
+                if let Some(w) = waiting.filter(|_| replaces_earlier(cc)) {
                     w.outdated = w.count;
                 }
                 if maps {
@@ -358,8 +378,8 @@ impl LiveRoute {
                 (w.count, w.arrival_us) = (w.count + 1, time.arrival_us);
                 return false;
             } else if takes {
-                if let Some(controller) = ordered {
-                    st.with_ui.push(WithUi { source: event.source, midi_channel: event.channel, controller, count: 1, outdated: 0, arrival_us: time.arrival_us });
+                if keeps_order(cc) {
+                    st.with_ui.push(WithUi { source: event.source, midi_channel: event.channel, controller: cc, count: 1, outdated: 0, arrival_us: time.arrival_us });
                 }
                 return false;
             }
@@ -374,8 +394,10 @@ impl LiveRoute {
     /// thread saw it, and lifts it there (issue #49). `timing` is the UI's own for that device.
     pub fn deliver_kept(&self, timing: &mut SourceTiming, event: &TimedEvent, time: MidiTime) {
         let mut st = self.lock();
-        let outdated = matches!(event.kind, EventKind::Control { cc, .. }
-            if st.with_ui.iter().any(|w| (w.source, w.midi_channel, Some(w.controller)) == (event.source, event.channel, ordered_with(cc)) && w.outdated > 0));
+        // (a reset comes this way only when a mapping had it and is gone: it was a knob's, and as
+        // a reset it would come after what was played since)
+        let outdated = matches!(event.kind, EventKind::Control { cc, .. } if cc == RESET_ALL_CONTROLLERS
+            || st.with_ui.iter().any(|w| (w.source, w.midi_channel, w.controller) == (event.source, event.channel, cc) && w.outdated > 0));
         if !outdated {
             Self::place(&mut st, timing, event, time);
         }
@@ -402,7 +424,7 @@ impl LiveRoute {
             if w.source != event.source {
                 return true;
             }
-            if (w.midi_channel, Some(w.controller)) == (event.channel, ordered_with(cc)) {
+            if (w.midi_channel, w.controller) == (event.channel, cc) {
                 w.count = w.count.saturating_sub(1);
                 w.outdated = w.outdated.saturating_sub(1);
             }
@@ -973,41 +995,120 @@ mod tests {
         let src = EventSource::MidiDevice(0);
         let control = |ch, cc, value| TimedEvent::new(0, src, ch, EventKind::Control { cc, value });
         let learning = UiControls { learn: true, mapped: Vec::new() };
-        for lift in [control(0, 64, 0.0), control(0, 121, 0.0)] {
+        let lift = control(0, 64, 0.0);
+        let (mut engine, mut handle, route, channel) = rig();
+        handle.send(EngineCommand::SetRecording(true)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render(&mut engine, 1);
+        let mut tap = route.tap("microKEY2");
+        let mut ui = SourceTiming::default();
+        route.set_destination(Some(channel), &learning);
+        let (down, pressed) = (control(0, 64, 1.0), now());
+        assert!(!tap(&down, pressed, true), "every controller is the UI's while MIDI learn waits");
+        assert!(!tap(&control(0, 123, 0.0), pressed, true));
+        route.set_destination(Some(channel), &UiControls::default());
+        let lifted = now();
+        assert!(!tap(&lift, lifted, true), "behind the pedal-down, which the UI has");
+        // other controllers, another MIDI channel's pedal and notes do not wait
+        assert!(tap(&control(0, 1, 0.5), now(), true));
+        assert!(tap(&control(1, 64, 0.0), now(), true));
+        assert!(tap(&control(0, 123, 0.0), now(), true));
+        assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 60, 0.9), now(), true));
+        assert!(tap(&TimedEvent::note_off(0, src, 0, 1, 60), now(), true));
+        route.deliver_kept(&mut ui, &down, pressed);
+        assert!(!route.lock().pedals.is_empty(), "down");
+        let again = now();
+        assert!(!tap(&down, again, true), "the pedal-up is still with the UI");
+        route.deliver_kept(&mut ui, &lift, lifted);
+        route.deliver_kept(&mut ui, &down, again);
+        assert!(route.lock().with_ui.is_empty());
+        assert!(tap(&lift, now(), true), "nothing of the pedal is with the UI: the device's own thread again");
+        render(&mut engine, 40);
+        let pedal: Vec<_> = played_controls(&mut handle).into_iter().filter(|c| c.0 == 64).collect();
+        assert_eq!(pedal.iter().skip_while(|c| **c == (64, 0)).copied().collect::<Vec<_>>(), [(64, 127), (64, 0), (64, 127), (64, 0)]);
+        render(&mut engine, 4000);
+        assert!(render(&mut engine, 20) < 1e-3, "the pedal is up");
+    }
+
+    #[test]
+    fn a_reset_of_all_controllers_never_waits_and_only_what_it_resets_is_outdated() {
+        use rawdawg_audio_engine::EngineCommand;
+        // review of 2026-12-28: a reset that waited behind the UI was dropped for a pedal message
+        // the UI had no room for, and the bend from before it stayed. It never waits now
+        let src = EventSource::MidiDevice(0);
+        let event = |kind| TimedEvent::new(0, src, 0, kind);
+        let control = |cc, value| event(EventKind::Control { cc, value });
+        let reset = control(121, 0.0);
+        let learning = UiControls { learn: true, mapped: Vec::new() };
+        let recording = || {
             let (mut engine, mut handle, route, channel) = rig();
             handle.send(EngineCommand::SetRecording(true)).unwrap();
             handle.send(EngineCommand::Play).unwrap();
             render(&mut engine, 1);
-            let mut tap = route.tap("microKEY2");
-            let mut ui = SourceTiming::default();
+            let tap = route.tap("microKEY2");
+            (engine, handle, route, channel, tap)
+        };
+        let played = |handle: &mut rawdawg_audio_engine::EngineHandle| -> Vec<(u8, u8)> {
+            std::iter::from_fn(|| handle.poll_recorded())
+                .filter_map(|r| match r.event.kind {
+                    EventKind::PitchBend { value } => Some((200, (value * 100.0).round() as u8)),
+                    EventKind::Control { cc, value } => Some((cc, (value * 127.0).round() as u8)),
+                    _ => None,
+                })
+                .collect()
+        };
+        // MIDI learn waits, a bend is held: the reset, then a pedal-down without room, then a bend
+        for room in [true, false] {
+            let (mut engine, mut handle, route, channel, mut tap) = recording();
             route.set_destination(Some(channel), &learning);
-            let (down, pressed) = (control(0, 64, 1.0), now());
-            assert!(!tap(&down, pressed, true), "every controller is the UI's while MIDI learn waits");
-            assert!(!tap(&control(0, 123, 0.0), pressed, true));
-            route.set_destination(Some(channel), &UiControls::default());
-            let lifted = now();
-            assert!(!tap(&lift, lifted, true), "behind the pedal-down, which the UI has");
-            // other controllers, another MIDI channel's pedal and notes do not wait
-            assert!(tap(&control(0, 1, 0.5), now(), true));
-            assert!(tap(&control(1, 64, 0.0), now(), true));
-            assert!(tap(&control(0, 123, 0.0), now(), true));
-            assert!(tap(&TimedEvent::note_on(0, src, 0, 1, 60, 0.9), now(), true));
-            assert!(tap(&TimedEvent::note_off(0, src, 0, 1, 60), now(), true));
-            route.deliver_kept(&mut ui, &down, pressed);
-            assert!(!route.lock().pedals.is_empty(), "down");
-            let again = now();
-            assert!(!tap(&down, again, true), "the pedal-up is still with the UI");
-            route.deliver_kept(&mut ui, &lift, lifted);
-            route.deliver_kept(&mut ui, &down, again);
-            assert!(route.lock().with_ui.is_empty());
-            assert!(tap(&lift, now(), true), "nothing of the pedal is with the UI: the device's own thread again");
+            assert!(tap(&event(EventKind::PitchBend { value: 0.5 }), now(), true));
+            assert!(tap(&reset, now(), room), "no control to learn");
+            assert!(tap(&control(64, 1.0), now(), false));
+            assert!(tap(&event(EventKind::PitchBend { value: 0.25 }), now(), true));
+            assert!(route.lock().with_ui.is_empty() && !route.lock().pedals.is_empty());
             render(&mut engine, 40);
-            let cc = if let EventKind::Control { cc, .. } = lift.kind { cc } else { 0 };
-            let pedal: Vec<_> = played_controls(&mut handle).into_iter().filter(|c| *c == (64, 127) || *c == (cc, 0)).collect();
-            assert_eq!(pedal.iter().skip_while(|c| **c == (64, 0)).copied().collect::<Vec<_>>(), [(64, 127), (cc, 0), (64, 127), (cc, 0)]);
-            render(&mut engine, 4000);
-            assert!(render(&mut engine, 20) < 1e-3, "the pedal is up");
+            assert_eq!(played(&mut handle), [(200, 50), (121, 0), (64, 127), (200, 25)]);
         }
+        // what the UI still has when the reset comes: older, so what the reset puts back is not
+        // played after it, and the rest is; another MIDI channel's is not concerned
+        let (mut engine, mut handle, route, channel, mut tap) = recording();
+        let mut ui = SourceTiming::default();
+        route.set_destination(Some(channel), &learning);
+        let before = now();
+        let other = TimedEvent { channel: 1, ..control(1, 0.25) };
+        let left = [control(1, 1.0), control(11, 0.5), control(64, 1.0), control(66, 1.0), control(101, 0.0), control(7, 0.5), control(74, 0.75), other];
+        for e in &left {
+            assert!(!tap(e, before, true));
+        }
+        assert!(tap(&reset, now(), true));
+        let after = now();
+        assert!(!tap(&control(1, 0.5), after, true), "behind the ones the UI has");
+        for e in &left {
+            route.deliver_kept(&mut ui, e, before);
+        }
+        route.deliver_kept(&mut ui, &control(1, 0.5), after);
+        assert!(route.lock().with_ui.is_empty() && route.lock().pedals.is_empty());
+        render(&mut engine, 40);
+        assert_eq!(played(&mut handle), [(121, 0), (7, 64), (74, 95), (1, 32), (1, 64)]);
+        // steps add up: one that found no room does not stand for the ones before it
+        let (mut engine, mut handle, route, channel, mut tap) = recording();
+        route.set_destination(Some(channel), &learning);
+        let before = now();
+        assert!(!tap(&control(96, 0.0), before, true));
+        assert!(tap(&control(96, 0.0), now(), false));
+        route.deliver_kept(&mut ui, &control(96, 0.0), before);
+        render(&mut engine, 40);
+        assert_eq!(played(&mut handle), [(96, 0), (96, 0)]);
+        // a mapping's reset moves a knob: it never plays, also when the mapping is gone meanwhile
+        let (mut engine, mut handle, route, channel, mut tap) = recording();
+        route.set_destination(Some(channel), &UiControls { learn: true, mapped: vec![UiControl { device: None, channel: None, cc: 121 }] });
+        let before = now();
+        assert!(!tap(&reset, before, true) && !tap(&reset, before, false));
+        route.set_destination(Some(channel), &UiControls::default());
+        assert!(tap(&control(64, 1.0), now(), true), "nothing to wait for");
+        route.deliver_kept(&mut ui, &reset, before);
+        render(&mut engine, 40);
+        assert_eq!(played(&mut handle), [(64, 127)]);
     }
 
     #[test]
