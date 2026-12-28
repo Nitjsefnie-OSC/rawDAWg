@@ -217,7 +217,10 @@ finding can be judged against it.
   dealt with it, the device's next messages of that controller go through the UI too, and both
   ways share one order of stream frames, so a pedal-up never overtakes its pedal-down (review of
   2026-12-26). Reset All Controllers acts on many controllers and the pitch bend, so it never waits:
-  the route sends it at once, unless a mapping uses it (review of 2026-12-28).
+  the route sends it at once, unless a mapping uses it (review of 2026-12-28). Devices on one MIDI
+  channel of an instrument share its pedal and controllers (ADR 0012), so this order holds between
+  them as well: what one sends there is not undone by what another played before it and the UI had
+  (review 6526475273).
 - *Ending a device releases its notes*, in rawDAWg's instruments and in hosted plugins.
   Disabling and unplugging queue a note-off for each note the device holds, on the MIDI
   channel it was played on, before the device's cancellation, so a plugin gets the same
