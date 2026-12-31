@@ -26,7 +26,8 @@ use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping};
 /// transposition instead of coarse tuning, and the four transposition parameters are among the
 /// parameters a mutation picks from. 3: Breed keeps the active parent's tuning and vibrato while
 /// Pitch is locked (issue #131), and its graph's node parameters in every locked category.
-pub const ALGORITHM_VERSION: u32 = 3;
+/// 4: a structural change that would lose a locked wave or parameter is left out (issue #132).
+pub const ALGORITHM_VERSION: u32 = 4;
 /// Bounded candidate attempts before falling back to a smaller mutation.
 pub const MAX_ATTEMPTS: u32 = 8;
 
@@ -164,6 +165,24 @@ fn mutate_cycle(cycle: &[f32], amount: f32, rng: &mut DeterministicRng) -> Vec<f
     out
 }
 
+/// Whether layer `index` may get another generator: not while its wave is locked, as a category
+/// or by one parameter of the generator it has.
+fn generator_is_free(index: usize, locks: &Locks) -> bool {
+    !locks.is_category_locked(ParamCategory::Wave)
+        && !locks.params.iter().any(|id| match params::decode(*id) {
+            Some(ParamBlock::Gen { layer, .. }) => layer == index,
+            Some(ParamBlock::Layer { layer, offset }) => layer == index && matches!(offset, params::L_WAVE | params::L_PULSE_WIDTH | params::L_WT_POSITION),
+            _ => false,
+        })
+}
+
+/// Whether layer `index` may be removed: not while waves are locked, nor while a parameter of it
+/// or of a layer after it is, which would move to another number, away from its lock.
+fn layer_is_removable(index: usize, locks: &Locks) -> bool {
+    !locks.is_category_locked(ParamCategory::Wave)
+        && !locks.params.iter().any(|id| matches!(params::decode(*id), Some(ParamBlock::Gen { layer, .. } | ParamBlock::Layer { layer, .. }) if layer >= index))
+}
+
 /// Produce one deterministic candidate (no validation).
 pub fn mutate_once(parent: &Patch, seed: u64, chaos: f32, locks: &Locks) -> Patch {
     let chaos = if chaos.is_finite() { chaos.clamp(0.0, 100.0) } else { 35.0 };
@@ -176,11 +195,14 @@ pub fn mutate_once(parent: &Patch, seed: u64, chaos: f32, locks: &Locks) -> Patc
     let topology_free = !locks.is_category_locked(ParamCategory::Topology);
     let wave_free = !locks.is_category_locked(ParamCategory::Wave);
 
-    // High chaos: structural changes first so parameter passes apply to the new structure.
+    // High chaos: structural changes first so parameter passes apply to the new structure. A
+    // change that a lock forbids is drawn and left out, so the rest of the seed stays the same.
     if amount > 0.7 && topology_free {
         if rng.chance(0.35) && p.layers.len() > 1 {
             let i = rng.below(p.layers.len() as u32) as usize;
-            p.layers.remove(i);
+            if layer_is_removable(i, locks) {
+                p.layers.remove(i);
+            }
         } else if rng.chance(0.4) && p.layers.len() < MAX_LAYERS {
             let kind = rng.below(6) as usize;
             let mut l = Layer::with_generator(Generator::default_of_kind(kind));
@@ -189,10 +211,10 @@ pub fn mutate_once(parent: &Patch, seed: u64, chaos: f32, locks: &Locks) -> Patc
             (l.coarse_semitones, l.transpose_semitones) = [(0, 0), (0, 0), (0, 0), (12, 0), (-12, 0), (0, 7)][rng.below(6) as usize];
             p.layers.push(l);
         }
-        for l in &mut p.layers {
+        for (i, l) in p.layers.iter_mut().enumerate() {
             if rng.chance(0.3) {
                 let kind = rng.below(6) as usize;
-                if kind != l.generator.kind_index() {
+                if kind != l.generator.kind_index() && generator_is_free(i, locks) {
                     l.generator = match (kind, &l.generator) {
                         // keep the editable wave when converting to a granular source
                         (4, Generator::Wavetable { cycle, .. }) => Generator::Granular { settings: Default::default(), source: cycle.clone() },
@@ -351,7 +373,7 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
         let la = &child.layers[i];
         let compatible = la.generator.kind_index() == lb.generator.kind_index();
         if !compatible {
-            if rng.chance(0.5) && !locks.is_category_locked(ParamCategory::Topology) {
+            if rng.chance(0.5) && !locks.is_category_locked(ParamCategory::Topology) && generator_is_free(i, locks) {
                 let mut copied = lb.clone();
                 keep_locked_tuning(&mut copied, a.layers.get(i), i, locks);
                 child.layers[i] = copied;
@@ -484,11 +506,11 @@ mod tests {
         for seed in 0..20u64 {
             for locks in [Locks::default(), unlocked.clone()] {
                 let child = mutate_once(&old, seed, 60.0, &locks);
-                assert_eq!((child.mutation.algorithm_version, child.mutation.seed), (3, seed));
-                assert_eq!(breed(&old, &child, seed, &locks).mutation.algorithm_version, 3);
+                assert_eq!((child.mutation.algorithm_version, child.mutation.seed), (4, seed));
+                assert_eq!(breed(&old, &child, seed, &locks).mutation.algorithm_version, 4);
             }
             let r = evolve(&old, 9, 1, seed as u32, 80.0, &Locks::default(), None);
-            assert_eq!(r.patch.mutation.algorithm_version, 3, "evolve {seed}");
+            assert_eq!(r.patch.mutation.algorithm_version, 4, "evolve {seed}");
         }
         // chaos 0 changes nothing, so the sound stays what it was
         assert_eq!(mutate(&old, &spec(5, 0.0)).patch.mutation.algorithm_version, 1);
@@ -527,8 +549,10 @@ mod tests {
         let mut pitch_free = Locks::default();
         pitch_free.set_category(ParamCategory::Pitch, false);
         let nothing_locked = Locks { categories: vec![], params: vec![] };
+        let mut waves_locked = Locks::default();
+        waves_locked.set_category(ParamCategory::Wave, true);
         let mut all = String::new();
-        for locks in [Locks::default(), pitch_free, nothing_locked] {
+        for locks in [Locks::default(), pitch_free, nothing_locked, waves_locked] {
             for chaos in [20.0, 60.0, 100.0] {
                 for seed in 0..48u64 {
                     let child = mutate_once(&parent, seed, chaos, &locks);
@@ -541,7 +565,7 @@ mod tests {
         let hash = all.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         assert_eq!(
             (ALGORITHM_VERSION, hash),
-            (3, 0xfbdd_6e0f_0c3d_c535),
+            (4, 0x2f98_18a9_8568_f7cc),
             "the same seeds now give other sounds: bump ALGORITHM_VERSION, say what changed in its comment, and pin the new hash"
         );
     }
@@ -837,6 +861,77 @@ mod tests {
         free.set_param(params::LAYER_BASE + params::L_COARSE, true);
         for seed in 0..100u64 {
             assert_eq!(breed(&a, &b, seed, &free).layers[0].coarse_semitones, 0, "seed {seed}");
+        }
+    }
+
+    /// Three oscillators with waves of their own, none of them a default one.
+    fn drawn_waves() -> Patch {
+        let drawn = |k: f32| (0..CYCLE_LEN).map(|i| (k * i as f32 * std::f32::consts::TAU / CYCLE_LEN as f32).sin() * 0.5).collect::<Vec<f32>>();
+        let layers = vec![
+            Layer::with_generator(Generator::Wavetable { cycle: drawn(3.0), frames: vec![], position: 0.0, remove_dc: true }),
+            Layer::with_generator(Generator::Granular { settings: Default::default(), source: drawn(5.0) }),
+            Layer::with_generator(Generator::Basic { wave: rawdawg_dsp::oscillator::BasicWave::Triangle, pulse_width: 0.3 }),
+        ];
+        Patch { layers, ..Patch::default() }
+    }
+
+    fn generators(p: &Patch) -> Vec<&Generator> {
+        p.layers.iter().map(|l| &l.generator).collect()
+    }
+
+    #[test]
+    fn locked_waves_survive_the_structural_changes_of_high_chaos() {
+        let parent = drawn_waves();
+        let mut locks = Locks::default();
+        locks.set_category(ParamCategory::Wave, true);
+        let mut added = 0;
+        for seed in 0..200u64 {
+            let child = mutate_once(&parent, seed, 100.0, &locks);
+            assert!(child.layers.len() >= 3, "seed {seed}: an oscillator is gone");
+            assert_eq!(generators(&child)[..3], generators(&parent)[..], "seed {seed}");
+            added += child.layers.len() - 3;
+            // the other parent's oscillators may join, not take the place of a locked wave
+            let bred = breed(&parent, &detuned_parent(2), seed, &locks);
+            assert_eq!(generators(&bred)[..3], generators(&parent)[..], "seed {seed}: bred");
+        }
+        assert!(added > 20, "oscillators are still added: {added}");
+        // without the lock they do change
+        let changed = (0..200u64).filter(|s| generators(&mutate_once(&parent, *s, 100.0, &Locks::default())) != generators(&parent)).count();
+        assert!(changed > 150, "{changed}");
+    }
+
+    #[test]
+    fn a_parameter_locked_on_one_oscillator_keeps_that_oscillator_where_it_is() {
+        let mut parent = drawn_waves();
+        parent.layers[1].level_db = -13.0;
+        let second = |base: u32, stride: u32, offset: u32| base + stride + offset;
+        let level = second(params::LAYER_BASE, params::LAYER_STRIDE, params::L_LEVEL);
+        let grain = second(params::GEN_BASE, params::GEN_STRIDE, params::G_GRAIN_SIZE);
+        for (id, holds_generator) in [(level, false), (grain, true)] {
+            let mut locks = Locks::default();
+            locks.set_param(id, true);
+            let (mut replaced, mut third_removed, mut first_replaced) = (0, 0, 0);
+            for seed in 0..300u64 {
+                let child = mutate_once(&parent, seed, 100.0, &locks);
+                // a removal in front of it would move it to another number, away from its lock
+                assert!(child.layers.len() >= 2, "seed {seed}");
+                assert_eq!(crate::synth::Synth::new(child.clone()).param(ParamId(id)), crate::synth::Synth::new(parent.clone()).param(ParamId(id)), "seed {seed}: locked");
+                let kind = |i: usize| child.layers[i].generator.kind_index() != parent.layers[i].generator.kind_index();
+                replaced += usize::from(kind(1));
+                first_replaced += usize::from(kind(0));
+                third_removed += usize::from(child.layers.len() == 2);
+            }
+            assert_eq!(replaced == 0, holds_generator, "a locked level lets the wave change, a locked grain size does not: {replaced}");
+            assert!(third_removed > 10 && first_replaced > 30, "the others are free: {third_removed} {first_replaced}");
+        }
+        // the shape, the pulse width and the wavetable position belong to the generator too
+        for (layer, offset) in [(2, params::L_WAVE), (2, params::L_PULSE_WIDTH), (0, params::L_WT_POSITION)] {
+            let mut locks = Locks::default();
+            locks.set_param(params::LAYER_BASE + layer as u32 * params::LAYER_STRIDE + offset, true);
+            for seed in 0..100u64 {
+                let child = mutate_once(&parent, seed, 100.0, &locks);
+                assert_eq!(child.layers[layer].generator.kind_index(), parent.layers[layer].generator.kind_index(), "seed {seed}, parameter {offset}");
+            }
         }
     }
 
