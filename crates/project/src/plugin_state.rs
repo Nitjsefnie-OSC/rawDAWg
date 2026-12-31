@@ -23,6 +23,7 @@
 
 use crate::model::{Instance, PluginFormat, Project};
 use crate::persist::{AUTOSAVE_DIR, PLUGIN_STATE_DIR, PROJECT_FILE, PersistError, previous_manifest_path};
+use crate::preset::{PresetAssets, PresetError, PresetFile};
 use rawdawg_types::b64;
 use serde_json::Value;
 use std::fs;
@@ -81,11 +82,25 @@ fn write_blob(dir: &Path, bytes: &[u8]) -> Result<String, PersistError> {
     Ok(rel)
 }
 
+fn is_large(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| s.len() / 4 * 3 > SPILL_ABOVE_BYTES)
+}
+
+/// The bytes of a state field to keep outside the JSON: a large blob. A blob that does not
+/// decode, or is not in canonical form (whitespace, odd padding), stays inline as it is, so the
+/// saved and reloaded model are identical.
+fn large_blob(key: &str, v: &Value) -> Option<Vec<u8>> {
+    if !key.ends_with("_b64") || !is_large(v) {
+        return None;
+    }
+    let text = v.as_str()?;
+    b64::decode(text).ok().filter(|bytes| b64::encode(bytes) == text)
+}
+
 /// The project as it is written to disk: large inline blobs moved to `plugin-state/` under
 /// `dir`. `None` when nothing needed moving (write `p` itself).
 pub fn spill(dir: &Path, p: &Project) -> Result<Option<Project>, PersistError> {
-    let large = |v: &Value| v.as_str().is_some_and(|s| s.len() / 4 * 3 > SPILL_ABOVE_BYTES);
-    let any = external_instances(p).any(|i| i.state.as_object().is_some_and(|o| o.iter().any(|(k, v)| k.ends_with("_b64") && large(v))));
+    let any = external_instances(p).any(|i| i.state.as_object().is_some_and(|o| o.iter().any(|(k, v)| k.ends_with("_b64") && is_large(v))));
     if !any {
         return Ok(None);
     }
@@ -93,21 +108,68 @@ pub fn spill(dir: &Path, p: &Project) -> Result<Option<Project>, PersistError> {
     for inst in external_instances_mut(&mut out) {
         let Some(obj) = inst.state.as_object_mut() else { continue };
         for (key, v) in obj.iter_mut() {
-            if !key.ends_with("_b64") || !large(v) {
-                continue;
-            }
-            // a blob that does not decode, or is not in canonical form (whitespace, odd
-            // padding), stays inline as it is, so the saved and reloaded model are identical
-            let text = v.as_str().unwrap_or_default();
-            let Ok(bytes) = b64::decode(text) else { continue };
-            if b64::encode(&bytes) != text {
-                continue;
-            }
+            let Some(bytes) = large_blob(key, v) else { continue };
             let rel = write_blob(dir, &bytes)?;
             *v = serde_json::json!({ FILE_REF_KEY: rel, "bytes": bytes.len() });
         }
     }
     Ok(Some(out))
+}
+
+/// Key of a reference object that replaces an inline blob in a preset: the name of one of the
+/// preset's assets.
+const ASSET_REF_KEY: &str = "preset_asset";
+
+/// An instance's state as a preset stores it: each large blob of a hosted plugin's state goes
+/// into `assets` as `<sha256>.bin` (once, however many instances hold the same bytes) and its
+/// field becomes `{ "preset_asset": "<sha256>.bin", "bytes": n }`. A native state is stored as
+/// it is. An error when the state is in a project file that could not be read (a preset has no
+/// such file), or larger than a project may keep.
+pub(crate) fn to_assets(inst: &Instance, assets: &mut PresetAssets) -> Result<Value, PresetError> {
+    let mut state = inst.state.clone();
+    if inst.format == PluginFormat::Native {
+        return Ok(state);
+    }
+    let name = || if inst.display_name.is_empty() { inst.type_id.as_str().to_owned() } else { inst.display_name.clone() };
+    if let Some(file) = unresolved_reference(&state).or(inst.opaque_state_path.as_deref()) {
+        return Err(PresetError::StateNotRead { name: name(), file: file.to_owned() });
+    }
+    for (key, v) in state.as_object_mut().into_iter().flatten() {
+        let Some(bytes) = large_blob(key, v) else { continue };
+        if bytes.len() as u64 > MAX_STATE_FILE_BYTES {
+            return Err(PresetError::TooLarge { what: format!("the state of {}", name()), limit: MAX_STATE_FILE_BYTES });
+        }
+        let asset = format!("{}.bin", crate::preset::sha256_hex(&bytes));
+        *v = serde_json::json!({ ASSET_REF_KEY: asset, "bytes": bytes.len() });
+        if !assets.iter().any(|(n, _)| *n == asset) {
+            assets.push((asset, bytes));
+        }
+    }
+    Ok(state)
+}
+
+/// The inverse of [`to_assets`]: a hosted plugin's state read from `preset`, with every asset
+/// reference replaced by the blob. An error when a blob is not in the preset.
+pub(crate) fn from_assets(mut state: Value, preset: &PresetFile) -> Result<Value, String> {
+    if let Some(file) = unresolved_reference(&state) {
+        return Err(format!("its state is not in the preset (it was in {file})"));
+    }
+    for (key, v) in state.as_object_mut().into_iter().flatten() {
+        if !key.ends_with("_b64") {
+            continue;
+        }
+        let Some(name) = v.get(ASSET_REF_KEY).and_then(Value::as_str) else { continue };
+        // only an asset the manifest lists was checked against its hash
+        let listed = preset.manifest.assets.iter().any(|a| a.name == name);
+        let Some((_, bytes)) = preset.assets.iter().find(|(n, _)| listed && n == name) else {
+            return Err(format!("its state is not in the preset ({name} is missing)"));
+        };
+        if bytes.len() as u64 > MAX_STATE_FILE_BYTES {
+            return Err(format!("its state is {} bytes, more than the {MAX_STATE_FILE_BYTES}-byte limit", bytes.len()));
+        }
+        *v = Value::String(b64::encode(bytes));
+    }
+    Ok(state)
 }
 
 fn read_blob(dir: &Path, rel: &str, bytes: u64) -> Result<Vec<u8>, String> {
