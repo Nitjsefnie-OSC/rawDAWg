@@ -6,7 +6,7 @@ use rawdawg_dsp::processor::{PrepareSpec, ProcessContext, Processor, TransportVi
 use rawdawg_dsp::{AudioBlock, BusLayout};
 use rawdawg_rt::alloc_guard::{GuardAllocator, measure_rt};
 use rawdawg_synthesizer::params;
-use rawdawg_synthesizer::patch::{Generator, Layer, Patch, VoiceMode};
+use rawdawg_synthesizer::patch::{Excitation, Generator, Layer, ModRoute, ModSource, ModTarget, Patch, PluckSettings, VoiceMode};
 use rawdawg_synthesizer::{Synth, TYPE_ID};
 use rawdawg_types::ParamId;
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
@@ -519,6 +519,62 @@ fn transposition_moves_every_generator_by_its_interval() {
             assert!(buf.iter().all(|s| s.is_finite()), "{name} {t}");
             let f = fundamental_frequency(&buf[4800..30_000], SR, 0.15);
             assert!((f / want - 1.0).abs() < 0.01, "{name} transposed {t}: fundamental {f}, want {want}");
+        }
+    }
+}
+
+/// A plucked string heard bare: no filter, whose cutoff follows the key.
+fn string(excitation: Excitation, coarse: i32, transpose: i32, fine: f32) -> Patch {
+    let mut p = tuned(Generator::Pluck(PluckSettings { excitation, ..PluckSettings::default() }), coarse, transpose, fine);
+    p.filter.enabled = false;
+    p
+}
+
+#[test]
+fn a_pluck_is_as_loud_whichever_way_its_note_is_reached() {
+    // issue #134: the burst that excites the string was one period of the bare key, not of the
+    // note that sounds, so C4 played two octaves away was 7.5 dB louder or 8 dB softer
+    let with = |mut p: Patch, f: &dyn Fn(&mut Patch)| {
+        f(&mut p);
+        p
+    };
+    let level = |patch: Patch, key: u8, first: &[EventKind]| {
+        let mut events: Vec<(usize, TimedEvent)> = first.iter().map(|k| (0, TimedEvent::new(0, EventSource::TypingKeyboard, 0, *k))).collect();
+        events.push((0, on(1, key, 1.0)));
+        rms(&Harness::new(patch, SR, 256).render(24_000, 256, &events))
+    };
+    for e in [Excitation::Noise, Excitation::Impulse, Excitation::Pick] {
+        let plain = level(string(e, 0, 0, 0.0), 60, &[]);
+        assert!(plain > 0.001, "{e:?}: {plain}");
+        let ways = [
+            ("two octaves up", level(string(e, 24, 0, 0.0), 36, &[])),
+            ("two octaves down", level(string(e, -24, 0, 0.0), 84, &[])),
+            ("transposed", level(string(e, 0, 11, 0.0), 49, &[])),
+            ("the instrument transposed", level(with(string(e, 0, 0, 0.0), &|p| p.tuning.transpose_semitones = -24), 84, &[])),
+            ("another A4", level(with(string(e, 0, 0, 0.0), &|p| p.tuning.a4_hz = 415.304_7), 61, &[])),
+            ("bent", level(with(string(e, 0, 0, 0.0), &|p| p.tuning.bend_range_semitones = 24.0), 84, &[EventKind::PitchBend { value: -1.0 }])),
+            (
+                "modulated",
+                level(with(string(e, 0, 0, 0.0), &|p| p.mod_routes = vec![ModRoute { source: ModSource::Velocity, target: ModTarget::Pitch, depth: 1.0, enabled: true }]), 36, &[]),
+            ),
+        ];
+        for (way, got) in ways {
+            assert!((got / plain - 1.0).abs() < 0.02, "{e:?}, {way}: {got}, the plain key {plain}");
+        }
+        // a glide into the note: the burst is a period of the note it ends on, here too
+        let glide = |seconds: f32, coarse: i32, from: u8, to: u8| {
+            let patch = with(string(e, coarse, 0, 0.0), &|p| (p.voice_mode, p.portamento_s) = (VoiceMode::MonoRetrigger, seconds));
+            let events = [(0, on(1, from, 1.0)), (24_064, off(1, from)), (24_064, on(2, to, 1.0))];
+            rms(&Harness::new(patch, SR, 256).render(48_128, 256, &events)[24_064..])
+        };
+        for (from, to) in [(36, 60), (84, 60)] {
+            let (plain, moved) = (glide(0.1, 0, from, to), glide(0.1, 24, from - 24, to - 24));
+            assert!((moved / plain - 1.0).abs() < 0.02, "{e:?}, glide {from} to {to}: {moved}, the plain keys {plain}");
+        }
+        if e == Excitation::Noise {
+            // so slow that the string stays low: a quarter of it is filled, a quarter of the energy
+            let (low, full) = (glide(10.0, 0, 36, 60), glide(10.0, 0, 36, 36));
+            assert!((0.35..0.65).contains(&(low / full)), "{low} of {full}");
         }
     }
 }
