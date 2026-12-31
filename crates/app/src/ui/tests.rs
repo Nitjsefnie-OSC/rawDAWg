@@ -21638,8 +21638,24 @@ fn a_midi_file_with_more_than_a_project_can_hold_changes_nothing() {
 
 #[test]
 fn new_project_dialog_clears_previous_open_error() {
-    let missing = std::env::temp_dir().join(format!("rawdawg-missing-{}.rawdawg", std::process::id()));
-    let _ = std::fs::remove_dir_all(&missing);
+    struct OwnedTempDir(PathBuf);
+    impl Drop for OwnedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let candidate = std::env::temp_dir().join(format!("rawdawg-missing-{}-{nanos}-{n}", std::process::id()));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break OwnedTempDir(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create temp dir {}: {e}", candidate.display()),
+        }
+    };
+    let missing = root.0.join("absent.rawdawg");
     let open = super::open_window::viewport_id();
     let mut h = Harness::new(None);
     open_window_from_the_menu(&mut h);
