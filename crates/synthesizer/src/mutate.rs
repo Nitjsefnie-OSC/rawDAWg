@@ -26,7 +26,10 @@ use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping};
 /// transposition instead of coarse tuning, and the four transposition parameters are among the
 /// parameters a mutation picks from. 3: Breed keeps the active parent's tuning and vibrato while
 /// Pitch is locked (issue #131), and its graph's node parameters in every locked category.
-pub const ALGORITHM_VERSION: u32 = 3;
+/// 4: a structural change that would lose a locked wave or parameter is left out (issue #132).
+/// 5: Breed blends the modulation routes both parents have and takes any other whole or not at
+/// all, instead of joining the source of one with the target of another (issue #133).
+pub const ALGORITHM_VERSION: u32 = 5;
 /// Bounded candidate attempts before falling back to a smaller mutation.
 pub const MAX_ATTEMPTS: u32 = 8;
 
@@ -164,6 +167,24 @@ fn mutate_cycle(cycle: &[f32], amount: f32, rng: &mut DeterministicRng) -> Vec<f
     out
 }
 
+/// Whether layer `index` may get another generator: not while its wave is locked, as a category
+/// or by one parameter of the generator it has.
+fn generator_is_free(index: usize, locks: &Locks) -> bool {
+    !locks.is_category_locked(ParamCategory::Wave)
+        && !locks.params.iter().any(|id| match params::decode(*id) {
+            Some(ParamBlock::Gen { layer, .. }) => layer == index,
+            Some(ParamBlock::Layer { layer, offset }) => layer == index && matches!(offset, params::L_WAVE | params::L_PULSE_WIDTH | params::L_WT_POSITION),
+            _ => false,
+        })
+}
+
+/// Whether layer `index` may be removed: not while waves are locked, nor while a parameter of it
+/// or of a layer after it is, which would move to another number, away from its lock.
+fn layer_is_removable(index: usize, locks: &Locks) -> bool {
+    !locks.is_category_locked(ParamCategory::Wave)
+        && !locks.params.iter().any(|id| matches!(params::decode(*id), Some(ParamBlock::Gen { layer, .. } | ParamBlock::Layer { layer, .. }) if layer >= index))
+}
+
 /// Produce one deterministic candidate (no validation).
 pub fn mutate_once(parent: &Patch, seed: u64, chaos: f32, locks: &Locks) -> Patch {
     let chaos = if chaos.is_finite() { chaos.clamp(0.0, 100.0) } else { 35.0 };
@@ -176,11 +197,14 @@ pub fn mutate_once(parent: &Patch, seed: u64, chaos: f32, locks: &Locks) -> Patc
     let topology_free = !locks.is_category_locked(ParamCategory::Topology);
     let wave_free = !locks.is_category_locked(ParamCategory::Wave);
 
-    // High chaos: structural changes first so parameter passes apply to the new structure.
+    // High chaos: structural changes first so parameter passes apply to the new structure. A
+    // change that a lock forbids is drawn and left out, so the rest of the seed stays the same.
     if amount > 0.7 && topology_free {
         if rng.chance(0.35) && p.layers.len() > 1 {
             let i = rng.below(p.layers.len() as u32) as usize;
-            p.layers.remove(i);
+            if layer_is_removable(i, locks) {
+                p.layers.remove(i);
+            }
         } else if rng.chance(0.4) && p.layers.len() < MAX_LAYERS {
             let kind = rng.below(6) as usize;
             let mut l = Layer::with_generator(Generator::default_of_kind(kind));
@@ -189,10 +213,10 @@ pub fn mutate_once(parent: &Patch, seed: u64, chaos: f32, locks: &Locks) -> Patc
             (l.coarse_semitones, l.transpose_semitones) = [(0, 0), (0, 0), (0, 0), (12, 0), (-12, 0), (0, 7)][rng.below(6) as usize];
             p.layers.push(l);
         }
-        for l in &mut p.layers {
+        for (i, l) in p.layers.iter_mut().enumerate() {
             if rng.chance(0.3) {
                 let kind = rng.below(6) as usize;
-                if kind != l.generator.kind_index() {
+                if kind != l.generator.kind_index() && generator_is_free(i, locks) {
                     l.generator = match (kind, &l.generator) {
                         // keep the editable wave when converting to a granular source
                         (4, Generator::Wavetable { cycle, .. }) => Generator::Granular { settings: Default::default(), source: cycle.clone() },
@@ -311,30 +335,73 @@ pub fn evolve(parent: &Patch, base_seed: u64, generation: u32, index: u32, chaos
     mutate(parent, &MutationSpec { seed, chaos, locks: locks.clone(), audition })
 }
 
-/// Give layer `index`, copied from the other parent, the active parent's tuning wherever it is
-/// locked. What the active parent does not have there (its layer is of another kind, or missing)
-/// is in tune with the note.
-fn keep_locked_tuning(copied: &mut Layer, active: Option<&Layer>, index: usize, locks: &Locks) {
-    let i = index as u32;
-    let locked = |id: u32| DESCRIPTORS.iter().find(|d| d.id.0 == id).is_some_and(|d| locks.is_param_locked(d));
-    let layer = |offset| locked(params::LAYER_BASE + i * params::LAYER_STRIDE + offset);
-    let generator = |offset| locked(params::GEN_BASE + i * params::GEN_STRIDE + offset);
-    if layer(params::L_COARSE) {
-        copied.coarse_semitones = active.map_or(0, |l| l.coarse_semitones);
+/// Layer `index` of a child, taken from the other parent. What is locked stays the active
+/// parent's; where the active parent has no layer, a locked tuning is in tune with the note.
+fn inherited_layer(other: &Layer, active: Option<&Layer>, index: usize, locks: &Locks) -> Layer {
+    let alone = |l: Layer| crate::synth::Synth::new(Patch { layers: vec![l], ..Patch::default() });
+    // from the active layer, so that a locked value is exactly the same, take over the unlocked ones
+    let own = active.cloned().unwrap_or_else(|| Layer { coarse_semitones: 0, transpose_semitones: 0, fine_cents: 0.0, ..other.clone() });
+    let theirs = alone(other.clone());
+    let mut child = alone(Layer { generator: other.generator.clone(), ..own });
+    for d in DESCRIPTORS.iter().filter(|d| !locks.is_param_locked(d)) {
+        if let Some(ParamBlock::Layer { layer, offset }) = params::decode(d.id.0)
+            && layer == index
+        {
+            let id = ParamId(params::layer_param(0, offset));
+            if let Some(v) = theirs.param(id) {
+                child.set_param(id, v);
+            }
+        }
     }
-    if layer(params::L_TRANSPOSE) {
-        copied.transpose_semitones = active.map_or(0, |l| l.transpose_semitones);
-    }
-    if layer(params::L_FINE) {
-        copied.fine_cents = active.map_or(0.0, |l| l.fine_cents);
-    }
-    // a layer is copied only where the active parent has none of its kind
-    match &mut copied.generator {
-        Generator::Fm(s) if generator(params::G_FM_RATIO1) => (s.operators[0].ratio, s.operators[0].detune_cents) = (1.0, 0.0),
-        Generator::Additive(s) if generator(params::G_ADD_STRETCH) => s.stretch = 0.0,
-        Generator::Granular { settings, .. } if generator(params::G_GRAIN_SPREAD) => settings.pitch_spread_semitones = 0.0,
+    let mut layer = Layer { generator: other.generator.clone(), ..child.patch().layers[0].clone() };
+    // a layer is taken only where the active parent has none of its kind, so its generator has no
+    // tuning of the active parent's to keep
+    let tuning_locked = |offset| DESCRIPTORS.iter().any(|d| d.id.0 == params::gen_param(index as u32, offset) && locks.is_param_locked(d));
+    match &mut layer.generator {
+        Generator::Fm(s) if tuning_locked(params::G_FM_RATIO1) => (s.operators[0].ratio, s.operators[0].detune_cents) = (1.0, 0.0),
+        Generator::Additive(s) if tuning_locked(params::G_ADD_STRETCH) => s.stretch = 0.0,
+        Generator::Granular { settings, .. } if tuning_locked(params::G_GRAIN_SPREAD) => settings.pitch_spread_semitones = 0.0,
         _ => {}
     }
+    layer
+}
+
+/// The modulation routes of a child of `a` (the active parent) and `b`. A route is what it joins:
+/// one that both parents have, the same source to the same target wherever it stands in their
+/// lists, is blended; any other is taken whole or left out. A child never has a route that
+/// neither parent has (issue #133).
+fn bred_routes(a: &[ModRoute], b: &[ModRoute], locks: &Locks, rng: &mut DeterministicRng) -> Vec<ModRoute> {
+    if locks.is_category_locked(ParamCategory::Modulation) {
+        return a.to_vec();
+    }
+    // vibrato is part of the pitch: while it is locked, the routes to Pitch are the active parent's
+    let held = |r: &ModRoute| r.target == ModTarget::Pitch && locks.is_category_locked(ParamCategory::Pitch);
+    let locked = |i: usize, offset| locks.params.contains(&params::mod_param(i as u32, offset));
+    // a route left out moves those after it to another number, away from their locks
+    let removable = |i: usize| !locks.params.iter().any(|id| matches!(params::decode(*id), Some(ParamBlock::Mod { route, .. }) if route >= i));
+    let mut others: Vec<ModRoute> = b.iter().filter(|r| !held(r)).copied().collect();
+    let mut child = Vec::with_capacity(MAX_MOD_ROUTES);
+    for (i, own) in a.iter().enumerate() {
+        if held(own) {
+            child.push(*own);
+        } else if let Some(k) = others.iter().position(|r| r.source == own.source && r.target == own.target) {
+            let other = others.remove(k);
+            let (t, switch) = (rng.unit_f32(), rng.chance(0.5));
+            child.push(ModRoute {
+                depth: if locked(i, params::MOD_DEPTH) { own.depth } else { own.depth + (other.depth - own.depth) * t },
+                enabled: if switch && !locked(i, params::MOD_ENABLED) { other.enabled } else { own.enabled },
+                ..*own
+            });
+        } else if rng.chance(0.5) || !removable(i) {
+            child.push(*own);
+        }
+    }
+    for other in others {
+        if rng.chance(0.5) && child.len() < MAX_MOD_ROUTES {
+            child.push(other);
+        }
+    }
+    child
 }
 
 /// Blend two parents. `a` is the active parent whose locks are honored and whose
@@ -351,10 +418,8 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
         let la = &child.layers[i];
         let compatible = la.generator.kind_index() == lb.generator.kind_index();
         if !compatible {
-            if rng.chance(0.5) && !locks.is_category_locked(ParamCategory::Topology) {
-                let mut copied = lb.clone();
-                keep_locked_tuning(&mut copied, a.layers.get(i), i, locks);
-                child.layers[i] = copied;
+            if rng.chance(0.5) && !locks.is_category_locked(ParamCategory::Topology) && generator_is_free(i, locks) {
+                child.layers[i] = inherited_layer(lb, a.layers.get(i), i, locks);
             }
             continue;
         }
@@ -379,9 +444,7 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
     if !locks.is_category_locked(ParamCategory::Topology) && b.layers.len() > child.layers.len() && rng.chance(0.5) {
         for l in b.layers.iter().skip(child.layers.len()) {
             if child.layers.len() < MAX_LAYERS {
-                let mut copied = l.clone();
-                keep_locked_tuning(&mut copied, None, child.layers.len(), locks);
-                child.layers.push(copied);
+                child.layers.push(inherited_layer(l, None, child.layers.len(), locks));
             }
         }
     }
@@ -400,7 +463,9 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
     // continuous parameters: lerp with a random t per parameter; discrete: pick a parent
     let _ = synth_a.set_patch(child.clone());
     for d in DESCRIPTORS.iter() {
-        if d.flags.read_only || locks.is_param_locked(d) || params::decode(d.id.0) == Some(ParamBlock::Arp) {
+        // a modulation route is inherited as a whole, below
+        let inherited_apart = matches!(params::decode(d.id.0), Some(ParamBlock::Arp | ParamBlock::Mod { .. }));
+        if d.flags.read_only || locks.is_param_locked(d) || inherited_apart {
             continue;
         }
         let (Some(va), Some(vb)) = (synth_a.param(d.id), synth_b.param(d.id)) else { continue };
@@ -420,23 +485,7 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
         synth_a.set_param(d.id, v);
     }
     let mut out = synth_a.patch().clone();
-    // vibrato is part of the pitch: while it is locked, the routes to Pitch are the active
-    // parent's, and the parameters above may neither change one nor point another there
-    if pitch_locked {
-        for (r, own) in out.mod_routes.iter_mut().zip(&a.mod_routes) {
-            if r.target == ModTarget::Pitch || own.target == ModTarget::Pitch {
-                *r = *own;
-            }
-        }
-    }
-    // modulation routes: union up to the limit
-    if !locks.is_category_locked(ParamCategory::Modulation) {
-        for r in b.mod_routes.iter().filter(|r| !(pitch_locked && r.target == ModTarget::Pitch)) {
-            if out.mod_routes.len() < MAX_MOD_ROUTES && !out.mod_routes.iter().any(|x| x.source == r.source && x.target == r.target) && rng.chance(0.5) {
-                out.mod_routes.push(*r);
-            }
-        }
-    }
+    out.mod_routes = bred_routes(&a.mod_routes, &b.mod_routes, locks, &mut rng);
     out.mutation.seed = seed;
     out.mutation.locks = locks.clone();
     out.mutation.algorithm_version = ALGORITHM_VERSION;
@@ -484,11 +533,11 @@ mod tests {
         for seed in 0..20u64 {
             for locks in [Locks::default(), unlocked.clone()] {
                 let child = mutate_once(&old, seed, 60.0, &locks);
-                assert_eq!((child.mutation.algorithm_version, child.mutation.seed), (3, seed));
-                assert_eq!(breed(&old, &child, seed, &locks).mutation.algorithm_version, 3);
+                assert_eq!((child.mutation.algorithm_version, child.mutation.seed), (5, seed));
+                assert_eq!(breed(&old, &child, seed, &locks).mutation.algorithm_version, 5);
             }
             let r = evolve(&old, 9, 1, seed as u32, 80.0, &Locks::default(), None);
-            assert_eq!(r.patch.mutation.algorithm_version, 3, "evolve {seed}");
+            assert_eq!(r.patch.mutation.algorithm_version, 5, "evolve {seed}");
         }
         // chaos 0 changes nothing, so the sound stays what it was
         assert_eq!(mutate(&old, &spec(5, 0.0)).patch.mutation.algorithm_version, 1);
@@ -527,8 +576,12 @@ mod tests {
         let mut pitch_free = Locks::default();
         pitch_free.set_category(ParamCategory::Pitch, false);
         let nothing_locked = Locks { categories: vec![], params: vec![] };
+        let mut waves_locked = Locks::default();
+        waves_locked.set_category(ParamCategory::Wave, true);
+        let mut one_level_locked = pitch_free.clone();
+        one_level_locked.set_param(params::layer_param(0, params::L_LEVEL), true);
         let mut all = String::new();
-        for locks in [Locks::default(), pitch_free, nothing_locked] {
+        for locks in [Locks::default(), pitch_free, nothing_locked, waves_locked, one_level_locked] {
             for chaos in [20.0, 60.0, 100.0] {
                 for seed in 0..48u64 {
                     let child = mutate_once(&parent, seed, chaos, &locks);
@@ -541,7 +594,7 @@ mod tests {
         let hash = all.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         assert_eq!(
             (ALGORITHM_VERSION, hash),
-            (3, 0xfbdd_6e0f_0c3d_c535),
+            (5, 0x978e_b7ec_a7e6_c115),
             "the same seeds now give other sounds: bump ALGORITHM_VERSION, say what changed in its comment, and pin the new hash"
         );
     }
@@ -838,6 +891,262 @@ mod tests {
         for seed in 0..100u64 {
             assert_eq!(breed(&a, &b, seed, &free).layers[0].coarse_semitones, 0, "seed {seed}");
         }
+    }
+
+    /// Three oscillators with waves of their own, none of them a default one.
+    fn drawn_waves() -> Patch {
+        let drawn = |k: f32| (0..CYCLE_LEN).map(|i| (k * i as f32 * std::f32::consts::TAU / CYCLE_LEN as f32).sin() * 0.5).collect::<Vec<f32>>();
+        let layers = vec![
+            Layer::with_generator(Generator::Wavetable { cycle: drawn(3.0), frames: vec![], position: 0.0, remove_dc: true }),
+            Layer::with_generator(Generator::Granular { settings: Default::default(), source: drawn(5.0) }),
+            Layer::with_generator(Generator::Basic { wave: rawdawg_dsp::oscillator::BasicWave::Triangle, pulse_width: 0.3 }),
+        ];
+        Patch { layers, ..Patch::default() }
+    }
+
+    fn generators(p: &Patch) -> Vec<&Generator> {
+        p.layers.iter().map(|l| &l.generator).collect()
+    }
+
+    #[test]
+    fn locked_waves_survive_the_structural_changes_of_high_chaos() {
+        let parent = drawn_waves();
+        let mut locks = Locks::default();
+        locks.set_category(ParamCategory::Wave, true);
+        let mut added = 0;
+        for seed in 0..200u64 {
+            let child = mutate_once(&parent, seed, 100.0, &locks);
+            assert!(child.layers.len() >= 3, "seed {seed}: an oscillator is gone");
+            assert_eq!(generators(&child)[..3], generators(&parent)[..], "seed {seed}");
+            added += child.layers.len() - 3;
+            // the other parent's oscillators may join, not take the place of a locked wave
+            let bred = breed(&parent, &detuned_parent(2), seed, &locks);
+            assert_eq!(generators(&bred)[..3], generators(&parent)[..], "seed {seed}: bred");
+        }
+        assert!(added > 20, "oscillators are still added: {added}");
+        // without the lock they do change
+        let changed = (0..200u64).filter(|s| generators(&mutate_once(&parent, *s, 100.0, &Locks::default())) != generators(&parent)).count();
+        assert!(changed > 150, "{changed}");
+    }
+
+    #[test]
+    fn a_parameter_locked_on_one_oscillator_keeps_that_oscillator_where_it_is() {
+        let mut parent = drawn_waves();
+        parent.layers[1].level_db = -13.0;
+        let second = |base: u32, stride: u32, offset: u32| base + stride + offset;
+        let level = second(params::LAYER_BASE, params::LAYER_STRIDE, params::L_LEVEL);
+        let grain = second(params::GEN_BASE, params::GEN_STRIDE, params::G_GRAIN_SIZE);
+        for (id, holds_generator) in [(level, false), (grain, true)] {
+            let mut locks = Locks::default();
+            locks.set_param(id, true);
+            let (mut replaced, mut third_removed, mut first_replaced) = (0, 0, 0);
+            for seed in 0..300u64 {
+                let child = mutate_once(&parent, seed, 100.0, &locks);
+                // a removal in front of it would move it to another number, away from its lock
+                assert!(child.layers.len() >= 2, "seed {seed}");
+                assert_eq!(crate::synth::Synth::new(child.clone()).param(ParamId(id)), crate::synth::Synth::new(parent.clone()).param(ParamId(id)), "seed {seed}: locked");
+                let kind = |i: usize| child.layers[i].generator.kind_index() != parent.layers[i].generator.kind_index();
+                replaced += usize::from(kind(1));
+                first_replaced += usize::from(kind(0));
+                third_removed += usize::from(child.layers.len() == 2);
+            }
+            assert_eq!(replaced == 0, holds_generator, "a locked level lets the wave change, a locked grain size does not: {replaced}");
+            assert!(third_removed > 10 && first_replaced > 30, "the others are free: {third_removed} {first_replaced}");
+        }
+        // the shape, the pulse width and the wavetable position belong to the generator too
+        for (layer, offset) in [(2, params::L_WAVE), (2, params::L_PULSE_WIDTH), (0, params::L_WT_POSITION)] {
+            let mut locks = Locks::default();
+            locks.set_param(params::LAYER_BASE + layer as u32 * params::LAYER_STRIDE + offset, true);
+            for seed in 0..100u64 {
+                let child = mutate_once(&parent, seed, 100.0, &locks);
+                assert_eq!(child.layers[layer].generator.kind_index(), parent.layers[layer].generator.kind_index(), "seed {seed}, parameter {offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn breeding_keeps_every_locked_parameter_of_an_oscillator_it_replaces() {
+        // two oscillators that differ in every parameter, and in their generators
+        let mut own = Layer::with_generator(Generator::default_of_kind(4));
+        (own.level_db, own.pan, own.fine_cents, own.coarse_semitones, own.transpose_semitones) = (-13.0, -0.44, 7.0, 12, 3);
+        (own.reset_phase, own.unison, own.unison_detune_cents, own.unison_spread) = (true, 5, 9.1, 0.8);
+        let mut other = Layer::with_generator(Generator::default_of_kind(2));
+        (other.enabled, other.level_db, other.pan, other.fine_cents, other.coarse_semitones, other.transpose_semitones) = (false, 3.0, 0.6, -30.0, -12, -5);
+        (other.reset_phase, other.unison, other.unison_detune_cents, other.unison_spread) = (false, 2, 40.5, 0.1);
+        let a = Patch { layers: vec![own], ..Patch::default() };
+        let b = Patch { layers: vec![other], ..Patch::default() };
+        let read = |p: &Patch, id: ParamId| crate::synth::Synth::new(p.clone()).param(id);
+        let bred = |locks: &Locks| (0..60u64).map(|seed| breed(&a, &b, seed, locks)).collect::<Vec<_>>();
+        let replaced = |children: &[Patch]| children.iter().filter(|c| c.layers[0].generator.kind_index() == 2).count();
+        let pitch_free = || {
+            let mut l = Locks::default();
+            l.set_category(ParamCategory::Pitch, false);
+            l
+        };
+        let unlocked = bred(&pitch_free());
+        assert!(replaced(&unlocked) > 15, "{}", replaced(&unlocked));
+        for c in unlocked.iter().filter(|c| c.layers[0].generator.kind_index() == 2) {
+            // nothing of it is locked: it is the other sound's oscillator, level and pan included
+            assert!((c.layers[0].level_db - 3.0).abs() < 0.01 && (c.layers[0].pan - 0.6).abs() < 0.01, "{:?}", c.layers[0]);
+        }
+
+        let mut checked = 0;
+        for d in DESCRIPTORS.iter() {
+            let of_generator = match params::decode(d.id.0) {
+                Some(ParamBlock::Layer { layer: 0, offset }) if offset != params::L_KIND => matches!(offset, params::L_WAVE | params::L_PULSE_WIDTH | params::L_WT_POSITION),
+                Some(ParamBlock::Gen { layer: 0, .. }) if read(&a, d.id).is_some() => true,
+                _ => continue,
+            };
+            let mut locks = pitch_free();
+            locks.set_param(d.id.0, true);
+            let children = bred(&locks);
+            for (seed, child) in children.iter().enumerate() {
+                assert_eq!(read(child, d.id), read(&a, d.id), "{}, seed {seed}", d.name);
+            }
+            if of_generator {
+                assert_eq!(replaced(&children), 0, "{} belongs to the generator", d.name);
+            } else {
+                assert!(replaced(&children) > 15, "{}: the rest of the oscillator is still free", d.name);
+                assert!(unlocked.iter().any(|c| read(c, d.id) != read(&a, d.id)), "{} is lost without its lock", d.name);
+            }
+            checked += 1;
+        }
+        assert!(checked >= 17, "{checked}");
+
+        // a category holds the same way: Mix is the level, the pan and the unison spread
+        let mut mix = Locks::default();
+        mix.set_category(ParamCategory::Mix, true);
+        let children = bred(&mix);
+        assert!(replaced(&children) > 15);
+        for c in &children {
+            for offset in [params::L_LEVEL, params::L_PAN, params::L_UNISON_SPREAD] {
+                assert_eq!(read(c, ParamId(params::LAYER_BASE + offset)), read(&a, ParamId(params::LAYER_BASE + offset)), "parameter {offset}");
+            }
+        }
+    }
+
+    fn with_routes(routes: &[ModRoute]) -> Patch {
+        Patch { mod_routes: routes.to_vec(), ..Patch::default() }
+    }
+
+    const fn route(source: ModSource, target: ModTarget, depth: f32) -> ModRoute {
+        ModRoute { source, target, depth, enabled: true }
+    }
+
+    #[test]
+    fn a_child_has_only_modulation_routes_of_its_parents() {
+        let mut free = Locks::default();
+        free.set_category(ParamCategory::Pitch, false);
+        let one = route(ModSource::Velocity, ModTarget::Cutoff, 0.8);
+        let two = route(ModSource::ModWheel, ModTarget::Amp, -0.3);
+        let three = ModRoute { enabled: false, ..route(ModSource::Lfo2, ModTarget::Pan, 0.6) };
+        let vibrato = route(ModSource::Lfo1, ModTarget::Pitch, 0.2);
+        // a route that shares only its source or only its target with another is another route
+        let (same_source, same_target) = (route(ModSource::Velocity, ModTarget::Amp, 0.1), route(ModSource::Lfo2, ModTarget::Cutoff, -0.9));
+        // nothing in common: one route against none, against another in the same place, and more of them
+        for (own, other) in [
+            (vec![one], vec![same_source, same_target]),
+            (vec![one], vec![]),
+            (vec![], vec![one]),
+            (vec![one], vec![two]),
+            (vec![one, two], vec![three, vibrato]),
+            (vec![vibrato], vec![one, two, three]),
+        ] {
+            let (a, b) = (with_routes(&own), with_routes(&other));
+            let children: Vec<Patch> = (0..200u64).map(|seed| breed(&a, &b, seed, &free)).collect();
+            for (seed, c) in children.iter().enumerate() {
+                for (i, r) in c.mod_routes.iter().enumerate() {
+                    assert!(own.contains(r) || other.contains(r), "seed {seed}: neither parent has {r:?}");
+                    assert!(!c.mod_routes[..i].contains(r), "seed {seed}: twice {r:?}");
+                }
+            }
+            // each route is inherited by some children and left out of others
+            for r in own.iter().chain(&other) {
+                let n = children.iter().filter(|c| c.mod_routes.contains(r)).count();
+                assert!((60..=140).contains(&n), "{r:?} in {n} of 200");
+            }
+        }
+    }
+
+    #[test]
+    fn a_modulation_route_both_parents_have_is_blended_wherever_it_stands() {
+        let shared = |depth, enabled| ModRoute { enabled, ..route(ModSource::Velocity, ModTarget::Cutoff, depth) };
+        let (first, last) = (route(ModSource::ModWheel, ModTarget::Amp, 0.5), route(ModSource::Lfo2, ModTarget::Pan, 0.5));
+        let a = with_routes(&[shared(-0.4, true), first]);
+        let b = with_routes(&[last, shared(0.8, false)]);
+        let (mut on, mut between) = (0, 0);
+        for seed in 0..200u64 {
+            let c = breed(&a, &b, seed, &Locks::default());
+            let of: Vec<&ModRoute> = c.mod_routes.iter().filter(|r| r.source == ModSource::Velocity).collect();
+            assert_eq!(of.len(), 1, "seed {seed}: {of:?}");
+            assert!(of[0].target == ModTarget::Cutoff && (-0.4..=0.8).contains(&of[0].depth), "seed {seed}: {of:?}");
+            on += usize::from(of[0].enabled);
+            between += usize::from((-0.3..0.7).contains(&of[0].depth));
+        }
+        assert!((60..=140).contains(&on) && between > 120, "{on} {between}");
+
+        // the same route twice in a parent is two routes: each is blended with one of the other's
+        let a = with_routes(&[shared(0.1, true), shared(0.2, true)]);
+        let b = with_routes(&[shared(0.1, true), shared(0.2, true), shared(0.9, true)]);
+        for seed in 0..100u64 {
+            let c = breed(&a, &b, seed, &Locks::default());
+            let depths: Vec<f32> = c.mod_routes.iter().map(|r| r.depth).collect();
+            assert!(depths == [0.1, 0.2] || depths == [0.1, 0.2, 0.9], "seed {seed}: {depths:?}");
+        }
+    }
+
+    #[test]
+    fn breeding_keeps_locked_modulation_in_its_place() {
+        let own = [route(ModSource::Velocity, ModTarget::Cutoff, 0.8), route(ModSource::ModWheel, ModTarget::Amp, -0.3), route(ModSource::Lfo2, ModTarget::Pan, 0.6)];
+        let other = [ModRoute { enabled: false, ..route(ModSource::ModWheel, ModTarget::Amp, 0.9) }, route(ModSource::Random, ModTarget::Resonance, 0.4)];
+        let (a, b) = (with_routes(&own), with_routes(&other));
+        for offset in [params::MOD_SOURCE, params::MOD_TARGET, params::MOD_DEPTH, params::MOD_ENABLED] {
+            let mut locks = Locks::default();
+            locks.set_param(params::mod_param(1, offset), true);
+            let (mut third_gone, mut depth_blended, mut switched) = (0, 0, 0);
+            for seed in 0..100u64 {
+                let c = breed(&a, &b, seed, &locks);
+                // a route left out in front of it would move it away from its lock
+                assert_eq!(c.mod_routes[0], own[0], "seed {seed}");
+                let r = c.mod_routes[1];
+                assert!(r.source == own[1].source && r.target == own[1].target, "seed {seed}: {r:?}");
+                assert!(offset != params::MOD_DEPTH || r.depth == own[1].depth, "seed {seed}: {r:?}");
+                assert!(offset != params::MOD_ENABLED || r.enabled, "seed {seed}: {r:?}");
+                third_gone += usize::from(!c.mod_routes.contains(&own[2]));
+                depth_blended += usize::from(r.depth != own[1].depth);
+                switched += usize::from(!r.enabled);
+            }
+            assert!(third_gone > 25, "a route after it is free: {third_gone}");
+            assert_eq!(depth_blended == 0, offset == params::MOD_DEPTH, "{depth_blended}");
+            assert_eq!(switched == 0, offset == params::MOD_ENABLED, "{switched}");
+        }
+        // a lock on a route without a counterpart keeps that route
+        let mut locks = Locks::default();
+        locks.set_param(params::mod_param(2, params::MOD_DEPTH), true);
+        // and the whole category keeps the matrix
+        let mut all = Locks::default();
+        all.set_category(ParamCategory::Modulation, true);
+        for seed in 0..100u64 {
+            assert_eq!(breed(&a, &b, seed, &locks).mod_routes[2], own[2], "seed {seed}");
+            assert_eq!(breed(&a, &b, seed, &all).mod_routes, own, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn bred_modulation_stays_within_the_limit_of_routes() {
+        let full = |sources: [ModSource; 2]| {
+            let routes: Vec<ModRoute> = sources.iter().flat_map(|s| ModTarget::ALL.iter().map(move |t| route(*s, *t, 0.5))).take(MAX_MOD_ROUTES).collect();
+            with_routes(&routes)
+        };
+        let (a, b) = (full([ModSource::Velocity, ModSource::Random]), full([ModSource::Lfo1, ModSource::Lfo2]));
+        assert_eq!((a.mod_routes.len(), b.mod_routes.len()), (MAX_MOD_ROUTES, MAX_MOD_ROUTES));
+        let mut most = 0;
+        for seed in 0..200u64 {
+            let c = breed(&a, &b, seed, &Locks::default());
+            assert!(c.validate().is_ok(), "seed {seed}: {:?}", c.validate());
+            most = most.max(c.mod_routes.len());
+        }
+        assert_eq!(most, MAX_MOD_ROUTES);
     }
 
     #[test]
