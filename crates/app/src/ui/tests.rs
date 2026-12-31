@@ -3458,6 +3458,49 @@ fn a_rack_preset_too_many_and_a_midi_file_without_note_offs_leave_a_project_that
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Issue #119: a fermata written as 15 BPM had the whole file refused, in an empty project only.
+#[test]
+fn a_midi_file_with_a_tempo_and_a_meter_past_the_limits_imports_and_says_what_changed() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-midi-tempo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // 33/8 at 120 BPM, 15 BPM from the second quarter note on, one note
+    let events: [&[u8]; 6] = [
+        &[0, 0xff, 0x58, 4, 33, 3, 24, 8],
+        &[0, 0xff, 0x51, 3, 0x07, 0xa1, 0x20],
+        &[0, 0x90, 60, 100],
+        &[0x83, 0x60, 0xff, 0x51, 3, 0x3d, 0x09, 0x00],
+        &[0x83, 0x60, 0x80, 60, 0],
+        &[0, 0xff, 0x2f, 0],
+    ];
+    let events = events.concat();
+    let mut file = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0".to_vec();
+    file.push(events.len() as u8);
+    file.extend(events);
+    let midi = root.join("fermata.mid");
+    std::fs::write(&midi, file).unwrap();
+    let mut h = Harness::new(None);
+    h.app.save_project_as(root.join("Song"));
+    h.app.import_midi_file(&midi);
+    let said = h.app.status_line.clone();
+    assert!(said.starts_with("Imported 1 MIDI track(s)") && said.contains("tempo and meter maps taken from the file"), "{said}");
+    assert!(said.contains("1 tempo(s) outside 20 to 400 BPM set to the nearest (first: 15 BPM, now 20 BPM)"), "{said}");
+    assert!(said.contains("(first: 33/8, now 32/8)"), "{said}");
+    let notes = |h: &Harness| h.app.project.patterns.last().unwrap().lanes.iter().map(|l| l.notes.len()).sum::<usize>();
+    assert_eq!(notes(&h), 1);
+    let tempos: Vec<_> = h.app.project.tempo.iter().map(|t| (t.tick.0, t.us_per_quarter.0)).collect();
+    assert_eq!(tempos, [(0, 500_000), (960, 3_000_000)]);
+    assert_eq!((h.app.project.meter[0].numerator, h.app.project.meter[0].denominator), (32, 8));
+    h.app.save_project_checked();
+    assert!(!h.app.history.is_dirty(), "{}", h.app.status_line);
+    // now that it has notes the project keeps its own maps: nothing to say about the file's
+    h.app.import_midi_file(&midi);
+    let said = h.app.status_line.clone();
+    assert!(said.starts_with("Imported 1 MIDI track(s)") && said.contains("changes were not applied"), "{said}");
+    assert!(!said.contains("nearest"), "{said}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_rack_preset_with_a_hosted_plugin_loads_as_that_plugin_and_the_project_still_plays() {
     use rawdawg_project::{Command, Instance, PluginFormat};

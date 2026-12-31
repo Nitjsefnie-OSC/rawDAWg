@@ -2,14 +2,15 @@
 //!
 //! Import keeps tempo, meter, channel/program and supported controller data (CC, pitch
 //! bend, channel pressure); PPQ is converted to the project's 960; SMPTE timing is
-//! rejected with an actionable error; overlapping equal pitches pair first-on/first-off.
+//! rejected with an actionable error; overlapping equal pitches pair first-on/first-off;
+//! a tempo or meter a project cannot hold becomes the nearest one it can.
 //! Export writes the song arrangement (pattern clips expanded, looped clips unrolled) as
 //! one conductor track plus one track per channel at PPQ 960.
 
 use crate::model::*;
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
-use rawdawg_types::units::{PPQ, Tick, UsPerQuarter};
+use rawdawg_types::units::{Meter, PPQ, Tick, UsPerQuarter};
 use rawdawg_types::{ControllerEventId, NoteId};
 use std::collections::VecDeque;
 
@@ -46,6 +47,19 @@ pub struct MidiImport {
     /// Whole bars covering every event.
     pub length_ticks: Tick,
     pub warnings: Vec<String>,
+    /// What is not as the file has it in `tempo` and `meter` (of no interest to a project that
+    /// keeps its own).
+    pub map_warnings: Vec<String>,
+}
+
+/// A tempo as text: `15 BPM`, `24.5 BPM`.
+fn bpm_text(t: UsPerQuarter) -> String {
+    format!("{} BPM", (t.bpm().0 * 100.0).round() / 100.0)
+}
+
+/// The meter nearest to a file's `n` beats of 1/2^`d` that a project can hold.
+fn nearest_meter(n: u8, d: u8) -> Meter {
+    Meter { numerator: n.clamp(1, 32), denominator: 1 << d.min(5) }
 }
 
 fn scale_tick(t: u64, ppq: u64) -> i64 {
@@ -69,8 +83,9 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
         Timing::Timecode(..) => return Err(SmfError::SmpteTiming),
     };
     let mut warnings = Vec::new();
+    let mut map_warnings = Vec::new();
     let mut tempo: Vec<TempoPoint> = Vec::new();
-    let mut meter_raw: Vec<(i64, u8, u8)> = Vec::new();
+    let mut meter_raw: Vec<(i64, u8, u8)> = Vec::new(); // tick, beats, beat as a power of 1/2
     // per source track: absolute-tick events
     struct Raw {
         name: String,
@@ -107,7 +122,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
                         tempo.push(TempoPoint { tick: Tick(tick), us_per_quarter: UsPerQuarter(us) });
                     }
                 }
-                TrackEventKind::Meta(MetaMessage::TimeSignature(n, d, _, _)) => meter_raw.push((tick, (*n).max(1), 1u8 << (*d).min(5))),
+                TrackEventKind::Meta(MetaMessage::TimeSignature(n, d, _, _)) => meter_raw.push((tick, *n, *d)),
                 TrackEventKind::Meta(MetaMessage::TrackName(b)) => raw.name = String::from_utf8_lossy(b).trim().to_owned(),
                 TrackEventKind::SysEx(_) | TrackEventKind::Escape(_) => sysex += 1,
                 _ => {}
@@ -126,16 +141,35 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
     if tempo.first().is_none_or(|t| t.tick.0 != 0) {
         tempo.insert(0, TempoPoint { tick: Tick::ZERO, us_per_quarter: UsPerQuarter::DEFAULT });
         if tempo.len() > 1 {
-            warnings.push("no tempo at the start: 120 BPM assumed until the first tempo change".into());
+            map_warnings.push("no tempo at the start: 120 BPM assumed until the first tempo change".into());
         }
     }
     tempo.dedup_by_key(|t| t.tick.0);
+    // a tempo outside what a project can hold (a fermata written as a very slow one) is the nearest
+    // it can, instead of the reason to refuse the whole file
+    let mut outside = Vec::new();
+    for t in tempo.iter_mut().filter(|t| !t.us_per_quarter.is_valid()) {
+        let asked = t.us_per_quarter;
+        t.us_per_quarter = asked.clamp(UsPerQuarter::MIN, UsPerQuarter::MAX);
+        let (asked, now) = (bpm_text(asked), bpm_text(t.us_per_quarter));
+        // (a microsecond past the limit reads the same)
+        if asked != now {
+            outside.push(format!("{asked}, now {now}"));
+        }
+    }
+    if let Some(first) = outside.first() {
+        map_warnings.push(format!("{} tempo(s) outside 20 to 400 BPM set to the nearest (first: {first})", outside.len()));
+    }
     // meter map: changes land on bar boundaries (snapped back with a warning otherwise)
     meter_raw.sort_by_key(|m| m.0);
     let mut meter: Vec<MeterPoint> = vec![MeterPoint { tick: Tick::ZERO, numerator: 4, denominator: 4 }];
-    for (tick, n, d) in meter_raw {
+    let mut outside = vec![None]; // one per point: what the file asked for, if it is not that
+    for (tick, asked_n, asked_d) in meter_raw {
+        let Meter { numerator: n, denominator: d } = nearest_meter(asked_n, asked_d);
+        let asked = ((asked_n, asked_d) != (n, d.ilog2() as u8)).then(|| format!("{asked_n}/{}, now {n}/{d}", 1u64 << asked_d.min(63)));
         if tick == 0 {
             meter[0] = MeterPoint { tick: Tick::ZERO, numerator: n, denominator: d };
+            outside[0] = asked;
             continue;
         }
         let last = *meter.last().unwrap();
@@ -143,13 +177,19 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
         let bars = (tick - last.tick.0) / bar.max(1);
         let snapped = last.tick.0 + bars * bar;
         if snapped != tick {
-            warnings.push(format!("time signature {n}/{d} at tick {tick} moved to the bar start at {snapped}"));
+            map_warnings.push(format!("time signature {n}/{d} at tick {tick} moved to the bar start at {snapped}"));
         }
         if snapped <= last.tick.0 {
             *meter.last_mut().unwrap() = MeterPoint { tick: last.tick, numerator: n, denominator: d };
+            *outside.last_mut().unwrap() = asked;
         } else {
             meter.push(MeterPoint { tick: Tick(snapped), numerator: n, denominator: d });
+            outside.push(asked);
         }
+    }
+    let outside: Vec<String> = outside.into_iter().flatten().collect();
+    if let Some(first) = outside.first() {
+        map_warnings.push(format!("{} time signature(s) outside 1 to 32 beats of 1/1 to 1/32 set to the nearest (first: {first})", outside.len()));
     }
     // type 0: split by MIDI channel; otherwise one project track per SMF track
     let mut split: Vec<Raw> = Vec::new();
@@ -305,7 +345,7 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
     if last.chain(tracks.iter().flat_map(|t| t.controllers.last()).map(|c| c.tick.0)).any(|t| t > crate::validate::MAX_TICK) {
         return Err(SmfError::TooLong);
     }
-    Ok(MidiImport { name: name.to_owned(), tempo, meter, tracks, length_ticks: Tick(length), warnings })
+    Ok(MidiImport { name: name.to_owned(), tempo, meter, tracks, length_ticks: Tick(length), warnings, map_warnings })
 }
 
 /// Notes of the song arrangement in absolute ticks per channel: pattern clips expanded
