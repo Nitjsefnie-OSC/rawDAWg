@@ -443,6 +443,32 @@ fn migrate_from_carries_voices_and_tables_into_a_new_instance() {
     assert_eq!(h2.synth.stats().active_voices, 0);
 }
 
+/// The normalized value of a voice count.
+fn voices(count: u32) -> f32 {
+    params::DESCRIPTORS.iter().find(|d| d.id.0 == params::MAX_VOICES).unwrap().to_normalized(f64::from(count - 1))
+}
+
+#[test]
+fn an_unprepared_synth_keeps_the_voice_count_it_is_given() {
+    // issue #124: the app edits a copy of the sound that never plays, so it has no voices to
+    // count; every count written to it became 1, and was saved
+    for count in [1, 16, 64] {
+        let mut mirror = Synth::default();
+        mirror.load_state(&Patch::default().to_json()).unwrap();
+        assert!(mirror.set_param(ParamId(params::MAX_VOICES), voices(count)));
+        assert_eq!(Patch::from_json(&mirror.save_state()).unwrap().max_voices, count);
+    }
+    // the oscillator budget still limits it: 64 voices of 4 layers × 8 are too many
+    let layers = (0..4).map(|_| Layer { unison: 8, ..Layer::basic(rawdawg_dsp::oscillator::BasicWave::Saw) }).collect();
+    let mut mirror = Synth::new(Patch { max_voices: 8, layers, ..Patch::default() });
+    mirror.set_param(ParamId(params::MAX_VOICES), voices(64));
+    assert_eq!(mirror.patch().max_voices, 1024 / 32);
+    // one that plays has the voices it was prepared with
+    let mut h = Harness::new(Patch { max_voices: 8, ..Patch::default() }, SR, 256);
+    h.synth.set_param(ParamId(params::MAX_VOICES), voices(16));
+    assert_eq!(h.synth.patch().max_voices, 8);
+}
+
 #[test]
 fn a_migrated_instance_glides_to_its_own_master_gain() {
     let spec = PrepareSpec::new(SR, 256, BusLayout::Stereo);

@@ -923,8 +923,11 @@ impl Synth {
                     params::BEND_RANGE => p.tuning.bend_range_semitones = phys as f32,
                     params::MAX_VOICES => {
                         let want = (phys as u32 + 1).clamp(1, 64);
-                        let pool_logical = (self.voices.len().saturating_sub(SPARE_VOICES)).max(1) as u32;
-                        self.asked_voices = want.min(pool_logical);
+                        // no more than the voices allocated to play them; a synth never prepared
+                        // (an edited copy, a morph, a bred sound) has none and only keeps the
+                        // count (issue #124: it kept 1)
+                        let pool = if self.voices.is_empty() { 64 } else { self.voices.len().saturating_sub(SPARE_VOICES).max(1) as u32 };
+                        self.asked_voices = want.min(pool);
                         p.max_voices = self.asked_voices.min(p.voice_limit());
                         voices_changed = true;
                     }

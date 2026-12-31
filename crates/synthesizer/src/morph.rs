@@ -136,6 +136,18 @@ mod tests {
     }
 
     #[test]
+    fn a_morph_has_the_voice_count_of_its_nearest_corner() {
+        // issue #124: it was 1 anywhere between the corners, even when all four had 32
+        let with = |max_voices| Patch { max_voices, ..Patch::default() };
+        let corners = [with(32), with(8), with(48), with(64)];
+        let refs: [&Patch; 4] = std::array::from_fn(|i| &corners[i]);
+        for (x, y, count) in [(0.0, 0.0, 32), (0.2, 0.2, 32), (0.8, 0.2, 8), (0.2, 0.8, 48), (0.8, 0.8, 64)] {
+            assert_eq!(morph(&refs, x, y).unwrap().max_voices, count, "at {x}, {y}");
+        }
+        assert_eq!(morph(&[&corners[0]; 4], 0.5, 0.5).unwrap().max_voices, 32);
+    }
+
+    #[test]
     fn morph_reproduces_corners_and_is_smooth_between() {
         let base = Patch::default();
         let locks = Locks::default();
