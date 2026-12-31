@@ -475,11 +475,29 @@ mod tests {
             assert!(ratio >= 60.0, "seed {seed}, grain at {hz:.1} Hz: alias ratio {ratio:.1} dB");
         }
         assert!(lowest < 1500.0 && highest > 2900.0, "the spread moved the grains: {lowest:.0} to {highest:.0} Hz");
-        // spread above Nyquist, a grain stays at the top of the range instead of folding back down
+    }
+
+    #[test]
+    fn a_granular_grain_spread_past_nyquist_plays_at_the_limit() {
+        let mut b = TableBuilder::new();
+        let src = b.build(&cycles::saw(), true);
+        let limit = 0.49 * SR;
+        let (mut below, mut limited) = (0, 0);
         for seed in 0..24 {
+            // the draws of a grain: its jitter, then its spread
+            let mut rng = DeterministicRng::new(seed, 0x6A);
+            let _jitter = rng.unit_f64();
+            let asked = 20_000.0 * 2f64.powf((rng.unit_f64() - 0.5) * 24.0 / 12.0);
+            if asked > limit {
+                limited += 1
+            } else {
+                below += 1
+            }
+            let expected = asked.min(limit);
             let hz = dominant_frequency(&one_long_grain(&src, 20_000.0, 24.0, seed), SR);
-            assert!(hz > 9_900.0, "seed {seed}: a grain folded back to {hz:.0} Hz");
+            assert!((hz - expected).abs() < 3.0, "seed {seed}: {hz:.0} Hz instead of {expected:.0} Hz (asked for {asked:.0} Hz)");
         }
+        assert!(below >= 4 && limited >= 4, "both sides of the limit: {below} below, {limited} limited");
     }
 
     #[test]
