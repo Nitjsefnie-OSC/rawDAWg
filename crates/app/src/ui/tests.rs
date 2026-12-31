@@ -3697,11 +3697,11 @@ fn projects_save_as_autosave_recover_lock_and_relink() {
     w.finalize().unwrap();
     let id = h3.app.import_asset_only(&wav).unwrap();
     let asset = h3.app.project.assets.iter().find(|a| a.id.to_string() == id).cloned().unwrap();
-    assert!(!h3.app.asset_is_missing(&asset));
+    assert!(h3.app.asset_fault(&asset).is_none());
     std::fs::remove_file(dir.join(&asset.path)).unwrap();
-    assert!(h3.app.asset_is_missing(&asset));
+    assert_eq!(h3.app.asset_fault(&asset), Some(super::project_files::AssetFault::Missing));
     h3.app.relink_asset(&asset.id, &wav);
-    assert!(!h3.app.asset_is_missing(&asset), "same content restored the file");
+    assert!(h3.app.asset_fault(&asset).is_none(), "same content restored the file");
     assert!(h3.app.status_line.contains("same content"), "{}", h3.app.status_line);
     // relinking with different content replaces the asset (undoable)
     let other = root.join("other.wav");
@@ -22023,4 +22023,235 @@ fn new_project_dialog_clears_previous_open_error() {
     let error_under_new =
         h.drawn_nodes().into_iter().any(|(t, r)| t == err && r.left() >= prompt.left() - 20.0 && r.top() >= cancel.bottom() - 4.0 && r.top() <= cancel.bottom() + 120.0);
     assert!(!error_under_new, "old Open error drawn in New dialog: {err}");
+}
+
+/// A sine `frames` long as a mono 48 kHz WAV file.
+fn write_sine(path: &std::path::Path, frames: u32, period: f64) {
+    let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for i in 0..frames {
+        w.write_sample(((f64::from(i) / period * std::f64::consts::TAU).sin() * 16_000.0) as i16).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+/// Issues #117 and #118: a sample whose file was damaged could not be repaired, and one relinked
+/// to the original under another extension stayed missing. Heard in the running engine for each
+/// thing that plays an asset: the sampler, the SoundFont player and the convolution reverb.
+#[test]
+fn relinking_a_missing_or_damaged_sound_to_its_original_makes_it_play_again() {
+    use super::project_files::AssetFault;
+    use rawdawg_types::events::{EventSource, TimedEvent};
+    let root = save_as_fixture("relink-damaged").join("sounds");
+    std::fs::create_dir_all(&root).unwrap();
+    write_sine(&root.join("kick.wav"), 4_800, 100.0);
+    write_sine(&root.join("hall.wav"), 48_000, 100.0);
+    std::fs::write(root.join("keys.sf2"), rawdawg_fixtures::fixture_sf2()).unwrap();
+    // the same files under other names
+    for (from, to) in [("kick.wav", "renamed.mp3"), ("hall.wav", "renamed.flac"), ("keys.sf2", "renamed.sf2")] {
+        std::fs::copy(root.join(from), root.join(to)).unwrap();
+    }
+    let mut h = Harness::with_engine();
+    h.app.import_file_as_channel(&root.join("kick.wav"));
+    h.app.import_file_as_channel(&root.join("keys.sf2"));
+    let hall = h.app.import_asset_only(&root.join("hall.wav")).unwrap();
+    let (kick, keys) = (h.app.project.channels[1].id, h.app.project.channels[2].id);
+    let mixer_id = h.app.project.channels[1].mixer_id;
+    let reverb = rawdawg_project::Instance::native("native.fx.convolution", serde_json::json!({ "version": 1, "params": {}, "ir_asset": hall }));
+    h.app.apply(rawdawg_project::Command::AddInsert { mixer_id, instance: reverb, index: None });
+    let song = root.join("Song.rawdawg");
+    h.app.save_project_as(song.clone());
+    assert!(h.app.files.error.is_none(), "{:?}", h.app.files.error);
+    // the loudest sample of a note while it is held, and half a second after the 0.1 s kick ended
+    // (the second note: a new sampler's first starts a little differently)
+    let listen = |h: &mut Harness, channel| {
+        let peak = |s: Vec<f32>| s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let mut note = || {
+            h.play_blocks(2 * 48_000 / BLOCK);
+            h.app.send(rawdawg_audio_engine::EngineCommand::Live { channel, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 1, 69, 0.9) });
+            let held = peak(h.play_blocks(4_800 / BLOCK));
+            h.app.send(rawdawg_audio_engine::EngineCommand::Live { channel, event: TimedEvent::note_off(0, EventSource::Mouse, 0, 1, 69) });
+            h.play_blocks(24_000 / BLOCK);
+            (held, peak(h.play_blocks(4_800 / BLOCK)))
+        };
+        note();
+        note()
+    };
+    h.frame(vec![]);
+    let whole = (listen(&mut h, kick), listen(&mut h, keys));
+    assert!(whole.0.0 > 0.05 && whole.0.1 > 0.001 && whole.1.0 > 0.05, "all three sound: {whole:?}");
+    let click = |h: &mut Harness, text: &str| {
+        let at = h.node(text).unwrap_or_else(|| panic!("no {text}")).center();
+        h.click_at(at, egui::PointerButton::Primary);
+    };
+    // cut short or gone, relinked under its own name or another
+    for (name, renamed) in [("kick.wav", "renamed.mp3"), ("hall.wav", "renamed.flac"), ("keys.sf2", "renamed.sf2")] {
+        for (fault, original) in [(AssetFault::Damaged, name), (AssetFault::Missing, renamed), (AssetFault::Damaged, renamed)] {
+            let what = format!("{name} {fault:?}, relinked to {original}");
+            let asset = h.app.project.assets.iter().find(|a| a.source_name == name).cloned().unwrap();
+            let stored = song.join(&asset.path);
+            match fault {
+                AssetFault::Damaged => std::fs::OpenOptions::new().write(true).open(&stored).unwrap().set_len(30).unwrap(),
+                AssetFault::Missing => std::fs::remove_file(&stored).unwrap(),
+            }
+            // (another run of the app: this one has the sound in memory)
+            drop(h);
+            h = Harness::with_engine();
+            discard_and_open(&mut h, &song);
+            h.app.selected_channel = Some(if name == "keys.sf2" { keys } else { kick });
+            let broken = (listen(&mut h, kick), listen(&mut h, keys));
+            match name {
+                "kick.wav" => assert!(broken.0.0 < 1e-4, "{what}: {broken:?}"),
+                "hall.wav" => assert!(broken.0.0 > 0.01 && broken.0.1 < 1e-4, "{what}: {broken:?}"),
+                _ => assert!(broken.1.0 < 1e-4, "{what}: {broken:?}"),
+            }
+            assert_eq!(h.app.asset_fault(&asset), Some(fault), "{what}");
+            assert!(h.node(&format!("{name} ({})", fault.label())).is_some());
+            click(&mut h, "relink…");
+            h.frame(vec![]);
+            assert!(h.drawn_texts().iter().any(|t| t.starts_with(&format!("“{name}” is {}.", fault.label()))), "{what}: {:?}", h.drawn_texts());
+            // the path field, right above the button (its hint is no node)
+            let button = h.node("Relink").expect("the Relink button");
+            h.click_at(egui::pos2(button.center().x, button.top() - 12.0), egui::PointerButton::Primary);
+            h.frame(vec![egui::Event::Text(root.join(original).to_string_lossy().into_owned())]);
+            click(&mut h, "Relink");
+            h.frame(vec![]);
+            assert!(h.app.status_line.starts_with(&format!("Relinked {name}")), "{what}: {}", h.app.status_line);
+            assert!(h.app.files.relink.is_none() && h.node("relink…").is_none(), "{what}: nothing is left to relink");
+            assert_eq!(h.app.asset_fault(&asset), None, "{what}");
+            assert!(h.app.project.assets.contains(&asset) && !h.app.history.is_dirty(), "{what}: the project did not change");
+            let after = (listen(&mut h, kick), listen(&mut h, keys));
+            for (a, w) in [(after.0.0, whole.0.0), (after.0.1, whole.0.1), (after.1.0, whole.1.0)] {
+                assert!((a - w).abs() < w * 0.05, "{what}: {after:?} for {whole:?}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(root.parent().unwrap().parent().unwrap());
+}
+
+/// Issue #117: a damaged file as long as the original looks whole until Save As reads it. The
+/// browser marks what Save As names, and importing the original again repairs it.
+#[test]
+fn a_sound_save_as_finds_damaged_is_marked_and_repaired_by_importing_it_again() {
+    use super::project_files::AssetFault;
+    let music = save_as_fixture("save-damaged");
+    let (wav, other) = (music.join("kick.wav"), music.join("other.wav"));
+    write_sine(&wav, 4_800, 100.0);
+    write_sine(&other, 4_800, 50.0);
+    let mut h = Harness::new(None);
+    h.app.import_file_as_channel(&wav);
+    let (song, copy) = (music.join("Song.rawdawg"), music.join("Copy.rawdawg"));
+    h.app.save_project_as(copy.clone());
+    h.app.save_project_as(song.clone());
+    let asset = h.app.project.assets[0].clone();
+    std::fs::copy(&other, song.join(&asset.path)).unwrap();
+    h.frame(vec![]);
+    let peak = |h: &mut Harness| {
+        use rawdawg_audio_engine::AssetResolver;
+        let drawn = super::playlist::thumbnail(&mut h.app, &asset.id).unwrap();
+        (h.app.assets.sample(&asset.id).unwrap().channels[0][..25].to_vec(), drawn[..25].to_vec())
+    };
+    discard_and_open(&mut h, &copy);
+    let whole = peak(&mut h);
+    discard_and_open(&mut h, &song);
+    h.app.playlist.forget_waveform(&asset.id); // (the copy's, kept by content)
+    let wrong = peak(&mut h);
+    assert!(wrong.0 != whole.0 && wrong.1 != whole.1, "the wrong sound");
+    assert_eq!(h.app.asset_fault(&asset), None, "one look does not tell");
+    let new = music.join("New.rawdawg");
+    let save = |h: &mut Harness| {
+        h.app.files.error = None;
+        h.app.save_project_as(new.clone());
+        h.frame(vec![]);
+        h.app.files.error.clone()
+    };
+    assert!(save(&mut h).is_some_and(|e| e.contains("damaged") && e.contains("Relink")), "{:?}", h.app.files.error);
+    assert!(!new.exists());
+    assert_eq!(h.app.asset_fault(&asset), Some(AssetFault::Damaged));
+    // the mark belongs to this project: another one with the same sound has a file of its own
+    discard_and_open(&mut h, &copy);
+    assert_eq!(h.app.asset_fault(&asset), None);
+    discard_and_open(&mut h, &song);
+    assert!(save(&mut h).is_some());
+    h.app.files.dialog = None;
+    h.app.files.error = None;
+    h.frame(vec![]);
+    assert!(h.node("kick.wav (damaged)").is_some());
+    // imported again, as the issue did
+    h.app.import_file_as_channel(&wav);
+    h.frame(vec![]);
+    assert_eq!(h.app.asset_fault(&asset), None);
+    assert!(h.node("kick.wav (damaged)").is_none());
+    assert_eq!(peak(&mut h), whole, "what plays and is drawn is read from the repaired file");
+    assert_eq!(h.app.project.assets.len(), 1);
+    assert_eq!(save(&mut h), None);
+    assert_eq!(std::fs::read(new.join(&asset.path)).unwrap(), std::fs::read(&wav).unwrap());
+    // neither a SoundFont nor a MIDI file takes a sample's place: its sampler could not play it
+    std::fs::write(music.join("keys.sf2"), rawdawg_fixtures::fixture_sf2()).unwrap();
+    std::fs::write(music.join("song.mid"), b"MThd").unwrap();
+    std::fs::remove_file(new.join(&asset.path)).unwrap();
+    for (name, is) in [("keys.sf2", "a SoundFont"), ("song.mid", "a MIDI file")] {
+        h.app.relink_asset(&asset.id, &music.join(name));
+        assert_eq!(h.app.status_line, format!("Nothing was relinked: {name} is {is}, and kick.wav is a sound"));
+        assert_eq!(h.app.project.assets, std::slice::from_ref(&asset));
+    }
+    // a backup of it does
+    std::fs::copy(&wav, music.join("kick.wav.bak")).unwrap();
+    h.app.relink_asset(&asset.id, &music.join("kick.wav.bak"));
+    assert_eq!(h.app.status_line, "Relinked kick.wav (same content)");
+    assert_eq!(h.app.asset_fault(&asset), None);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+/// Review 6577777807: a change made with a mapped controller is only in the instrument's control
+/// until the controller rests; a relink before that rebuilds the instrument with it.
+#[test]
+fn a_controllers_change_survives_a_relink_made_before_it_rests() {
+    use rawdawg_project::{AutomationTarget, Command, MidiMapping};
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    let music = save_as_fixture("relink-controller");
+    let wav = music.join("kick.wav");
+    write_sine(&wav, 48_000, 100.0);
+    let mut h = Harness::with_engine();
+    h.app.import_file_as_channel(&wav);
+    let (channel, instance) = (h.app.project.channels[1].id, h.app.project.channels[1].instrument.id);
+    let gain = rawdawg_types::ParamId(rawdawg_sampler::sampler::P_GAIN);
+    let target = AutomationTarget { instance_id: instance, param_id: gain.0 };
+    h.app.apply(Command::SetMidiMappings {
+        mappings: vec![MidiMapping { id: rawdawg_types::MappingId::new(), device: None, channel: None, cc: 20, target, min: 0.0, max: 1.0, invert: false }],
+    });
+    let listen = |h: &mut Harness| {
+        let mut held = 0.0;
+        for _ in 0..2 {
+            h.play_blocks(48_000 / BLOCK);
+            h.app.send(rawdawg_audio_engine::EngineCommand::Live { channel, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 1, 60, 0.9) });
+            held = h.play_blocks(4_800 / BLOCK).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            h.app.send(rawdawg_audio_engine::EngineCommand::Live { channel, event: TimedEvent::note_off(0, EventSource::Mouse, 0, 1, 60) });
+        }
+        held
+    };
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let before = listen(&mut h);
+    let asset = h.app.project.assets[0].clone();
+    std::fs::remove_file(h.app.project_path.as_ref().unwrap().join(&asset.path)).unwrap();
+    // 0 dB to −24 dB, still moving (however slowly this runs) when the sound is relinked
+    let cc = TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 20, value: 0.5 });
+    assert!(h.app.handle_midi_control(&cc), "the mapping took the controller");
+    h.app.midi_dirty.insert(instance, std::time::Instant::now() + std::time::Duration::from_secs(3600));
+    h.app.relink_asset(&asset.id, &wav);
+    assert_eq!(h.app.status_line, "Relinked kick.wav (same content)");
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let after = listen(&mut h);
+    let db = 20.0 * (after / before).log10();
+    assert!(before > 0.05 && (db + 24.0).abs() < 0.5, "{before} then {after}: {db} dB");
+    // the project holds it, as one step of undo
+    let kept = |h: &Harness| rawdawg_audio_engine::plan::make_instrument(&h.app.project.channels[1].instrument, "", &h.app.assets).unwrap().0.param(gain).unwrap();
+    assert!((kept(&h) - 0.5).abs() < 1e-3);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert!((kept(&h) - 60.0 / 72.0).abs() < 1e-3, "{}", kept(&h));
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }

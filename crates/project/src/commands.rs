@@ -331,6 +331,19 @@ fn rewrite_asset_refs(v: &mut Value, old: &str, new: &str) -> usize {
     }
 }
 
+/// Whether a JSON state refers to an asset (what [`Command::ReplaceAsset`] would rewrite).
+pub fn refers_to_asset(state: &Value, asset: &AssetId) -> bool {
+    fn has(v: &Value, id: &str) -> bool {
+        match v {
+            Value::String(s) => s == id,
+            Value::Array(items) => items.iter().any(|i| has(i, id)),
+            Value::Object(map) => map.values().any(|i| has(i, id)),
+            _ => false,
+        }
+    }
+    has(state, &asset.to_string())
+}
+
 /// After an instance disappears: its automation curves become disabled orphans (kept, with
 /// their points) and its MIDI mappings are dropped. Returns the commands that restore both
 /// (appended to the removal's inverse).
