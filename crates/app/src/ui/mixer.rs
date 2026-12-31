@@ -936,11 +936,17 @@ fn rack_tools(app: &mut App, ui: &mut egui::Ui, m: &MixerChannel, cmds: &mut Vec
             ui.label(egui::RichText::new("Save this channel's insert chain as a .rawdawgpreset, or load one (adds the inserts)").small().color(theme::TEXT_SECONDARY));
             ui.add(egui::TextEdit::singleline(&mut app.mixer.rack_preset_path).hint_text("/path/to/rack.rawdawgpreset").desired_width(320.0));
             ui.horizontal(|ui| {
-                if ui.button("Save").clicked() && !app.mixer.rack_preset_path.trim().is_empty() {
+                // (not while an open edit keeps a change to these effects out of the project: the
+                // status line says what to finish first)
+                if ui.button("Save").clicked() && !app.mixer.rack_preset_path.trim().is_empty() && !app.work_waits_for_an_edit() {
                     let path = std::path::PathBuf::from(app.mixer.rack_preset_path.trim()).with_extension("rawdawgpreset");
                     let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "rack".into());
-                    let manifest = rawdawg_project::preset::PresetManifest::new_rack(&name, &m.inserts);
-                    app.status_line = match super::presets::write_preset_file(app.synth_panel.presets.dir.as_deref(), &path, &manifest) {
+                    // a change just made in a plugin's own window or by a controller is saved too
+                    app.commit_deferred_edits();
+                    let inserts = app.project.mixer_channel(id).map_or(&m.inserts, |now| &now.inserts);
+                    let saved = rawdawg_project::preset::PresetManifest::new_rack(&name, inserts)
+                        .and_then(|(manifest, assets)| super::presets::write_preset_file(app.synth_panel.presets.dir.as_deref(), &path, &manifest, &assets));
+                    app.status_line = match saved {
                         Ok(()) => format!("Saved rack preset {}", path.display()),
                         Err(rawdawg_project::preset::PresetError::InLibrary) => "Not saved: that is the synth preset library folder. Choose another folder for rack presets".into(),
                         Err(e) => format!("Not saved: {e}"),
@@ -950,12 +956,14 @@ fn rack_tools(app: &mut App, ui: &mut egui::Ui, m: &MixerChannel, cmds: &mut Vec
                 if ui.button("Load").clicked() && !app.mixer.rack_preset_path.trim().is_empty() {
                     let path = std::path::PathBuf::from(app.mixer.rack_preset_path.trim());
                     match rawdawg_project::preset::read_preset(&path) {
-                        Ok(f) if f.manifest.kind == "rack" => {
-                            let inserts = f.manifest.rack_inserts();
-                            let n = inserts.len();
-                            cmds.push(Command::Batch { commands: inserts.into_iter().map(|instance| Command::AddInsert { mixer_id: id, instance, index: None }).collect() });
-                            app.status_line = format!("Loaded rack preset “{}” ({n} effects added)", f.manifest.name);
-                        }
+                        Ok(f) if f.manifest.kind == "rack" => match super::presets::rack_inserts(&f) {
+                            Ok(inserts) => {
+                                let n = inserts.len();
+                                cmds.push(Command::Batch { commands: inserts.into_iter().map(|instance| Command::AddInsert { mixer_id: id, instance, index: None }).collect() });
+                                app.status_line = format!("Loaded rack preset “{}” ({n} effects added)", f.manifest.name);
+                            }
+                            Err(e) => app.status_line = format!("Could not load the rack preset: {e}"),
+                        },
                         Ok(f) => app.status_line = format!("That preset is a {} preset, not a rack", f.manifest.kind),
                         Err(e) => app.status_line = format!("Could not load the rack preset: {e}"),
                     }

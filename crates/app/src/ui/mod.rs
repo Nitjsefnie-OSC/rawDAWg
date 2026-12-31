@@ -395,6 +395,9 @@ pub(crate) struct App {
     pub synth_mirrors: HashMap<rawdawg_types::InstanceId, Synth>,
     /// Fingerprint of the state each live processor is known to hold (carry-over decisions).
     pub live_fingerprints: HashMap<rawdawg_types::InstanceId, u64>,
+    /// The voice count each running synth was built with, the most it can play: live changes keep
+    /// within it, and a higher count takes a rebuild.
+    pub voice_pools: HashMap<rawdawg_types::InstanceId, u64>,
     /// Live wavetable channels into running synth instances.
     pub table_senders: HashMap<rawdawg_types::InstanceId, rawdawg_synthesizer::TableSender>,
     /// The plan the engine took last, whose synths `table_senders` reach, plays a recovery
@@ -598,6 +601,7 @@ impl App {
             editor_view: EditorView::Synth,
             synth_mirrors: HashMap::new(),
             live_fingerprints: HashMap::new(),
+            voice_pools: HashMap::new(),
             table_senders: HashMap::new(),
             senders_play_autosave: false,
             assets: rawdawg_audio_engine::ProjectAssetCache::new(None),
@@ -963,6 +967,9 @@ impl App {
                         }
                         self.slots = out.slots;
                         let rebuilt: Vec<rawdawg_types::InstanceId> = out.table_senders.iter().map(|(id, _)| *id).collect();
+                        for id in &rebuilt {
+                            self.voice_pools.insert(*id, project.instance(*id).map_or(0, |i| voice_count(&i.state)));
+                        }
                         for (id, sender) in out.table_senders {
                             self.table_senders.insert(id, sender);
                         }
@@ -970,6 +977,7 @@ impl App {
                         waveform::forget_superseded_table(self, &rebuilt);
                         waveform::replay_open_edit(self, &rebuilt);
                         self.table_senders.retain(|id, _| self.live_fingerprints.contains_key(id));
+                        self.voice_pools.retain(|id, _| self.live_fingerprints.contains_key(id));
                     }
                     Err(_) => {
                         // rebuilt from the project once the audio thread has taken the earlier plans
@@ -1024,6 +1032,12 @@ impl App {
     pub(crate) fn mark_live_state(&mut self, instance_id: rawdawg_types::InstanceId, type_id: &str, state: &serde_json::Value) {
         // the processors that play are the autosave's being compared: they hold none of it
         if self.auditioning_autosave() {
+            return;
+        }
+        // a synth plays with the voices it was built with: more of them take a rebuild, or a sound
+        // saved with 64 voices would play 32 until the project is opened again (issue #124)
+        if type_id == rawdawg_synthesizer::TYPE_ID && self.voice_pools.get(&instance_id).is_some_and(|built| voice_count(state) > *built) {
+            self.recompile_pending = true;
             return;
         }
         let committed = self.project.instance(instance_id).map(|i| rawdawg_audio_engine::fingerprint_state(type_id, &i.state));
@@ -3021,6 +3035,7 @@ impl App {
         match choice {
             MenuChoice::New => {
                 self.leave_open_window();
+                self.files.error = None;
                 self.files.dialog = Some(project_files::FileDialog::New);
             }
             MenuChoice::Open => self.show_open_window(),
@@ -3713,4 +3728,9 @@ fn input_request(prefs: &crate::prefs::Preferences) -> Option<rawdawg_audio_io::
         buffer_frames: None,
         channels: prefs.input_channels,
     })
+}
+
+/// The voice count of a synth's saved state (one saved without it, or empty: the default sound's).
+fn voice_count(state: &serde_json::Value) -> u64 {
+    state.get("max_voices").and_then(|v| v.as_u64()).unwrap_or_else(|| u64::from(rawdawg_synthesizer::Patch::default().max_voices))
 }

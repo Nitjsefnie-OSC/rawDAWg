@@ -80,6 +80,9 @@ fn run_project(bytes: &[u8]) {
     }
 }
 
+/// The seed plugin's opaque state: large enough that a preset keeps it as an asset.
+static HOSTED_STATE: [u8; 20_000] = [7; 20_000];
+
 fn preset_seeds() -> Vec<Vec<u8>> {
     // unique per call: tests in one process build seeds concurrently
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -93,13 +96,19 @@ fn preset_seeds() -> Vec<Vec<u8>> {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     let effect = rawdawg_project::preset::PresetManifest::new_effect("Seed FX", rawdawg_effects::reverb::TYPE_ID, reverb);
+    // a hosted plugin's large state is an asset of the preset
+    let mut hosted = rawdawg_project::Instance::external(rawdawg_project::PluginFormat::Clap, "com.example.fx", "Example FX", "Example", "1.0", None);
+    hosted.state = serde_json::json!({ "format": "clap", "plugin_id": "com.example.fx", "clap_state_b64": rawdawg_types::b64::encode(&HOSTED_STATE) });
     let inserts = vec![
         rawdawg_project::Instance::native(rawdawg_effects::eq::TYPE_ID, serde_json::Value::Null),
         rawdawg_project::Instance::native(rawdawg_effects::delay::TYPE_ID, serde_json::Value::Null),
     ];
-    let rack = rawdawg_project::preset::PresetManifest::new_rack("Seed rack", &inserts);
+    let (rack, _) = rawdawg_project::preset::PresetManifest::new_rack("Seed rack", &inserts).unwrap_or_else(|e| panic!("seed rack: {e}"));
+    let (hosted_rack, hosted_assets) = rawdawg_project::preset::PresetManifest::new_rack("Seed plugin rack", &[hosted]).unwrap_or_else(|e| panic!("seed plugin rack: {e}"));
     let wav = read(&fixtures().join("impulse_48k.wav")).unwrap_or_default();
-    for (i, (m, assets)) in [(synth, vec![]), (effect, vec![]), (rack, vec![(format!("{}.wav", rawdawg_project::preset::sha256_hex(&wav)), wav)])].into_iter().enumerate() {
+    for (i, (m, assets)) in
+        [(synth, vec![]), (effect, vec![]), (rack, vec![(format!("{}.wav", rawdawg_project::preset::sha256_hex(&wav)), wav)]), (hosted_rack, hosted_assets)].into_iter().enumerate()
+    {
         let path = dir.join(format!("seed{i}.rawdawgpreset"));
         let mut m = m;
         if !assets.is_empty() {
@@ -140,7 +149,7 @@ fn run_preset(bytes: &[u8]) {
             }
         }
         "rack" => {
-            for inst in m.rack_inserts() {
+            for inst in f.rack_inserts().unwrap_or_default() {
                 if let Ok(mut fx) = rawdawg_effects::make_effect(inst.type_id.as_str(), Some(&serde_json::to_vec(&inst.state).unwrap_or_default())) {
                     exercise(fx.as_mut(), 1, false, "rack insert");
                 }
@@ -159,7 +168,7 @@ fn manifest_seeds() -> Vec<Vec<u8>> {
 
 fn run_preset_manifest(bytes: &[u8]) {
     use std::io::Write;
-    // the impulse asset every seed may reference (name = its hash)
+    // the assets the seeds may reference (name = its hash)
     let wav = read(&fixtures().join("impulse_48k.wav")).unwrap_or_default();
     let mut buf = std::io::Cursor::new(Vec::new());
     {
@@ -170,6 +179,9 @@ fn run_preset_manifest(bytes: &[u8]) {
         }
         if zip.start_file(format!("assets/{}.wav", rawdawg_project::preset::sha256_hex(&wav)), opts).is_ok() {
             let _ = zip.write_all(&wav);
+        }
+        if zip.start_file(format!("assets/{}.bin", rawdawg_project::preset::sha256_hex(&HOSTED_STATE)), opts).is_ok() {
+            let _ = zip.write_all(&HOSTED_STATE);
         }
         if zip.finish().is_err() {
             return;

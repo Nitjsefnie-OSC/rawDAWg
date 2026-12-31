@@ -3463,7 +3463,7 @@ fn a_rack_preset_too_many_and_a_midi_file_without_note_offs_leave_a_project_that
     let gain = rawdawg_effects::CATALOG[0].type_id;
     let chain: Vec<_> = (0..12).map(|_| rawdawg_project::Instance::native(gain, serde_json::Value::Null)).collect();
     let rack = root.join("Rack.rawdawgpreset");
-    rawdawg_project::preset::write_preset(&rack, &rawdawg_project::preset::PresetManifest::new_rack("Rack", &chain), &[]).unwrap();
+    rawdawg_project::preset::write_preset(&rack, &rawdawg_project::preset::PresetManifest::new_rack("Rack", &chain).unwrap().0, &[]).unwrap();
     h.app.mixer.selected = Some(master);
     h.app.mixer.rack_preset_path = rack.display().to_string();
     for (loads, held) in [(1, 12), (2, 24), (3, 24)] {
@@ -3488,6 +3488,164 @@ fn a_rack_preset_too_many_and_a_midi_file_without_note_offs_leave_a_project_that
     assert_eq!(h.app.project.patterns.last().unwrap().lanes.iter().map(|l| l.notes.len()).sum::<usize>(), 12, "{}", h.app.status_line);
     h.app.save_project_checked();
     assert!(!h.app.history.is_dirty(), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_rack_preset_with_a_hosted_plugin_loads_as_that_plugin_and_the_project_still_plays() {
+    use rawdawg_project::{Command, Instance, PluginFormat};
+    // issue #113
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-rack-plugin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let rack = root.join("Chain.rawdawgpreset");
+    let plays = |h: &Harness| {
+        let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+        rawdawg_audio_engine::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets)
+            .map(|out| out.missing_plugins.len())
+            .map_err(|e| e.to_string())
+    };
+    let chain = |h: &Harness| h.app.project.mixer_channel(h.app.project.mixer.master_id).unwrap().inserts.clone();
+
+    // a hosted CLAP reverb with one edited parameter, between two of our effects, and a plugin
+    // that is installed nowhere, with a state large enough to be a file of its own
+    let mut h = Harness::with_preset(None, Some("mixer"));
+    let lib = hosted_catalog();
+    let module = lib.path.clone();
+    h.app.plugin_host.catalog.insert_library(lib);
+    let master = h.app.project.mixer.master_id;
+    let gain = rawdawg_effects::CATALOG[0].type_id;
+    h.app.apply(Command::AddInsert { mixer_id: master, instance: Instance::native(gain, serde_json::Value::Null), index: None });
+    let reverb = h.app.plugin_host.catalog.find(rawdawg_plugin_host::Format::Clap, "rawdawg.fx.reverb", None).map(|(_, p)| p.clone()).unwrap();
+    h.app.add_catalog_plugin(&reverb, &module, master);
+    h.app.apply(Command::AddInsert { mixer_id: master, instance: Instance::native(gain, serde_json::Value::Null), index: None });
+    let mut absent = Instance::external(PluginFormat::Vst3, "ABCD", "Example FX", "Example", "1.0", None);
+    absent.state = serde_json::json!({ "format": "vst3", "plugin_id": "ABCD", "vst3_component_b64": rawdawg_types::b64::encode(&[7; 20_000]) });
+    h.app.apply(Command::AddInsert { mixer_id: master, instance: absent, index: None });
+    h.frame(vec![]);
+    let plugin = chain(&h)[1].id;
+    // the edit was just made in the plugin's own window: not in the project yet
+    h.app.rebuild_mirrors();
+    let mirror = h.app.other_mirrors.get_mut(&plugin).expect("hosted");
+    let param = *mirror.descriptors().iter().find(|d| !d.flags.is_bypass && !d.flags.stepped).expect("a continuous parameter");
+    assert!(mirror.set_param(param.id, 0.33));
+    h.app.plugin_editor_edits.insert(plugin, std::time::Instant::now());
+    h.app.editor_view = EditorView::Mixer;
+    h.app.mixer.selected = Some(master);
+    h.app.mixer.rack_preset_path = rack.display().to_string();
+    click_menu_item(&mut h, "Rack preset…", "Save");
+    assert!(h.app.status_line.starts_with("Saved rack preset"), "{}", h.app.status_line);
+    let saved = chain(&h);
+    drop(h);
+
+    // another project, in the mixer: the same plugin with the edited value
+    let mut h = Harness::with_preset(None, Some("mixer"));
+    h.app.plugin_host.catalog.insert_library(hosted_catalog());
+    let master = h.app.project.mixer.master_id;
+    h.app.mixer.selected = Some(master);
+    h.app.mixer.rack_preset_path = rack.display().to_string();
+    click_menu_item(&mut h, "Rack preset…", "Load");
+    // (the edit's own report of the stand-in follows the load's)
+    assert!(h.app.status_line.starts_with("1 plugin(s) not available (state preserved)") && h.app.status_line.contains("Example FX"), "{}", h.app.status_line);
+    let loaded = chain(&h);
+    assert_eq!(loaded.len(), 4);
+    for (l, s) in loaded.iter().zip(&saved) {
+        assert_eq!(Instance { id: s.id, ..l.clone() }, *s);
+    }
+    h.app.rebuild_mirrors();
+    let live = h.app.other_mirrors.get(&loaded[1].id).expect("a live plugin");
+    assert!(rawdawg_plugin_host::is_hosted(live.as_ref()));
+    assert!((live.param(param.id).unwrap() - 0.33).abs() < 1e-4);
+    assert_eq!(plays(&h), Ok(2), "the plugins are plugins for the engine too");
+    drop(h);
+
+    // where the plugin is not installed, opened as a file: a stand-in with its settings
+    let mut h = Harness::new(None);
+    h.app.import_preset_file(&rack);
+    assert!(h.app.status_line.starts_with("Added rack preset “Chain” (4 effects); 2 plugin(s) not available (state preserved): rawDAWg Reverb"), "{}", h.app.status_line);
+    let loaded = chain(&h);
+    assert_eq!((loaded[1].format, &loaded[1].state), (PluginFormat::Clap, &saved[1].state));
+    assert_eq!(plays(&h), Ok(2));
+
+    // an effect the engine cannot play is refused instead of silencing the project
+    let unknown = Instance::native("com.example.fx", serde_json::Value::Null);
+    let (manifest, _) = rawdawg_project::preset::PresetManifest::new_rack("Unknown", &[unknown]).unwrap();
+    rawdawg_project::preset::write_preset(&rack, &manifest, &[]).unwrap();
+    h.app.import_preset_file(&rack);
+    assert!(h.app.status_line.contains("does not know (com.example.fx)"), "{}", h.app.status_line);
+    h.app.editor_view = EditorView::Mixer;
+    h.app.mixer.selected = Some(h.app.project.mixer.master_id);
+    h.app.mixer.rack_preset_path = rack.display().to_string();
+    h.frame(vec![]);
+    click_menu_item(&mut h, "Rack preset…", "Load");
+    assert!(h.app.status_line.starts_with("Could not load the rack preset") && h.app.status_line.contains("com.example.fx"), "{}", h.app.status_line);
+    assert_eq!(chain(&h).len(), 4, "nothing added");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_rack_preset_is_not_saved_without_a_plugin_edit_that_waits_for_a_quantize_preview() {
+    use rawdawg_project::{Command, Note};
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-rack-waits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let rack = root.join("Chain.rawdawgpreset");
+    let mut h = Harness::new(None);
+    let lib = hosted_catalog();
+    let module = lib.path.clone();
+    h.app.plugin_host.catalog.insert_library(lib);
+    let master = h.app.project.mixer.master_id;
+    let reverb = h.app.plugin_host.catalog.find(rawdawg_plugin_host::Format::Clap, "rawdawg.fx.reverb", None).map(|(_, p)| p.clone()).unwrap();
+    h.app.add_catalog_plugin(&reverb, &module, master);
+    h.app.rebuild_mirrors();
+    let plugin = h.app.project.mixer_channel(master).unwrap().inserts[0].id;
+    // an off-grid note, and a quantize preview of it left open
+    let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let note = Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(130),
+        duration_ticks: Tick(200),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    };
+    h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![note] });
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    click(&mut h, "Quantize…");
+    click(&mut h, "Preview (hear it before applying)");
+    h.frame(vec![]);
+    assert!(super::piano_roll::quantize_previewing(&h.app), "previewing");
+    // meanwhile, in the mixer, a parameter is changed in the plugin's own window
+    h.app.editor_view = EditorView::Mixer;
+    h.app.mixer.selected = Some(master);
+    h.frame(vec![]);
+    let mirror = h.app.other_mirrors.get_mut(&plugin).expect("hosted");
+    let param = *mirror.descriptors().iter().find(|d| !d.flags.is_bypass && !d.flags.stepped).expect("a continuous parameter");
+    assert!(mirror.set_param(param.id, 0.33));
+    let edited: serde_json::Value = serde_json::from_slice(&mirror.save_state()).unwrap();
+    h.app.plugin_editor_edits.insert(plugin, std::time::Instant::now());
+    h.app.mixer.rack_preset_path = rack.display().to_string();
+    click_menu_item(&mut h, "Rack preset…", "Save");
+    assert!(h.app.status_line.starts_with("Apply or cancel the quantize preview first"), "{}", h.app.status_line);
+    assert!(!rack.exists(), "nothing written");
+    assert!(super::piano_roll::quantize_previewing(&h.app), "the preview is still there to answer");
+    // the preview cancelled in the piano roll: saved, with the edit
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    click(&mut h, "Cancel");
+    assert!(!h.app.history.gesture_active());
+    h.app.editor_view = EditorView::Mixer;
+    h.frame(vec![]);
+    click_menu_item(&mut h, "Rack preset…", "Save");
+    assert!(h.app.status_line.starts_with("Saved rack preset"), "{}", h.app.status_line);
+    let saved = rawdawg_project::preset::read_preset(&rack).unwrap().rack_inserts().unwrap();
+    assert_eq!(saved[0].state, edited);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -11380,6 +11538,63 @@ fn the_on_screen_piano_lights_and_names_what_the_mouse_plays() {
     assert!(h.app.held_notes.pitches().is_empty());
 }
 
+/// Issue #105: scrolled up, the piano repeated G9 for every key past the top of the MIDI range,
+/// and its last step left it starting on G.
+#[test]
+fn the_on_screen_piano_scrolls_by_octaves_and_draws_each_key_once_up_to_the_top_of_midi() {
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    h.scroll_into_view("the on-screen piano", |h| h.node("Click or drag to play"));
+    let button = |h: &mut Harness, name: &str| {
+        let row = h.node("Click or drag to play").expect("the piano's row").center().y;
+        let at = h.drawn_nodes().into_iter().find(|(t, r)| t == name && (r.center().y - row).abs() < 6.0).expect("its button").1.center();
+        h.click_at(at, egui::PointerButton::Primary);
+    };
+    // the range in its label, how many white keys are drawn, and the pitches the two at each end play
+    let keys = |h: &mut Harness| {
+        let hint = h.node("Click or drag to play").expect("the piano's row");
+        let range = h.drawn_nodes().into_iter().find(|(t, r)| t.contains(" … ") && (r.center().y - hint.center().y).abs() < 6.0).expect("its range").0;
+        let mut whites: Vec<egui::Rect> = filled_rects(&h.shapes())
+            .into_iter()
+            .filter(|(c, r)| *c == theme::TEXT && (r.height() - 72.0).abs() < 1.0 && r.bottom() <= hint.top() && hint.top() - r.bottom() < 12.0)
+            .map(|(_, r)| r)
+            .collect();
+        whites.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let mut played = Vec::new();
+        let n = whites.len();
+        for r in [whites[0], whites[1], whites[n - 2], whites[n - 1]] {
+            let at = egui::pos2(r.center().x, r.bottom() - 10.0);
+            h.move_to(at);
+            h.frame(vec![primary(at, true)]);
+            h.frame(vec![]);
+            played.extend(h.app.held_notes.pitches());
+            h.frame(vec![primary(at, false)]);
+            h.frame(vec![]);
+        }
+        (range, n, played)
+    };
+    let from = |range: &str, low: u8, high: u8| {
+        let whites: Vec<u8> = (low..=high).filter(|p| ![1, 3, 6, 8, 10].contains(&(p % 12))).collect();
+        let n = whites.len();
+        (range.to_owned(), n, vec![whites[0], whites[1], whites[n - 2], whites[n - 1]])
+    };
+    let steps = [("C2 … B5", 36, 83), ("C3 … B6", 48, 95), ("C4 … B7", 60, 107), ("C5 … B8", 72, 119), ("C6 … G9", 84, 127), ("C6 … G9", 84, 127)];
+    for (i, (range, low, high)) in steps.into_iter().enumerate() {
+        if i > 0 {
+            button(&mut h, ">");
+        }
+        assert_eq!(keys(&mut h), from(range, low, high), "after {i} steps up");
+    }
+    // back down it is on C all the way, to the lowest one
+    for (range, low, high) in
+        [("C5 … B8", 72, 119), ("C4 … B7", 60, 107), ("C3 … B6", 48, 95), ("C2 … B5", 36, 83), ("C1 … B4", 24, 71), ("C0 … B3", 12, 59), ("C-1 … B2", 0, 47), ("C-1 … B2", 0, 47)]
+    {
+        button(&mut h, "<");
+        assert_eq!(keys(&mut h), from(range, low, high), "back down to {range}");
+    }
+}
+
 #[test]
 fn the_running_status_puts_voices_first_and_only_shows_counters_that_matter() {
     let plain = super::running_status(3, 0.0, 0, 0, None);
@@ -12290,6 +12505,99 @@ fn transpose_and_voices_show_and_take_their_real_values() {
     let row: Vec<String> = h.drawn_nodes().into_iter().filter(|(_, r)| (r.center().y - voices.center().y).abs() < 6.0).map(|(t, _)| t).collect();
     assert!(row.iter().any(|t| t == "32"), "{row:?}");
     assert!(!row.iter().any(|t| t == "31"));
+}
+
+/// The sound the engine's synth `instance` plays.
+fn running_sound(h: &Harness, instance: rawdawg_types::InstanceId) -> rawdawg_synthesizer::Patch {
+    let (p, _) = h.engine.as_ref().unwrap().plan().processor_of(instance).expect("the synth runs");
+    rawdawg_synthesizer::Patch::from_json(&p.save_state()).unwrap()
+}
+
+/// Press a key of the first channel's instrument and keep it down.
+fn hold_a_live_note(h: &mut Harness) {
+    let channel = h.app.project.channels[0].id;
+    h.app.send(rawdawg_audio_engine::EngineCommand::Live { channel, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 77, 48, 0.9) });
+    h.frame(vec![]);
+}
+
+/// Render some audio and assert that no callback of it is silent (a held note was not cut).
+fn assert_sounds_on(h: &mut Harness, when: &str) {
+    for i in 0..20 {
+        let peak = rawdawg_dsp::math::peak(&h.play_blocks(1));
+        assert!(peak > 0.005, "{when}: callback {i} is silent: {peak}");
+    }
+}
+
+#[test]
+fn voices_set_in_the_advanced_view_are_saved_and_played() {
+    // issue #124: any count typed there was saved as 1
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    h.app.synth_panel.advanced = true;
+    let instance = h.app.project.channels[0].instrument.id;
+    // up past the voices the synth was built with (a rebuild), then down and up within them:
+    // live, a held note sounds on
+    for (was, count, live) in [(32, 48, false), (48, 8, true), (8, 16, true)] {
+        hold_a_live_note(&mut h);
+        let label = h.scroll_into_view("Voices", |h| h.node("Voices"));
+        let value = h
+            .drawn_nodes()
+            .into_iter()
+            .filter(|(t, r)| *t == was.to_string() && (r.center().y - label.center().y).abs() < 6.0 && r.left() > label.right())
+            .map(|(_, r)| r)
+            .next_back()
+            .expect("the count's box");
+        pause(&mut h);
+        h.click_at(value.center(), egui::PointerButton::Primary);
+        h.frame(vec![]);
+        for _ in 0..4 {
+            h.key(egui::Key::Backspace, egui::Modifiers::NONE);
+        }
+        h.frame(vec![egui::Event::Text(count.to_string())]);
+        h.key(egui::Key::Enter, egui::Modifiers::NONE);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let saved: rawdawg_synthesizer::Patch = serde_json::from_value(h.app.project.channels[0].instrument.state.clone()).unwrap();
+        assert_eq!(saved.max_voices, count, "saved");
+        assert_eq!(running_sound(&h, instance).max_voices, count, "played");
+        if live {
+            assert_sounds_on(&mut h, &format!("{was} to {count}"));
+        }
+    }
+}
+
+#[test]
+fn a_morph_between_sounds_with_different_voice_counts_plays_and_keeps_the_nearest_ones() {
+    // issue #124: it had 1 voice anywhere but at a corner
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let few = rawdawg_synthesizer::Patch { max_voices: 8, ..h.app.synth_mirrors[&instance].patch().clone() };
+    let many = rawdawg_synthesizer::Patch { max_voices: 40, ..few.clone() };
+    super::synth_panel::commit_patch(&mut h.app, instance, few.clone());
+    h.app.synth_panel.evolve.morph_corners = [Some(few.clone()), Some(few.clone()), Some(few), Some(many)];
+    h.app.synth_panel.evolve.show_morph = true;
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (near_a, near_d) = (egui::pos2(freeze.left() + 50.0, freeze.top() - 165.0), egui::pos2(freeze.left() + 180.0, freeze.top() - 60.0));
+    // the first move to D takes a rebuild for its 40 voices; the later moves are live, and a held
+    // note sounds on
+    for (at, count, live) in [(near_a, 8, false), (near_d, 40, false), (near_a, 8, true), (near_d, 40, true)] {
+        hold_a_live_note(&mut h);
+        pause(&mut h);
+        h.click_at(at, egui::PointerButton::Primary);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let (x, y) = h.app.synth_panel.evolve.morph_xy;
+        assert!(x > 0.05 && x < 0.95 && y > 0.05 && y < 0.95, "between the corners: {x}, {y}");
+        assert_eq!(running_sound(&h, instance).max_voices, count, "played at {x}, {y}");
+        if live {
+            assert_sounds_on(&mut h, &format!("at {x}, {y}"));
+        }
+    }
+    press(&mut h, "Freeze as current sound");
+    h.frame(vec![]);
+    let kept: rawdawg_synthesizer::Patch = serde_json::from_value(h.app.project.channels[0].instrument.state.clone()).unwrap();
+    assert_eq!((kept.max_voices, running_sound(&h, instance).max_voices), (40, 40));
 }
 
 #[test]
@@ -21836,4 +22144,47 @@ fn a_midi_file_with_more_than_a_project_can_hold_changes_nothing() {
     h.app.import_midi_file(&file("fine.mid", 2, 0));
     assert!(h.app.status_line.starts_with("Imported 2 MIDI track(s)"), "{}", h.app.status_line);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn new_project_dialog_clears_previous_open_error() {
+    struct OwnedTempDir(PathBuf);
+    impl Drop for OwnedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let candidate = std::env::temp_dir().join(format!("rawdawg-missing-{}-{nanos}-{n}", std::process::id()));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break OwnedTempDir(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create temp dir {}: {e}", candidate.display()),
+        }
+    };
+    let missing = root.0.join("absent.rawdawg");
+    let open = super::open_window::viewport_id();
+    let mut h = Harness::new(None);
+    open_window_from_the_menu(&mut h);
+    type_and_enter(&mut h, open, &missing.to_string_lossy());
+    h.settle_open();
+    let err = h.app.files.error.clone().expect("failed Open sets files.error");
+    assert!(h.window_texts(open).iter().any(|t| t == &err), "error shown in Open window: {err}");
+    h.window_close(open);
+    h.frame(vec![]);
+    let file = h.node("File").expect("File menu");
+    h.click_at(file.center(), egui::PointerButton::Primary);
+    let new = h.node("New…").expect("New… in the File menu");
+    h.click_at(new.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    assert_eq!(h.app.files.dialog, Some(super::project_files::FileDialog::New));
+    assert!(h.app.files.error.is_none(), "old Open error leaked: {:?}", h.app.files.error);
+    let prompt = h.node("Start a new empty project? Unsaved changes in the current project will be lost.").expect("New dialog prompt");
+    let cancel = h.node("Cancel").expect("Cancel in New dialog");
+    let error_under_new =
+        h.drawn_nodes().into_iter().any(|(t, r)| t == err && r.left() >= prompt.left() - 20.0 && r.top() >= cancel.bottom() - 4.0 && r.top() <= cancel.bottom() + 120.0);
+    assert!(!error_under_new, "old Open error drawn in New dialog: {err}");
 }

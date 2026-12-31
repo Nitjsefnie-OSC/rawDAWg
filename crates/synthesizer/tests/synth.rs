@@ -443,6 +443,32 @@ fn migrate_from_carries_voices_and_tables_into_a_new_instance() {
     assert_eq!(h2.synth.stats().active_voices, 0);
 }
 
+/// The normalized value of a voice count.
+fn voices(count: u32) -> f32 {
+    params::DESCRIPTORS.iter().find(|d| d.id.0 == params::MAX_VOICES).unwrap().to_normalized(f64::from(count - 1))
+}
+
+#[test]
+fn an_unprepared_synth_keeps_the_voice_count_it_is_given() {
+    // issue #124: the app edits a copy of the sound that never plays, so it has no voices to
+    // count; every count written to it became 1, and was saved
+    for count in [1, 16, 64] {
+        let mut mirror = Synth::default();
+        mirror.load_state(&Patch::default().to_json()).unwrap();
+        assert!(mirror.set_param(ParamId(params::MAX_VOICES), voices(count)));
+        assert_eq!(Patch::from_json(&mirror.save_state()).unwrap().max_voices, count);
+    }
+    // the oscillator budget still limits it: 64 voices of 4 layers × 8 are too many
+    let layers = (0..4).map(|_| Layer { unison: 8, ..Layer::basic(rawdawg_dsp::oscillator::BasicWave::Saw) }).collect();
+    let mut mirror = Synth::new(Patch { max_voices: 8, layers, ..Patch::default() });
+    mirror.set_param(ParamId(params::MAX_VOICES), voices(64));
+    assert_eq!(mirror.patch().max_voices, 1024 / 32);
+    // one that plays has the voices it was prepared with
+    let mut h = Harness::new(Patch { max_voices: 8, ..Patch::default() }, SR, 256);
+    h.synth.set_param(ParamId(params::MAX_VOICES), voices(16));
+    assert_eq!(h.synth.patch().max_voices, 8);
+}
+
 #[test]
 fn a_migrated_instance_glides_to_its_own_master_gain() {
     let spec = PrepareSpec::new(SR, 256, BusLayout::Stereo);
@@ -632,6 +658,46 @@ fn unison_widens_stereo_image_and_normalizes_gain() {
     let loud1 = rms(&l1).max(rms(&r1));
     let loud2 = rms(&l2).max(rms(&r2));
     assert!(loud2 < loud1 * 2.0, "unison does not multiply loudness: {loud1} vs {loud2}");
+}
+
+/// A modulation route to Pan places every generator, not only the ones with unison (issue #125),
+/// by the same equal-power law, on top of the oscillator's own pan.
+#[test]
+fn a_route_to_pan_moves_every_generator_alike() {
+    use rawdawg_synthesizer::patch::{AdditiveSettings, ModRoute, ModSource, ModTarget};
+    use rawdawg_types::units::Pan;
+    // the level at the centre: a lone partial is as loud as the sine
+    let level = |g: Generator| rms(&Harness::new(layer_patch(g), SR, 9_600).block(9_600, &[on(1, 57, 1.0)]).0);
+    let sine = level(sine_patch().layers[0].generator.clone());
+    let partial = level(Generator::Additive(AdditiveSettings { amplitudes: vec![1.0], phases: vec![0.0], ..AdditiveSettings::default() }));
+    assert!((partial / sine - 1.0).abs() < 0.01, "{partial} against {sine}");
+    for (name, g) in generators_of_every_kind() {
+        let play = |pan: f32, depth: Option<f32>| {
+            let mut p = layer_patch(g.clone());
+            p.layers[0].pan = pan;
+            p.mod_routes = depth.map(|depth| ModRoute { source: ModSource::Velocity, target: ModTarget::Pan, depth, enabled: true }).into_iter().collect();
+            Harness::new(p, SR, 9_600).block(9_600, &[on(1, 57, 1.0)])
+        };
+        let centre = rms(&play(0.0, None).0);
+        for pan in [0.0, -0.4] {
+            let (still_l, still_r) = play(pan, None);
+            let (own_l, own_r) = Pan(f64::from(pan)).equal_power_gains();
+            for (side, got, own) in [("left", &still_l, own_l), ("right", &still_r, own_r)] {
+                let want = centre * own * std::f32::consts::SQRT_2;
+                assert!((rms(got) / want - 1.0).abs() < 1e-3, "{name}, pan {pan}, {side}: {} away from {want}", rms(got));
+            }
+            assert!(rms(&still_l) > 0.01 && rms(&still_r) > 0.005, "{name}: {} {}", rms(&still_l), rms(&still_r));
+            for depth in [-1.0, -0.5, 0.0, 0.3, 1.0] {
+                let (l, r) = play(pan, Some(depth));
+                let (gl, gr) = Pan(f64::from(depth)).equal_power_gains();
+                for (side, got, still, gain) in [("left", &l, &still_l, gl), ("right", &r, &still_r, gr)] {
+                    let gain = gain * std::f32::consts::SQRT_2;
+                    let off = got.iter().zip(still).map(|(g, s)| (g - s * gain).abs()).fold(0.0, f32::max);
+                    assert!(off < 1e-4, "{name}, pan {pan}, depth {depth}, {side}: {off} away, {} against {}", rms(got), rms(still) * gain);
+                }
+            }
+        }
+    }
 }
 
 #[test]

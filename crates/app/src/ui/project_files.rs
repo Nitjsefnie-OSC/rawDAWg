@@ -1227,7 +1227,8 @@ impl App {
 
     /// What was played or turned meanwhile (automation, a controller, a plugin window) waits for an
     /// edit that is open (a drag, the quantize preview) to go into the project. Says so when it does.
-    fn work_waits_for_an_edit(&mut self) -> bool {
+    #[must_use]
+    pub(crate) fn work_waits_for_an_edit(&mut self) -> bool {
         let waiting = super::automation::capture_in_progress(self) || !self.midi_dirty.is_empty() || !self.plugin_editor_edits.is_empty();
         if !waiting || !self.history.gesture_active() {
             return false;

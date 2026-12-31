@@ -401,6 +401,9 @@ fn hosted_readouts_are_the_plugins_own_text_and_discrete_parameters_keep_their_s
                 let text = inst.param_text(nd.id, n);
                 assert_eq!(text.as_deref(), Some(nd.format(n).as_str()), "{} {} at {n}", exported.clap_id, nd.key);
                 assert_eq!(rawdawg_dsp::processor::display_value(&inst, hd, n), nd.format(n));
+                // typed back, the text is that value again (issue #115)
+                let typed = inst.param_from_text(nd.id, &nd.format(n)).and_then(|n| inst.param_text(nd.id, n));
+                assert_eq!(typed, text, "{} {} typed back", exported.clap_id, nd.key);
                 readouts += 1;
             }
         }
@@ -422,6 +425,22 @@ fn hosted_readouts_are_the_plugins_own_text_and_discrete_parameters_keep_their_s
             assert_eq!(typed(sp::FILTER_MODE, "notch").as_deref(), Some("Notch"));
             assert_eq!(typed(sp::layer_param(0, sp::L_WAVE), "tri").as_deref(), Some("Triangle"), "a unique start");
             assert_eq!(inst.param_from_text(rawdawg_types::ParamId(sp::FILTER_MODE), "nonsense"), None);
+            // a modulation depth is a percentage of −1 to 1 (issue #116)
+            let depth = sp::mod_param(0, sp::MOD_DEPTH);
+            for (value, percent) in [(1.0, "100 %"), (0.75, "50 %"), (0.5, "0 %"), (0.375, "-25 %"), (0.0, "-100 %")] {
+                assert_eq!(text(depth, value).as_deref(), Some(percent));
+                assert_eq!(inst.param_from_text(rawdawg_types::ParamId(depth), percent), Some(value), "{percent}");
+            }
+            // the shortest time beside Off, set in the plugin and read back, is not Off
+            for (id, shortest) in [(sp::AMP_ATTACK, "1 ms"), (sp::PORTAMENTO, "5 ms")] {
+                let id = rawdawg_types::ParamId(id);
+                assert!(inst.set_param(id, inst.param_from_text(id, shortest).unwrap()));
+                inst.refresh_values();
+                assert_eq!(inst.param_text(id, inst.param(id).unwrap()).as_deref(), Some(shortest));
+                assert!(inst.set_param(id, inst.param_from_text(id, "0 ms").unwrap()));
+                inst.refresh_values();
+                assert_eq!(inst.param_text(id, inst.param(id).unwrap()).as_deref(), Some("Off"));
+            }
         }
     }
     assert!(discrete >= 20, "discrete read-backs checked: {discrete}");

@@ -365,10 +365,6 @@ impl Synth {
         self.age += 1;
         let age = self.age;
         let target = self.target_pitch(key.pitch);
-        let ch = usize::from(key.channel) % 16;
-        let bend = self.bend[ch] * self.patch.tuning.bend_range_semitones;
-        let (mw, at) = (self.mod_wheel[ch], self.aftertouch[ch]);
-        let timbre = self.timbre[ch];
         match self.patch.voice_mode {
             VoiceMode::Poly => {
                 // (a retrigger of its sender's own note: another sender sharing its voice slot gets
@@ -378,11 +374,9 @@ impl Synth {
                     Some(i) => i,
                     None => self.allocate_voice(),
                 };
+                self.follow_channel(slot, key.channel);
                 let layers = &self.layers;
                 let v = &mut self.voices[slot];
-                v.set_bend(bend);
-                v.set_controllers(mw, at);
-                v.set_timbre(timbre);
                 v.note_on(key, velocity, age, target, self.patch.portamento_s, true, layers);
                 v.origin = origin;
                 v.sender = self.sender;
@@ -397,17 +391,41 @@ impl Synth {
                 let sender = self.sender;
                 self.held.push_with_if(key, velocity, Kept { expr: NoteExpr::default(), origin, sender }, |k| k.sender == sender);
                 let legato = self.patch.voice_mode == VoiceMode::MonoLegato && was_sounding;
+                self.follow_channel(0, key.channel);
                 let layers = &self.layers;
                 let v = &mut self.voices[0];
-                v.set_bend(bend);
-                v.set_controllers(mw, at);
-                v.set_timbre(timbre);
                 v.note_on(key, velocity, age, target, self.patch.portamento_s, !legato, layers);
                 v.origin = origin;
                 v.sender = self.sender;
                 self.mono_active = Some(key);
             }
         }
+    }
+
+    /// The voice takes the bend, mod wheel, pressure and timbre of the MIDI channel of the note
+    /// it starts.
+    fn follow_channel(&mut self, slot: usize, channel: u8) {
+        let ch = usize::from(channel) % 16;
+        let v = &mut self.voices[slot];
+        v.set_bend(self.bend[ch] * self.patch.tuning.bend_range_semitones);
+        v.set_controllers(self.mod_wheel[ch], self.aftertouch[ch]);
+        v.set_timbre(self.timbre[ch]);
+    }
+
+    /// A mono patch's voice goes back to `key`, held since before the one that ended: with its own
+    /// expression and what its channel plays now, not the ended key's (issue #128: with a channel
+    /// per key, MPE, it came back with the other key's bend).
+    fn return_to_held(&mut self, key: NoteKey, velocity: f32, kept: Kept) {
+        let target = self.target_pitch(key.pitch);
+        let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
+        self.follow_channel(0, key.channel);
+        let layers = &self.layers;
+        let v = &mut self.voices[0];
+        v.note_on(key, velocity, self.age, target, self.patch.portamento_s, !legato, layers);
+        v.restore_expression(kept.expr);
+        v.origin = kept.origin;
+        v.sender = kept.sender;
+        self.mono_active = Some(key);
     }
 
     fn handle_note_off(&mut self, key: NoteKey) {
@@ -443,15 +461,7 @@ impl Synth {
                 self.held.remove_ended_by_if(key, |kept| same(kept.sender));
                 if self.mono_active.is_some_and(|k| k.ended_by(&key)) && same(self.voices[0].sender) {
                     if let Some((prev, vel, kept)) = self.held.top_with() {
-                        let age = self.age;
-                        let target = self.target_pitch(prev.pitch);
-                        let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
-                        let layers = &self.layers;
-                        self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
-                        self.voices[0].restore_expression(kept.expr);
-                        self.voices[0].origin = kept.origin;
-                        self.voices[0].sender = kept.sender;
-                        self.mono_active = Some(prev);
+                        self.return_to_held(prev, vel, kept);
                     } else {
                         end(&mut self.voices[0]);
                         if !self.voices[0].sustained {
@@ -549,15 +559,7 @@ impl Synth {
                 if let Some(active) = self.mono_active.filter(|k| k.source == source && its(self.voices[0].sender)) {
                     match self.held.top_with() {
                         Some((prev, vel, kept)) => {
-                            let age = self.age;
-                            let target = self.target_pitch(prev.pitch);
-                            let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
-                            let layers = &self.layers;
-                            self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
-                            self.voices[0].restore_expression(kept.expr);
-                            self.voices[0].origin = kept.origin;
-                            self.voices[0].sender = kept.sender;
-                            self.mono_active = Some(prev);
+                            self.return_to_held(prev, vel, kept);
                         }
                         None if self.sustain.is_down(active.channel) => self.voices[0].sustained = true,
                         None => {
@@ -616,15 +618,7 @@ impl Synth {
                 if self.mono_active.is_some_and(addressed) && its(self.voices[0].sender) {
                     match self.held.top_with() {
                         Some((prev, vel, kept)) => {
-                            let age = self.age;
-                            let target = self.target_pitch(prev.pitch);
-                            let legato = self.patch.voice_mode == VoiceMode::MonoLegato;
-                            let layers = &self.layers;
-                            self.voices[0].note_on(prev, vel, age, target, self.patch.portamento_s, !legato, layers);
-                            self.voices[0].restore_expression(kept.expr);
-                            self.voices[0].origin = kept.origin;
-                            self.voices[0].sender = kept.sender;
-                            self.mono_active = Some(prev);
+                            self.return_to_held(prev, vel, kept);
                         }
                         None if pedal => self.voices[0].sustained = true,
                         None => {
@@ -923,8 +917,11 @@ impl Synth {
                     params::BEND_RANGE => p.tuning.bend_range_semitones = phys as f32,
                     params::MAX_VOICES => {
                         let want = (phys as u32 + 1).clamp(1, 64);
-                        let pool_logical = (self.voices.len().saturating_sub(SPARE_VOICES)).max(1) as u32;
-                        self.asked_voices = want.min(pool_logical);
+                        // no more than the voices allocated to play them; a synth never prepared
+                        // (an edited copy, a morph, a bred sound) has none and only keeps the
+                        // count (issue #124: it kept 1)
+                        let pool = if self.voices.is_empty() { 64 } else { self.voices.len().saturating_sub(SPARE_VOICES).max(1) as u32 };
+                        self.asked_voices = want.min(pool);
                         p.max_voices = self.asked_voices.min(p.voice_limit());
                         voices_changed = true;
                     }
