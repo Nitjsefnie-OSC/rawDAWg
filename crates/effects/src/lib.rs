@@ -64,6 +64,16 @@ pub fn info(type_id: &str) -> Option<&'static EffectInfo> {
     CATALOG.iter().find(|e| e.type_id == type_id)
 }
 
+/// The switch (on from 0.5) with which an effect listens to its sidechain input; `None` for one that
+/// has no use for it.
+pub fn sidechain_switch(type_id: &str) -> Option<rawdawg_types::ParamId> {
+    match type_id {
+        dynamics::compressor::TYPE_ID => Some(rawdawg_types::ParamId(dynamics::compressor::P_SIDECHAIN)),
+        dynamics::gate::TYPE_ID => Some(rawdawg_types::ParamId(dynamics::gate::P_SIDECHAIN)),
+        _ => None,
+    }
+}
+
 /// Instantiate an effect by type id (non-RT). `state` is applied when present.
 pub fn make_effect(type_id: &str, state: Option<&[u8]>) -> Result<Box<dyn Processor>, String> {
     let mut p: Box<dyn Processor> = match type_id {

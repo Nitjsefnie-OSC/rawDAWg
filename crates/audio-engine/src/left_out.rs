@@ -7,7 +7,8 @@
 
 use crate::assets::ProjectAssetCache;
 use crate::commands::TransportMode;
-use crate::plan::{MISSING_EFFECT, MISSING_INSTRUMENT, Plan, missing_plugin};
+use crate::plan::{InsertNode, MISSING_EFFECT, MISSING_INSTRUMENT, Plan, missing_plugin};
+use crate::schedule::Schedule;
 use rawdawg_dsp::processor::Processor;
 use rawdawg_project::{ClipContent, Project};
 use rawdawg_types::AssetId;
@@ -34,39 +35,46 @@ pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, 
         }
     }
     let runs: Vec<bool> = (0..plan.mixer.len()).map(|mi| !plan.any_solo || plan.solo_mixer[mi] || plan.solo_feed[mi]).collect();
-    let feeds: Vec<Vec<usize>> = (0..plan.mixer.len()).map(|mi| feeds(plan, mi)).collect();
-    // where a strip's signal ends up in a file
-    let mut heard = vec![false; plan.mixer.len()];
-    for &mi in plan.mixer_order.iter().rev() {
-        let written = (mi == plan.master_index || range.stems) && runs[mi] && !plan.mixer[mi].mute;
-        heard[mi] = written || feeds[mi].iter().any(|&to| heard[to]);
-    }
-    // the strips something plays into
+    let feeds: Vec<Feeds> = (0..plan.mixer.len()).map(|mi| feeds(plan, mi)).collect();
+    // forwards: the strips something plays into. What comes in by a sidechain is no sound there
     let mut fed = vec![false; plan.mixer.len()];
     for (ch, plays) in plan.channels.iter().zip(&mut plays) {
-        *plays &= !ch.mute && runs[ch.mixer_index] && heard[ch.mixer_index];
+        *plays &= !ch.mute && runs[ch.mixer_index];
         fed[ch.mixer_index] |= *plays;
     }
-    let mut files = Vec::new();
+    let mut clips = Vec::new();
     for clip in project.clips.iter().filter(|c| range.mode == TransportMode::Song && !c.muted) {
         let ClipContent::Audio { asset_id, .. } = &clip.content else { continue };
         let Some(track) = project.tracks.iter().find(|t| t.id == clip.track_id && !t.mute) else { continue };
         let strip = track.mixer_id.and_then(|m| plan.mixer.iter().position(|s| s.id == m)).unwrap_or(plan.master_index);
         let node = plan.audio_clips.iter().find(|n| n.clip_id == clip.id);
         let (from, to) = node.map_or_else(|| span(project, plan, clip), |n| (n.start_frame, n.start_frame + n.len_frames));
-        if from >= end || to <= start || !runs[strip] || !heard[strip] {
+        if from >= end || to <= start || !runs[strip] {
             continue;
         }
         fed[strip] = true;
         if node.is_none() && !cache.is_empty(asset_id) {
-            files.push(cache.why_silent(asset_id, "sample").unwrap_or_else(|| format!("audio file {} could not be played", cache.name_of(asset_id))));
+            clips.push((strip, asset_id));
         }
     }
     for &mi in &plan.mixer_order {
         if fed[mi] {
-            feeds[mi].iter().for_each(|&to| fed[to] = true);
+            feeds[mi].input.iter().for_each(|&to| fed[to] = true);
         }
     }
+    // backwards: where a strip's signal ends up in a file. By a sidechain, only where an effect
+    // listens to it, and has something to work on
+    let listens: Vec<bool> = plan.mixer.iter().map(|strip| strip.inserts.iter().any(|i| listens(i, schedule, start, end))).collect();
+    let mut heard = vec![false; plan.mixer.len()];
+    for &mi in plan.mixer_order.iter().rev() {
+        let written = (mi == plan.master_index || range.stems) && runs[mi] && !plan.mixer[mi].mute;
+        heard[mi] = written || feeds[mi].input.iter().any(|&to| heard[to]) || feeds[mi].sidechain.iter().any(|&to| heard[to] && fed[to] && listens[to]);
+    }
+    let mut files: Vec<String> = clips
+        .into_iter()
+        .filter(|(strip, _)| heard[*strip])
+        .map(|(_, id)| cache.why_silent(id, "sample").unwrap_or_else(|| format!("audio file {} could not be played", cache.name_of(id))))
+        .collect();
     let mut plugins = Vec::new();
     for (mi, strip) in plan.mixer.iter_mut().enumerate().filter(|(mi, _)| fed[*mi] && heard[*mi]) {
         for (ii, insert) in strip.inserts.iter_mut().enumerate().filter(|(_, i)| !i.bypass) {
@@ -78,7 +86,7 @@ pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, 
             }
         }
     }
-    for (ci, ch) in plan.channels.iter_mut().enumerate().filter(|(ci, _)| plays[*ci]) {
+    for (ci, ch) in plan.channels.iter_mut().enumerate().filter(|(ci, ch)| plays[*ci] && heard[ch.mixer_index]) {
         if Processor::type_id(&*ch.processor) == MISSING_INSTRUMENT {
             plugins.push(missing_plugin(&project.channels[ci].instrument, &ch.name));
             continue;
@@ -108,18 +116,40 @@ fn lacks_sample(cache: &ProjectAssetCache, id: &AssetId) -> Option<String> {
     Some(cache.why_silent(id, "sample").unwrap_or_else(|| format!("sample {} is too long to be loaded", cache.name_of(id))))
 }
 
-/// The strips that strip `mi` plays into: by its output and its sends, a sidechain included, as far
-/// as mute and solo let it (`Engine::render_block`, `run_sends`).
-fn feeds(plan: &Plan, mi: usize) -> Vec<usize> {
+/// The strips that a strip plays into.
+struct Feeds {
+    /// By its output and its sends: it is heard there.
+    input: Vec<usize>,
+    /// By its sidechain sends: only an effect that listens there makes anything of it.
+    sidechain: Vec<usize>,
+}
+
+/// Where strip `mi` plays, as far as mute and solo let it (`Engine::render_block`, `run_sends`).
+fn feeds(plan: &Plan, mi: usize) -> Feeds {
     let strip = &plan.mixer[mi];
     let audible = !plan.any_solo || plan.solo_mixer[mi];
     let feeding = |to: usize| plan.solo_feed[mi] && plan.solo_feed[to];
-    let sends = strip.sends.iter().filter(|s| {
-        let to = s.target_index;
-        (!strip.mute || s.pre_fader) && (audible || feeding(to) || (s.sidechain && plan.solo_feed[mi] && plan.solo_mixer[to]))
-    });
-    let output = strip.output_index.filter(|&to| !strip.mute && (audible || feeding(to)));
-    sends.map(|s| s.target_index).chain(output).filter(|&to| to != mi).collect()
+    let sends = |sidechain: bool| strip.sends.iter().filter(move |s| s.sidechain == sidechain && s.target_index != mi && (!strip.mute || s.pre_fader)).map(|s| s.target_index);
+    let output = strip.output_index.filter(|&to| to != mi && !strip.mute);
+    Feeds {
+        input: sends(false).chain(output).filter(|&to| audible || feeding(to)).collect(),
+        sidechain: sends(true).filter(|&to| audible || feeding(to) || (plan.solo_feed[mi] && plan.solo_mixer[to])).collect(),
+    }
+}
+
+/// Whether an insert listens to its strip's sidechain at some time of the render: by its switch, or by
+/// the automation of that. (A missing plugin listens to nothing.)
+fn listens(insert: &InsertNode, schedule: &Schedule, start: i64, end: i64) -> bool {
+    let Some(switch) = rawdawg_effects::sidechain_switch(Processor::type_id(&*insert.processor)).filter(|_| !insert.bypass) else { return false };
+    let mut on = insert.processor.param(switch).is_some_and(|v| v >= 0.5);
+    for p in schedule.params.iter().filter(|p| usize::from(p.slot) == insert.slot && p.id == switch) {
+        // (the last value before the render is what it starts with)
+        if p.frame > start && (on || p.frame >= end) {
+            break;
+        }
+        on = p.value >= 0.5;
+    }
+    on
 }
 
 /// The frames an audio clip that is not in the plan would have played: by what the project knows of

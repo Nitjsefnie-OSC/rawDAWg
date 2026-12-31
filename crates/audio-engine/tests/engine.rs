@@ -6679,13 +6679,82 @@ fn a_render_names_only_what_it_was_to_play() {
     // solo on the strip with nothing on it: silence. On the bus: what feeds it only by a send is out
     assert_eq!(after(&|q| q.mixer.channels[other].solo = true, false), [""; 0]);
     assert_eq!(after(&|q| q.mixer.channels[own].solo = true, false), ["Plays", "OnMaster", "OnPlays"]);
-    // a soloed strip is heard with what keys it, not with where that goes besides
-    let keyed = |q: &mut Project| (q.mixer.channels[bus].solo, q.mixer.channels[own].sends) = (true, vec![send(SendTap::PostFader, true)]);
-    assert_eq!(after(&keyed, false), ["Plays", "OnMaster", "OnPlays", "OnBus"]);
     // with the master muted the mix has nothing in it, but the stems do
     let no_mix = |q: &mut Project| q.mixer.channels[master].mute = true;
     assert_eq!(after(&no_mix, false), [""; 0]);
     assert_eq!(after(&no_mix, true), ["Plays", "OnPlays", "OnBus"]);
+
+    // review of 2026-12-31 (6571584095): a sidechain reaches a file only through an effect that listens
+    // to it. "Plays" is muted and keys the bus, on which "Idle" plays or not
+    use rawdawg_effects::dynamics::{compressor, gate};
+    let effect = |ty: &str, switch: rawdawg_types::ParamId, on: bool| {
+        let mut fx = rawdawg_effects::make_effect(ty, None).unwrap();
+        fx.set_param(switch, f32::from(u8::from(on)));
+        Instance::native(ty, serde_json::from_slice(&fx.save_state()).unwrap())
+    };
+    let switch = rawdawg_types::ParamId(compressor::P_SIDECHAIN);
+    let ducker = |on: bool| effect(compressor::TYPE_ID, switch, on);
+    let keyed = |q: &mut Project, inserts: Vec<Instance>| {
+        q.mixer.channels[master].inserts.clear();
+        (q.mixer.channels[own].mute, q.mixer.channels[own].sends) = (true, vec![send(SendTap::PreFader, true)]);
+        q.mixer.channels[bus].inserts = inserts;
+        q.channels[1].mixer_id = bus_id;
+        let mut lane = q.patterns[0].lanes[0].clone();
+        lane.channel_id = q.channels[1].id;
+        lane.notes[0].id = NoteId::new();
+        q.patterns[0].lanes.push(lane);
+    };
+    let key = ["Plays", "Idle", "OnPlays"];
+    assert_eq!(after(&|q| keyed(q, vec![]), false), ["Idle"], "nothing listens");
+    assert_eq!(after(&|q| keyed(q, vec![ducker(false)]), false), ["Idle"], "its switch is off");
+    assert_eq!(after(&|q| keyed(q, vec![ducker(true)]), false), key);
+    assert_eq!(after(&|q| keyed(q, vec![ducker(false), effect(gate::TYPE_ID, rawdawg_types::ParamId(gate::P_SIDECHAIN), true)]), false), key);
+    assert_eq!(after(&|q| keyed(q, vec![Instance { bypass: true, ..ducker(true) }]), false), ["Idle"]);
+    assert_eq!(after(&|q| keyed(q, vec![foreign("OnBus")]), false), ["Idle", "OnBus"], "a plugin that is not there listens to nothing");
+    // nothing plays on the bus: there is nothing to duck, and nothing plays into what is on it
+    let alone = |q: &mut Project| (keyed(q, vec![ducker(true), foreign("OnBus")]), q.patterns[0].lanes.truncate(1)).1;
+    assert_eq!(after(&alone, false), [""; 0]);
+    // what is ducked is not heard
+    assert_eq!(after(&|q| (keyed(q, vec![ducker(true)]), q.mixer.channels[bus].mute = true).1, false), [""; 0]);
+    // the master, where the bus plays, is keyed as well as any
+    let on_master = |q: &mut Project, inserts: Vec<Instance>| {
+        keyed(q, vec![]);
+        q.mixer.channels[own].sends[0].target_id = q.mixer.master_id;
+        q.mixer.channels[master].inserts = inserts;
+    };
+    assert_eq!(after(&|q| on_master(q, vec![]), false), ["Idle"]);
+    assert_eq!(after(&|q| on_master(q, vec![ducker(true)]), false), key);
+    // a soloed strip is heard with what keys it
+    let solo = |q: &mut Project, on: bool| {
+        keyed(q, vec![ducker(on)]);
+        (q.mixer.channels[bus].solo, q.mixer.channels[own].mute) = (true, false);
+    };
+    assert_eq!(after(&|q| solo(q, true), false), key);
+    assert_eq!(after(&|q| solo(q, false), false), ["Idle"]);
+    // stems: each strip is written by itself, so what is on it is missing from its own
+    assert_eq!(after(&|q| (keyed(q, vec![]), q.mixer.channels[own].mute = false).1, true), key);
+    // the switch is automated: on from beat 2 (tick 960) to beat 4 (2880), the notes start at beat 3 (1920)
+    let automated = |range: OfflineOptions, points: &[(i64, f32)], on: bool| {
+        use rawdawg_project::{AutomationCurve, AutomationMode, AutomationPoint, AutomationTarget, Interpolation};
+        let mut q = p.clone();
+        keyed(&mut q, vec![ducker(on)]);
+        q.automation.push(AutomationCurve {
+            id: rawdawg_types::CurveId::new(),
+            name: "listens".into(),
+            target: AutomationTarget { instance_id: q.mixer.channels[bus].inserts[0].id, param_id: switch.0 },
+            points: points.iter().map(|&(t, value)| AutomationPoint { id: rawdawg_types::PointId::new(), tick: Tick(t), value, interpolation: Interpolation::Step }).collect(),
+            mode: AutomationMode::Read,
+            disabled: false,
+            pattern_id: Some(q.patterns[0].id),
+        });
+        names(&q, &range, false)
+    };
+    let on_then_off = [(0, 0.0), (960, 1.0), (2880, 0.0)];
+    assert_eq!(automated(range(0, 3840), &on_then_off, false), key);
+    assert_eq!(automated(range(1920, 3840), &on_then_off, false), key, "on since before the range");
+    assert_eq!(automated(range(1920, 3840), &[(0, 1.0), (960, 0.0)], true), ["Idle"], "off since before the range");
+    assert_eq!(automated(range(0, 2400), &[(0, 0.0), (2880, 1.0)], false), ["Idle"], "on after it");
+    assert_eq!(automated(range(0, 3840), &[(0, 0.0)], true), ["Idle"], "always off");
 }
 
 /// Issue #106: a cancelled or failed export had already deleted the stems of the one before.
@@ -6881,6 +6950,43 @@ fn two_exports_to_the_same_files_leave_the_whole_of_one_of_them() {
             assert_eq!(sizes().into_iter().collect::<Vec<_>>(), [44 + 4 * stats.frames as u64]);
         });
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), written, "nothing else is left");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_file_with_the_name_of_the_folders_lock_outlives_every_export() {
+    use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, RenderError, export_with_stems};
+    // review of 2026-12-31 (6571584095): on Windows an export took such a file for its lock, and
+    // deleted it, also when it was cancelled
+    let root = std::env::temp_dir().join(format!("rawdawg-export-lock-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("stems");
+    std::fs::create_dir_all(&dir).unwrap();
+    let theirs = [root.join("rawdawg-export.lock"), dir.join("rawdawg-export.lock")];
+    theirs.iter().for_each(|f| std::fs::write(f, b"theirs").unwrap());
+    let p = project_with_notes(&[(0, 960, 69)]);
+    let opts = OfflineOptions { tail_seconds: 0.1, ..Default::default() };
+    let export = |on_step: &mut dyn FnMut(ExportStep) -> bool| export_with_stems(&p, &opts, ExportFormat::Wav(WavFormat::Pcm16), &root.join("mix.wav"), &dir, &[], on_step);
+    let intact = || theirs.iter().all(|f| std::fs::read(f).is_ok_and(|b| b == b"theirs"));
+    for go_on in [false, true] {
+        let mut waited = false;
+        let done = export(&mut |step| {
+            if step != ExportStep::Publishing {
+                return true;
+            }
+            // another one meanwhile waits, and is cancelled
+            let other = export(&mut |step| {
+                assert_ne!(step, ExportStep::Publishing, "both at it");
+                waited |= matches!(step, ExportStep::Writing(n, of) if n == of);
+                !waited
+            });
+            assert!(matches!(other, Err(RenderError::Cancelled)));
+            go_on
+        });
+        assert!(waited && done.is_ok() == go_on);
+        assert!(intact(), "went on: {go_on}");
+        assert_eq!(root.join("mix.wav").exists(), go_on);
     }
     let _ = std::fs::remove_dir_all(root);
 }
