@@ -85,29 +85,38 @@ fn stored_name(asset: &Asset) -> Option<&str> {
 /// [`import_asset`] of a file `check` accepts (given the kind it is taken in as). It is given the
 /// copy the store keeps (or has already), never `source`, which another program may write to
 /// meanwhile. Content one of the project's assets (`known`) has already comes back as that asset,
-/// whatever extension `source` has, and into that asset's file. A file in the store that does not
+/// whatever extension `source` has (also one no asset has), and into that asset's file. A file in the store that does not
 /// hold the content its name says (cut short, damaged) is replaced.
 pub fn import_asset_checked(project_dir: &Path, source: &Path, known: &[Asset], check: impl FnOnce(&Path, AssetKind) -> Result<(), String>) -> Result<Imported, AssetError> {
     let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let kind = kind_for_extension(&ext).ok_or_else(|| AssetError::Unsupported(ext.clone()))?;
     let meta = std::fs::metadata(source).map_err(io(source))?;
+    // an extension that says nothing (`kick.wav.bak`): only content the project has is taken in,
+    // looked at only when it is as long as one of its assets
+    let kind = kind_for_extension(&ext);
+    if kind.is_none() && known.iter().all(|a| a.bytes != meta.len()) {
+        return Err(AssetError::Unsupported(ext));
+    }
     if meta.len() > MAX_ASSET_BYTES {
         return Err(AssetError::TooLarge(meta.len()));
     }
     let id = hash_file(source)?;
+    let had = known.iter().find(|a| a.id == id && stored_name(a).is_some());
+    let asset = match (had, kind) {
+        (Some(a), _) => a.clone(),
+        (None, None) => return Err(AssetError::Unsupported(ext)),
+        (None, Some(kind)) => Asset {
+            path: format!("{ASSETS_DIR}/{}.{ext}", id.as_hex()),
+            id: id.clone(),
+            kind,
+            source_name: source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            original_rate_hz: None,
+            channels: None,
+            frames: None,
+            bytes: meta.len(),
+        },
+    };
     // (inside the project folder that is there: a folder that is gone is not made again)
     let dir = crate::persist::make_dirs_in(project_dir, ASSETS_DIR).map_err(io(&project_dir.join(ASSETS_DIR)))?;
-    let had = known.iter().find(|a| a.id == id && stored_name(a).is_some());
-    let asset = had.cloned().unwrap_or_else(|| Asset {
-        path: format!("{ASSETS_DIR}/{}.{ext}", id.as_hex()),
-        id: id.clone(),
-        kind,
-        source_name: source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-        original_rate_hz: None,
-        channels: None,
-        frames: None,
-        bytes: meta.len(),
-    });
     let file_name = stored_name(&asset).expect("a path in the store");
     let dest = dir.join(file_name);
     let whole = is_whole(&dest, &id, meta.len());
@@ -231,6 +240,19 @@ mod tests {
                 assert_eq!(std::fs::read(&stored).unwrap(), SOUND);
                 assert_eq!(names().len(), 1, "{:?}", names());
             }
+        }
+        // a backup, whose extension says nothing, is known by its content; anything else is refused
+        for name in ["kick.wav.bak", "kick"] {
+            let backup = root.join(name);
+            std::fs::write(&backup, SOUND).unwrap();
+            std::fs::remove_file(&stored).unwrap();
+            let i = import_asset_checked(&project, &backup, &known, ok).unwrap();
+            assert!(i.restored && i.asset == asset && std::fs::read(&stored).unwrap() == SOUND, "{i:?}");
+            for (bytes, known) in [(SOUND, &[][..]), (b"RIFF a wrong sound", &known), (b"RIFF", &known)] {
+                std::fs::write(&backup, bytes).unwrap();
+                assert!(matches!(import_asset_checked(&project, &backup, known, ok), Err(AssetError::Unsupported(_))));
+            }
+            assert_eq!(names().len(), 1, "{:?}", names());
         }
         // the plain import repairs its file too
         std::fs::write(&stored, b"RIFF").unwrap();

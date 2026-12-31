@@ -22186,12 +22186,72 @@ fn a_sound_save_as_finds_damaged_is_marked_and_repaired_by_importing_it_again() 
     assert_eq!(h.app.project.assets.len(), 1);
     assert_eq!(save(&mut h), None);
     assert_eq!(std::fs::read(new.join(&asset.path)).unwrap(), std::fs::read(&wav).unwrap());
-    // a SoundFont does not take a sample's place: its sampler could not play it
-    let font = music.join("keys.sf2");
-    std::fs::write(&font, rawdawg_fixtures::fixture_sf2()).unwrap();
+    // neither a SoundFont nor a MIDI file takes a sample's place: its sampler could not play it
+    std::fs::write(music.join("keys.sf2"), rawdawg_fixtures::fixture_sf2()).unwrap();
+    std::fs::write(music.join("song.mid"), b"MThd").unwrap();
     std::fs::remove_file(new.join(&asset.path)).unwrap();
-    h.app.relink_asset(&asset.id, &font);
-    assert!(h.app.status_line.starts_with("Nothing was relinked: keys.sf2 is a SoundFont"), "{}", h.app.status_line);
-    assert_eq!(h.app.project.assets, std::slice::from_ref(&asset));
+    for (name, is) in [("keys.sf2", "a SoundFont"), ("song.mid", "a MIDI file")] {
+        h.app.relink_asset(&asset.id, &music.join(name));
+        assert_eq!(h.app.status_line, format!("Nothing was relinked: {name} is {is}, and kick.wav is a sound"));
+        assert_eq!(h.app.project.assets, std::slice::from_ref(&asset));
+    }
+    // a backup of it does
+    std::fs::copy(&wav, music.join("kick.wav.bak")).unwrap();
+    h.app.relink_asset(&asset.id, &music.join("kick.wav.bak"));
+    assert_eq!(h.app.status_line, "Relinked kick.wav (same content)");
+    assert_eq!(h.app.asset_fault(&asset), None);
+    let _ = std::fs::remove_dir_all(music.parent().unwrap());
+}
+
+/// Review 6577777807: a change made with a mapped controller is only in the instrument's control
+/// until the controller rests; a relink before that rebuilds the instrument with it.
+#[test]
+fn a_controllers_change_survives_a_relink_made_before_it_rests() {
+    use rawdawg_project::{AutomationTarget, Command, MidiMapping};
+    use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+    let music = save_as_fixture("relink-controller");
+    let wav = music.join("kick.wav");
+    write_sine(&wav, 48_000, 100.0);
+    let mut h = Harness::with_engine();
+    h.app.import_file_as_channel(&wav);
+    let (channel, instance) = (h.app.project.channels[1].id, h.app.project.channels[1].instrument.id);
+    let gain = rawdawg_types::ParamId(rawdawg_sampler::sampler::P_GAIN);
+    let target = AutomationTarget { instance_id: instance, param_id: gain.0 };
+    h.app.apply(Command::SetMidiMappings {
+        mappings: vec![MidiMapping { id: rawdawg_types::MappingId::new(), device: None, channel: None, cc: 20, target, min: 0.0, max: 1.0, invert: false }],
+    });
+    let listen = |h: &mut Harness| {
+        let mut held = 0.0;
+        for _ in 0..2 {
+            h.play_blocks(48_000 / BLOCK);
+            h.app.send(rawdawg_audio_engine::EngineCommand::Live { channel, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 1, 60, 0.9) });
+            held = h.play_blocks(4_800 / BLOCK).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            h.app.send(rawdawg_audio_engine::EngineCommand::Live { channel, event: TimedEvent::note_off(0, EventSource::Mouse, 0, 1, 60) });
+        }
+        held
+    };
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let before = listen(&mut h);
+    let asset = h.app.project.assets[0].clone();
+    std::fs::remove_file(h.app.project_path.as_ref().unwrap().join(&asset.path)).unwrap();
+    // 0 dB to −24 dB, still moving (however slowly this runs) when the sound is relinked
+    let cc = TimedEvent::new(0, EventSource::MidiDevice(0), 0, EventKind::Control { cc: 20, value: 0.5 });
+    assert!(h.app.handle_midi_control(&cc), "the mapping took the controller");
+    h.app.midi_dirty.insert(instance, std::time::Instant::now() + std::time::Duration::from_secs(3600));
+    h.app.relink_asset(&asset.id, &wav);
+    assert_eq!(h.app.status_line, "Relinked kick.wav (same content)");
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let after = listen(&mut h);
+    let db = 20.0 * (after / before).log10();
+    assert!(before > 0.05 && (db + 24.0).abs() < 0.5, "{before} then {after}: {db} dB");
+    // the project holds it, as one step of undo
+    let kept = |h: &Harness| rawdawg_audio_engine::plan::make_instrument(&h.app.project.channels[1].instrument, "", &h.app.assets).unwrap().0.param(gain).unwrap();
+    assert!((kept(&h) - 0.5).abs() < 1e-3);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert!((kept(&h) - 60.0 / 72.0).abs() < 1e-3, "{}", kept(&h));
     let _ = std::fs::remove_dir_all(music.parent().unwrap());
 }

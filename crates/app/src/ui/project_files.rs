@@ -1465,7 +1465,7 @@ impl App {
     /// Relink a missing or damaged asset: same content restores the file; different content replaces
     /// the asset and rewrites every reference (undoable).
     pub(crate) fn relink_asset(&mut self, id: &rawdawg_types::AssetId, source: &Path) {
-        if self.import_waits_for_an_edit() {
+        if self.held_for_saving() || self.import_waits_for_an_edit() {
             return;
         }
         if let Some(r) = &self.files.read_only {
@@ -1483,13 +1483,17 @@ impl App {
                 if i.restored {
                     self.asset_restored(&i.asset.id);
                 }
-                // what plays a SoundFont cannot play a sample, nor the other way round
-                let font = |a: &rawdawg_project::Asset| a.kind == rawdawg_project::AssetKind::Sf2;
+                // what plays one kind of file cannot play another (an impulse response is a sound)
+                let kind = |a: &rawdawg_project::Asset| match a.kind {
+                    rawdawg_project::AssetKind::Audio | rawdawg_project::AssetKind::ImpulseResponse => "a sound",
+                    rawdawg_project::AssetKind::Sf2 => "a SoundFont",
+                    rawdawg_project::AssetKind::Midi => "a MIDI file",
+                    rawdawg_project::AssetKind::Other => "another kind of file",
+                };
                 if let Some(old) = self.project.assets.iter().find(|a| a.id == *id)
-                    && font(old) != font(&i.asset)
+                    && kind(old) != kind(&i.asset)
                 {
-                    let (is, needs) = if font(old) { ("no SoundFont", "SoundFont") } else { ("a SoundFont", "sound") };
-                    self.status_line = format!("Nothing was relinked: {} is {is}, and {} is a {needs}", i.asset.source_name, old.source_name);
+                    self.status_line = format!("Nothing was relinked: {} is {}, and {} is {}", i.asset.source_name, kind(&i.asset), old.source_name, kind(old));
                     return;
                 }
                 let name = i.asset.source_name.clone();

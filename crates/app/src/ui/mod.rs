@@ -1386,6 +1386,8 @@ impl App {
     /// was read from it before goes, and whatever plays it is built anew (a processor carried
     /// over into the next plan would keep the old sound, or none).
     pub(crate) fn asset_restored(&mut self, id: &rawdawg_types::AssetId) {
+        // a controller's change still resting is only in the control dropped below
+        self.commit_midi_changes(true);
         self.files.damaged.retain(|(_, damaged)| damaged != id);
         self.assets.forget(id);
         self.playlist.forget_waveform(id);
