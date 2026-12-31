@@ -948,11 +948,23 @@ const LIVE_PARAM_SOURCE: EventSource = EventSource::Mouse;
 /// Sources whose live events are ordered separately within a block.
 const LIVE_ORDER_SOURCES: usize = 32;
 
-/// Instruments and MIDI channels whose late controllers are ordered within a block.
-const LATE_CONTROLS: usize = 32;
+/// Controllers of a block that are not where they were asked for, which later ones are ordered after
+/// ([`Engine::after_moved_controls`]), and the places whose controllers were put off
+/// ([`Engine::put_off_controls`]).
+const MOVED_CONTROLS: usize = 64;
 
-/// The last late controller of a block for an instrument's MIDI channel: its source and offset.
-type LateControl = ((rawdawg_types::ChannelId, u8), EventSource, u32);
+/// An instrument's MIDI channel: what sends a controller there shares it (ADR 0012).
+type ControlPlace = (rawdawg_types::ChannelId, u8);
+
+/// A controller staged in this block at another offset than its frame says.
+#[derive(Clone, Copy, Debug)]
+struct MovedControl {
+    place: ControlPlace,
+    /// The offset it was asked for at: 0 for one whose frame had passed.
+    asked: u32,
+    /// Where it is, as the sort sees it: its offset, then its source.
+    at: (u32, EventSource),
+}
 
 /// Sources an engine keeps a release owed for at once (their release did not fit in a full
 /// block). While that many are owed the engine takes no more input in the block: each input
@@ -1113,11 +1125,16 @@ pub struct Engine {
     live_order_len: usize,
     /// Last offset of the sources that did not fit in `live_order` (treated as one source).
     live_order_rest: Option<u32>,
-    /// Per instrument and MIDI channel, the last controller of this block whose frame had passed.
-    /// The devices that play there share its pedals and wheels. Frames keep their messages in order;
-    /// late ones all go to the block's start, where the sort would put them by source
-    /// ([`Self::after_late_controls`]). Reset each block; preallocated ([`LATE_CONTROLS`]).
-    late_controls: Vec<LateControl>,
+    /// This block's controllers that are not at the frame they were asked for
+    /// ([`Self::after_moved_controls`]), and the places of those put off to the next block. Reset each
+    /// block; preallocated ([`MOVED_CONTROLS`]).
+    moved_controls: Vec<MovedControl>,
+    /// Those that found no room there, together: the earliest `asked` and the last `at` of them. Every
+    /// place takes it for its own, so a controller may play a little later than it has to, never early.
+    moved_rest: Option<MovedControl>,
+    put_off_controls: Vec<ControlPlace>,
+    /// There was no room for a place in `put_off_controls`: any may be one.
+    put_off_anywhere: bool,
     /// Held events due in this block, in arrival order (preallocated, for the FIFO drain).
     due_live: Vec<HeldLive>,
     plans: HandoffConsumer<Plan>,
@@ -1422,7 +1439,10 @@ impl Engine {
             live_order: [(EventSource::Transport, 0); LIVE_ORDER_SOURCES],
             live_order_len: 0,
             live_order_rest: None,
-            late_controls: Vec::with_capacity(LATE_CONTROLS),
+            moved_controls: Vec::with_capacity(MOVED_CONTROLS),
+            moved_rest: None,
+            put_off_controls: Vec::with_capacity(MOVED_CONTROLS),
+            put_off_anywhere: false,
             due_live: Vec::with_capacity(MAX_PENDING_LIVE),
             sample_rate: rate,
             max_frames,
@@ -2232,31 +2252,65 @@ impl Engine {
         Some(offset)
     }
 
-    /// The offset for a controller asked for at `requested`: where it is rendered after the late ones
-    /// that came in before it for the same MIDI channel of its instrument, from any source. (Events of
-    /// one offset are sorted by source: one more only where that would put it before them.) A block
-    /// with no room for that keeps it as asked for: nothing is held back or dropped for the order.
-    fn after_late_controls(&self, channel: rawdawg_types::ChannelId, event: &TimedEvent, requested: u32) -> u32 {
-        if !matches!(event.kind, EventKind::Control { .. }) {
-            return requested;
+    /// Nothing more of `source` goes into this block: what it sent is put off to the next one, and what
+    /// it sends after that must not overtake it.
+    fn close_source(&mut self, source: EventSource) {
+        let last = self.block_frames.max(1) as u32 - 1;
+        match self.live_order[..self.live_order_len].iter().position(|(s, _)| *s == source) {
+            Some(i) => self.live_order[i].1 = last,
+            None if self.live_order_len < LIVE_ORDER_SOURCES => {
+                self.live_order[self.live_order_len] = (source, last);
+                self.live_order_len += 1;
+            }
+            None => self.live_order_rest = Some(last),
         }
-        let Some(&(_, source, last)) = self.late_controls.iter().find(|(place, ..)| *place == (channel, event.channel)) else { return requested };
-        let offset = requested.max(last + u32::from(event.source < source));
-        if (offset as usize) < self.block_frames { offset } else { requested }
     }
 
-    /// The controller `event`, late, was staged for `channel` (at its source's last offset).
-    fn note_late_control(&mut self, channel: rawdawg_types::ChannelId, event: &TimedEvent) {
-        if !matches!(event.kind, EventKind::Control { .. }) {
+    /// The offset for a controller of `source` asked for at `asked`. Controllers of one instrument's
+    /// MIDI channel take effect in the order of the frames they were asked for at, whichever source
+    /// sent them, and those whose frame has passed in the order they came in. Where one was moved (its
+    /// frame had passed, or its source had an event there already), those asked for after it follow
+    /// it. (Events of one offset are sorted by source: one more where that would put it before.) The
+    /// answer may be past the block's end: it is put off then, like what its source has no room for.
+    fn after_moved_controls(&self, place: ControlPlace, source: EventSource, asked: u32) -> u32 {
+        let before = self.moved_controls.iter().filter(|m| m.place == place).chain(&self.moved_rest).filter(|m| m.asked <= asked);
+        before.map(|m| m.at.0 + u32::from(source < m.at.1)).fold(asked, u32::max)
+    }
+
+    /// A controller for `place`, asked for at `asked`, is staged at `at`.
+    fn note_moved_control(&mut self, place: ControlPlace, asked: u32, at: (u32, EventSource)) {
+        // (at the start of the block: its frame may have passed)
+        if at.0 == asked && asked != 0 {
             return;
         }
-        let Some(&(_, offset)) = self.live_order[..self.live_order_len].iter().find(|(s, _)| *s == event.source) else { return };
-        let place = (channel, event.channel);
-        if let Some(late) = self.late_controls.iter_mut().find(|(p, ..)| *p == place) {
-            *late = (place, event.source, offset);
-        } else if self.late_controls.len() < LATE_CONTROLS {
-            self.late_controls.push((place, event.source, offset));
+        // one that this one stands for: whatever follows that follows this too
+        self.moved_controls.retain(|m| m.place != place || m.asked < asked || m.at > at);
+        if self.moved_controls.len() < MOVED_CONTROLS {
+            self.moved_controls.push(MovedControl { place, asked, at });
+        } else {
+            let rest = self.moved_rest.get_or_insert(MovedControl { place, asked, at });
+            (rest.asked, rest.at) = (rest.asked.min(asked), rest.at.max(at));
         }
+    }
+
+    /// `event`, which was to play in this block, plays in the next one. A controller there after it,
+    /// from any source, waits as well ([`Self::follows_put_off`]).
+    fn put_off(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, seq: u64, sent: Sent) {
+        let place = (channel, event.channel);
+        if matches!(event.kind, EventKind::Control { .. }) && !self.put_off_controls.contains(&place) {
+            if self.put_off_controls.len() < MOVED_CONTROLS {
+                self.put_off_controls.push(place);
+            } else {
+                self.put_off_anywhere = true;
+            }
+        }
+        self.hold_live(channel, event, self.rendered + self.block_frames as u64, seq, sent);
+    }
+
+    /// Whether a controller sent before `event` for the same place was put off to the next block. (All
+    /// Sound Off and All Notes Off wait for nothing: they are releases.)
+    fn follows_put_off(&self, channel: rawdawg_types::ChannelId, event: &TimedEvent) -> bool {
+        matches!(event.kind, EventKind::Control { cc, .. } if !matches!(cc, 120 | 123)) && (self.put_off_anywhere || self.put_off_controls.contains(&(channel, event.channel)))
     }
 
     /// Recording stops here (Rec off, Stop, Pause; handled at the start of a block, so the
@@ -2330,8 +2384,7 @@ impl Engine {
         // (review 6198226783: a release for B waited behind one owed on A, in a full hold)
         let release = matches!(event.kind, EventKind::AllNotesOff { .. });
         if !param && !release && self.owes_release(event.source, channel) {
-            let next_block = self.rendered + self.block_frames as u64;
-            return self.hold_live(channel, event, next_block, seq, sent);
+            return self.put_off(channel, event, seq, sent);
         }
         // sent after its source's cancellation, which kept an older release of every source for
         // this channel (held for later or waiting for its plan): it plays once that release has
@@ -2367,11 +2420,22 @@ impl Engine {
             }
             return;
         }
-        // after the source's previous event in this block, or the next block when it is full
-        let Some(offset) = self.ordered_offset(event.source, offset) else {
-            let next_block = self.rendered + self.block_frames as u64;
-            return self.hold_live(channel, event, next_block, seq, sent);
+        // after the source's previous event in this block, and a controller after those before it, or
+        // in the next block when there is no room for that
+        if self.follows_put_off(channel, &event) {
+            self.close_source(event.source);
+            return self.put_off(channel, event, seq, sent);
+        }
+        let place = matches!(event.kind, EventKind::Control { .. }).then_some((channel, event.channel));
+        let asked = offset;
+        let after = place.map_or(asked, |place| self.after_moved_controls(place, event.source, asked));
+        let Some(offset) = self.ordered_offset(event.source, after) else {
+            self.close_source(event.source);
+            return self.put_off(channel, event, seq, sent);
         };
+        if let Some(place) = place {
+            self.note_moved_control(place, asked, (offset, event.source));
+        }
         let mut ev = event;
         ev.frame = offset;
         // an all-notes-off (or a reset) also cancels the notes of its source (every source) sent
@@ -2466,12 +2530,9 @@ impl Engine {
         if stream_frame < start {
             // already past: as soon as possible, and counted
             self.status.late_events.incr();
-            let offset = self.after_late_controls(channel, &event, 0);
-            self.place_live(channel, event, offset, seq, sent);
-            self.note_late_control(channel, &event);
+            self.place_live(channel, event, 0, seq, sent);
         } else if stream_frame < start + self.block_frames as u64 {
-            let offset = self.after_late_controls(channel, &event, (stream_frame - start) as u32);
-            self.place_live(channel, event, offset, seq, sent);
+            self.place_live(channel, event, (stream_frame - start) as u32, seq, sent);
         } else {
             // held with its place in the command stream: checked against the processor, and
             // reported, when it plays
@@ -3620,7 +3681,10 @@ impl Engine {
         let block_end = self.rendered + frames as u64;
         self.live_order_len = 0;
         self.live_order_rest = None;
-        self.late_controls.clear();
+        self.moved_controls.clear();
+        self.moved_rest = None;
+        self.put_off_controls.clear();
+        self.put_off_anywhere = false;
         // held events due now, in the order they arrived (a source's order is its timing)
         let mut keep = 0;
         for i in 0..self.pending_live.len() {

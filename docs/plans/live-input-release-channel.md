@@ -76,8 +76,12 @@ controllers, design 9), the note stage, the project format, takes, how
    number is relied on for what is played.
 9. When messages come to the engine after their frames have passed (its thread was held up), they all go
    to the start of the block. There the engine keeps the late controllers of an instrument's MIDI
-   channel in the order they came in, where the sort of a frame's events would go by device
-   (`Engine::after_late_controls`). Events in time go by their frames, as before.
+   channel in the order they came in, where the sort of a frame's events would go by device. That moves
+   some of them, and what is moved can end up on or after the frame of the next one, which is in time.
+   So a controller asked for after a moved one follows it, however it was moved: late, or behind other
+   events of its device (`Engine::after_moved_controls`, review 6572903117). One that found no room in
+   its block is put off to the next one, and so are those after it for the same place, from any device
+   (`follows_put_off`). Events that nothing moved go by their frames, as before.
 
 ## Invariants
 
@@ -117,6 +121,10 @@ the messages of a pedal.
 - A parameter mapped to the same controller of two devices ends on the older value when both move it
   within one drain of their queues (microseconds) and the older one is read later.
 - Pitch bend and pressure of two devices on one MIDI channel go by their frames alone.
+- More than 64 controllers moved in one block are no longer told apart by instrument and MIDI channel: one
+  that nothing holds back may then play a little later in the block, or in the next one.
+- What a device sends after its own cancellation waits for an older All Notes Off of every device
+  (ADR 0011). Another device's controller does not wait for that.
 - MIDI learn takes the next controller, whatever it is (but no reset): a pedal lifted while learn waits is learned,
   not played, so the pedal stays down where it was (as before).
 
@@ -141,7 +149,10 @@ of 0.08 to 0.09, more than 8 s after its key or pedal was up).
 | `live_route.rs`: `what_two_devices_left_to_the_ui_counts_in_the_order_it_was_played` | the reviewer's order: three pedal messages of two devices, all with the UI, back in every order the queues allow, with times that say nothing or the opposite; the pedal held before or not, on another rack channel too |
 | `the_pedals_of_two_keyboards_count_in_the_order_they_were_played_whichever_the_window_hears_first` | the same through the app's own drain, between MIDI learn's knob and the next frame, with either device first |
 | `midi/input.rs`: `the_events_of_several_devices_come_in_the_order_they_were_played` | three devices with clocks of their own; the end of an unplugged one after its last event |
-| `engine.rs`: `late_controllers_of_several_devices_keep_the_order_they_came_in` | design 9; a message in time after a late one; messages in time go by their frames; another MIDI channel |
+| `engine.rs`: `late_controllers_of_several_devices_keep_the_order_they_came_in` | design 9; messages in time after late ones, two and three in a row, each moved by the one before; moved by other events of the device; messages in time go by their frames; another MIDI channel; more than a block of them |
+| `engine.rs`: `a_controller_waits_for_those_put_off_on_however_many_channels` | five instruments on 16 MIDI channels, a full block |
+| `engine.rs`: `controllers_move_no_further_than_their_order_needs` | the offsets the recorder reports: another MIDI channel stays at its frame; one asked for between two moved ones, in either order of arrival, follows only the earlier; a full block moves nothing in the next |
+| `engine.rs`: `what_a_device_sends_after_a_controller_that_was_put_off_does_not_overtake_it` | a pedal put off (no room, and behind another device's), then a key up of the same device |
 | `midi_learn_waits_for_a_control_and_a_reset_of_all_controllers_is_played` | a connected device, MIDI learn on |
 | `a_pedal_that_comes_up_with_the_way_to_the_ui_full_is_lifted` | a connected device, the real queue filled to its last place by a mapped fader |
 | `live_route.rs`: `a_controller_the_ui_has_no_room_for_is_sent_at_once_and_outdates_what_the_ui_has` | the same on the route, with MIDI learn on or over; a mapped controller |
@@ -173,5 +184,9 @@ cases were added.
 For review 6571584108 (messages of two devices that come back in another order), 18 mutations, all caught,
 three of them only after cases were added (what a newer message outdated stays so, late controllers on
 another MIDI channel and in the block before).
+
+For review 6572903117 (a message in time that a late one moved), 17 mutations, all caught, six of them only
+after the last two tests above were added (what a device sends after a message that was put off; messages
+moved further than their order needs).
 
 Not run: a real keyboard and pedal (MIDI-01), a desktop (GUI-01).

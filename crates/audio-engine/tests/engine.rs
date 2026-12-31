@@ -2355,6 +2355,45 @@ fn render_peak(engine: &mut Engine, block: usize, blocks: usize) -> f32 {
 }
 
 #[test]
+fn a_controller_waits_for_those_put_off_on_however_many_channels() {
+    use rawdawg_types::events::EventKind;
+    // five instruments, 80 MIDI channels in all: a device with a full block moves the pedal on each, and
+    // then another one on the last
+    let mut p = project_with_notes(&[]);
+    for _ in 0..4 {
+        let mut more = p.channels[0].clone();
+        (more.id, more.instrument.id) = (rawdawg_types::ChannelId::new(), rawdawg_types::InstanceId::new());
+        p.channels.push(more);
+    }
+    let racks: Vec<_> = p.channels.iter().map(|c| c.id).collect();
+    let limits = EngineLimits::DEFAULT;
+    let pedal = |device, midi_channel, value| TimedEvent::new(0, EventSource::MidiDevice(device), midi_channel, EventKind::Control { cc: 64, value });
+    for down in [false, true] {
+        let (last, other) = if down { (1.0, 0.0) } else { (0.0, 1.0) };
+        let plan = compile(&p, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+        engine.install_plan(plan);
+        let mut live = handle.take_live_input().unwrap();
+        render_peak(&mut engine, 256, 4);
+        for i in 0..256 {
+            assert!(live.send_event(racks[0], TimedEvent::new(0, EventSource::MidiDevice(1), 0, EventKind::Control { cc: 1, value: 0.0 }), i));
+        }
+        for place in 0..80 {
+            assert!(live.send_event(racks[place / 16], pedal(1, (place % 16) as u8, other), 1024));
+        }
+        assert!(live.send_event(racks[4], pedal(0, 15, last), 1025));
+        render_peak(&mut engine, 256, 2);
+        let probe = EventSource::MidiDevice(9);
+        assert!(live.send_event(racks[4], TimedEvent::note_on(0, probe, 15, 1, 60, 0.9), 0));
+        render_peak(&mut engine, 256, 20);
+        assert!(live.send_event(racks[4], TimedEvent::note_off(0, probe, 15, 1, 60), 0));
+        render_peak(&mut engine, 256, 1000);
+        assert_eq!(handle.status.dropped_events.get(), 0);
+        assert_eq!(render_peak(&mut engine, 256, 5) > 0.01, down);
+    }
+}
+
+#[test]
 fn late_controllers_of_several_devices_keep_the_order_they_came_in() {
     use rawdawg_types::events::EventKind;
     // review of 2026-12-31 (6571584108): the pedal messages of two keyboards came in after their
@@ -2397,6 +2436,106 @@ fn late_controllers_of_several_devices_keep_the_order_they_came_in() {
     assert!(!holds_on(&[&[late(10), late(11), late(12), late(13), (0, 1, 1.0, 4 * 256), (2, 1, 0.0, 4 * 256 + 2)]], 1));
     // nor is anything by what was late in the block before
     assert!(!holds_on(&[&[late(10), late(11), late(12), late(13)], &[(0, 0, 1.0, 5 * 256), (2, 0, 0.0, 5 * 256 + 2)]], 0));
+    // review of 2026-12-31 (6572903117): one in time that a late one had moved was not followed by the
+    // next one, which its device sorted before it
+    let block = 4 * 256;
+    for down in [false, true] {
+        let (last, other) = if down { (1.0, 0.0) } else { (0.0, 1.0) };
+        let case = format!("{last}");
+        // a late one moves the next, that one the one after, and so on, each from a device before it
+        assert_eq!(holds(&[(2, other, block - 1), (1, other, block), (0, last, block + 1)], 0), down, "{case}");
+        assert_eq!(holds(&[(3, last, block - 1), (2, other, block), (1, last, block + 1), (0, last, block + 2)], 0), down, "{case}");
+        assert_eq!(holds(&[(3, other, block - 1), (2, last, block), (1, other, block + 1), (0, last, block + 2)], 0), down, "{case}");
+        // moved by its own device's late ones, on another MIDI channel
+        assert_eq!(holds_on(&[&[(1, 3, 1.0, 1), (1, 3, 1.0, 2), (1, 3, 1.0, 3), (1, 0, other, block), (0, 0, last, block + 1)]], 0), down, "{case}");
+        // one asked for before a moved one goes by its frame, though it came in after it
+        assert_eq!(holds(&[(2, other, block - 1), (1, last, block + 9), (1, last, block + 9), (0, other, block + 5)], 0), down, "{case}");
+        // a block full of late ones: what has no room goes to the next one, and so does what follows it
+        // there, also from a device with room
+        let mut burst: Vec<(u16, f32, u64)> = (0..300).map(|i| (1, other, i)).collect();
+        burst.push((0, last, block + 200));
+        assert_eq!(holds(&burst, 0), down, "{case}, more than a block");
+        burst.truncate(255);
+        burst.extend([(1, other, block + 1), (0, last, block + 2)]);
+        assert_eq!(holds(&burst, 0), down, "{case}, up to the block's end");
+        // and what the device sends after that does not overtake it
+        burst.extend([(1, other, block + 3), (0, other, block + 4), (0, last, block + 5)]);
+        assert_eq!(holds(&burst, 0), down, "{case}, and on");
+        // more of them moved in a block than are kept apart
+        let mut moved: Vec<(u16, f32, u64)> = (0..100).map(|i| (3, other, i)).collect();
+        moved.extend((0..90).map(|i| (1 + (i % 2) as u16, other, block + i)));
+        moved.push((0, last, block + 90));
+        assert_eq!(holds(&moved, 0), down, "{case}, many moved");
+    }
+}
+
+#[test]
+fn controllers_move_no_further_than_their_order_needs() {
+    use rawdawg_types::events::EventKind;
+    // where each of `moves` (device, MIDI channel, frame), one list a block from frame 1024 on, is
+    // played: its number and its offset into its block, in the order of play
+    let played = |blocks: &[&[(u16, u8, u64)]]| {
+        let (mut engine, mut handle, mut live, ch) = live_rig(256);
+        handle.send(EngineCommand::SetRecording(true)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 256, 4);
+        let mut sent = 0u8;
+        for moves in blocks {
+            for &(device, on, frame) in *moves {
+                let event = TimedEvent::new(0, EventSource::MidiDevice(device), on, EventKind::Control { cc: 1, value: f32::from(sent) / 255.0 });
+                assert!(live.send_event(ch, event, frame));
+                sent += 1;
+            }
+            render_peak(&mut engine, 256, 1);
+        }
+        assert_eq!(handle.status.dropped_events.get(), 0);
+        let of = |r: rawdawg_audio_engine::RecordedEvent| match r.event.kind {
+            EventKind::Control { value, .. } => ((value * 255.0).round() as u8, r.clock % 256),
+            other => panic!("{other:?}"),
+        };
+        let mut all: Vec<_> = std::iter::from_fn(|| handle.poll_recorded()).map(of).collect();
+        all.sort_by_key(|&(number, _)| number);
+        all.into_iter().map(|(_, offset)| offset as u64).collect::<Vec<_>>()
+    };
+    let block = 4 * 256;
+    // one on another MIDI channel stays at its frame
+    assert_eq!(played(&[&[(2, 0, 1), (2, 0, 2), (2, 0, 3), (1, 0, block + 1), (0, 1, block + 1)]]), [0, 1, 2, 3, 1]);
+    // one asked for between two that were moved, whichever of them came in first, follows the one
+    // before it and not the one after it
+    assert_eq!(played(&[&[(2, 0, block + 9), (2, 0, block + 9), (2, 0, block + 9), (1, 0, block + 5), (1, 0, block + 5), (0, 0, block + 10)]]), [9, 10, 11, 5, 6, 12]);
+    assert_eq!(played(&[&[(2, 0, 1), (2, 0, 2), (2, 0, 3), (1, 0, block + 5), (1, 0, block + 5), (0, 0, block + 2)]]), [0, 1, 2, 5, 6, 3]);
+    // nothing of one block, however much was moved there, moves what is in the next
+    let mut many: Vec<(u16, u8, u64)> = (0..100).map(|i| (3, 0, i)).collect();
+    many.extend((0..90).map(|i| (1 + (i % 2) as u16, 0, block + i)));
+    assert_eq!(played(&[&many, &[(0, 0, block + 256 + 120)]]).last(), Some(&120));
+}
+
+#[test]
+fn what_a_device_sends_after_a_controller_that_was_put_off_does_not_overtake_it() {
+    use rawdawg_types::events::EventKind;
+    // the pedal of device 0 goes down after a block full of late controllers, and its key comes up
+    // after that: the note is held
+    let key = EventSource::MidiDevice(0);
+    let block = 4 * 256;
+    for late in [255, 300] {
+        for pedal in [true, false] {
+            let (mut engine, handle, mut live, ch) = live_rig(256);
+            assert!(live.send_event(ch, TimedEvent::note_on(0, key, 0, 1, 60, 0.9), 0));
+            render_peak(&mut engine, 256, 4);
+            let control = |device, value| TimedEvent::new(0, EventSource::MidiDevice(device), 0, EventKind::Control { cc: 64, value });
+            for i in 0..late {
+                assert!(live.send_event(ch, control(1, 0.0), i));
+            }
+            assert!(live.send_event(ch, control(1, 0.0), block + 1));
+            if pedal {
+                assert!(live.send_event(ch, control(0, 1.0), block + 2));
+            }
+            assert!(live.send_event(ch, TimedEvent::note_off(0, key, 0, 1, 60), block + 3));
+            render_peak(&mut engine, 256, 1000);
+            assert_eq!(handle.status.dropped_events.get(), 0);
+            assert_eq!(render_peak(&mut engine, 256, 5) > 0.01, pedal, "{late} late ones, pedal {pedal}");
+        }
+    }
 }
 
 #[test]

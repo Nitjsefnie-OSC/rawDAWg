@@ -224,7 +224,8 @@ finding can be judged against it.
   pedal-up away from another (review 6569786971). Every message gets a number under the route's lock and
   keeps it through the UI, so messages of two devices that come back in another order still count in the
   order they were played; and controllers that reach the engine late keep the order they came in there
-  (review 6571584108).
+  (review 6571584108), as do those in time after one that was moved or put off to the next block
+  (review 6572903117).
 - *Ending a device releases its notes*, in rawDAWg's instruments and in hosted plugins.
   Disabling and unplugging queue a note-off for each note the device holds, on the MIDI
   channel it was played on, before the device's cancellation, so a plugin gets the same
