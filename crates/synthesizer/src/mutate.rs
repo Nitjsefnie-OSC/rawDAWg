@@ -22,8 +22,9 @@ use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping};
 ///
 /// 1: rawDAWg up to 0.4. 2: per-oscillator Transpose (ADR 0015): a new layer's fifth is a
 /// transposition instead of coarse tuning, and the four transposition parameters are among the
-/// parameters a mutation picks from.
-pub const ALGORITHM_VERSION: u32 = 2;
+/// parameters a mutation picks from. 3: Breed keeps the active parent's tuning and vibrato while
+/// Pitch is locked (issue #131), and its graph's node parameters in every locked category.
+pub const ALGORITHM_VERSION: u32 = 3;
 /// Bounded candidate attempts before falling back to a smaller mutation.
 pub const MAX_ATTEMPTS: u32 = 8;
 
@@ -308,10 +309,37 @@ pub fn evolve(parent: &Patch, base_seed: u64, generation: u32, index: u32, chaos
     mutate(parent, &MutationSpec { seed, chaos, locks: locks.clone(), audition })
 }
 
+/// Give layer `index`, copied from the other parent, the active parent's tuning wherever it is
+/// locked. What the active parent does not have there (its layer is of another kind, or missing)
+/// is in tune with the note.
+fn keep_locked_tuning(copied: &mut Layer, active: Option<&Layer>, index: usize, locks: &Locks) {
+    let i = index as u32;
+    let locked = |id: u32| DESCRIPTORS.iter().find(|d| d.id.0 == id).is_some_and(|d| locks.is_param_locked(d));
+    let layer = |offset| locked(params::LAYER_BASE + i * params::LAYER_STRIDE + offset);
+    let generator = |offset| locked(params::GEN_BASE + i * params::GEN_STRIDE + offset);
+    if layer(params::L_COARSE) {
+        copied.coarse_semitones = active.map_or(0, |l| l.coarse_semitones);
+    }
+    if layer(params::L_TRANSPOSE) {
+        copied.transpose_semitones = active.map_or(0, |l| l.transpose_semitones);
+    }
+    if layer(params::L_FINE) {
+        copied.fine_cents = active.map_or(0.0, |l| l.fine_cents);
+    }
+    // a layer is copied only where the active parent has none of its kind
+    match &mut copied.generator {
+        Generator::Fm(s) if generator(params::G_FM_RATIO1) => (s.operators[0].ratio, s.operators[0].detune_cents) = (1.0, 0.0),
+        Generator::Additive(s) if generator(params::G_ADD_STRETCH) => s.stretch = 0.0,
+        Generator::Granular { settings, .. } if generator(params::G_GRAIN_SPREAD) => settings.pitch_spread_semitones = 0.0,
+        _ => {}
+    }
+}
+
 /// Blend two parents. `a` is the active parent whose locks are honored and whose
 /// structure wins when the parents are incompatible.
 pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
     let mut rng = DeterministicRng::new(seed, 0xB4EED);
+    let pitch_locked = locks.is_category_locked(ParamCategory::Pitch);
     let mut child = a.clone();
     let mut synth_a = crate::synth::Synth::new(a.clone());
     let synth_b = crate::synth::Synth::new(b.clone());
@@ -322,7 +350,9 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
         let compatible = la.generator.kind_index() == lb.generator.kind_index();
         if !compatible {
             if rng.chance(0.5) && !locks.is_category_locked(ParamCategory::Topology) {
-                child.layers[i] = lb.clone();
+                let mut copied = lb.clone();
+                keep_locked_tuning(&mut copied, a.layers.get(i), i, locks);
+                child.layers[i] = copied;
             }
             continue;
         }
@@ -347,7 +377,9 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
     if !locks.is_category_locked(ParamCategory::Topology) && b.layers.len() > child.layers.len() && rng.chance(0.5) {
         for l in b.layers.iter().skip(child.layers.len()) {
             if child.layers.len() < MAX_LAYERS {
-                child.layers.push(l.clone());
+                let mut copied = l.clone();
+                keep_locked_tuning(&mut copied, None, child.layers.len(), locks);
+                child.layers.push(copied);
             }
         }
     }
@@ -356,8 +388,12 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
         let t = rng.unit_f32();
         let graphs = [&a.graph, &b.graph];
         crate::graph::morph_params(&graphs, &[1.0 - t, t], &mut child.graph);
+        crate::graph::keep_params(&mut child.graph, Some(&a.graph), &|c| locks.is_category_locked(c));
     } else if !locks.is_category_locked(ParamCategory::Topology) && rng.chance(0.5) {
         child.graph = b.graph.clone();
+        if pitch_locked {
+            crate::graph::keep_params(&mut child.graph, None, &|c| c == ParamCategory::Pitch);
+        }
     }
     // continuous parameters: lerp with a random t per parameter; discrete: pick a parent
     let _ = synth_a.set_patch(child.clone());
@@ -382,9 +418,18 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
         synth_a.set_param(d.id, v);
     }
     let mut out = synth_a.patch().clone();
+    // vibrato is part of the pitch: while it is locked, the routes to Pitch are the active
+    // parent's, and the parameters above may neither change one nor point another there
+    if pitch_locked {
+        for (r, own) in out.mod_routes.iter_mut().zip(&a.mod_routes) {
+            if r.target == ModTarget::Pitch || own.target == ModTarget::Pitch {
+                *r = *own;
+            }
+        }
+    }
     // modulation routes: union up to the limit
     if !locks.is_category_locked(ParamCategory::Modulation) {
-        for r in &b.mod_routes {
+        for r in b.mod_routes.iter().filter(|r| !(pitch_locked && r.target == ModTarget::Pitch)) {
             if out.mod_routes.len() < MAX_MOD_ROUTES && !out.mod_routes.iter().any(|x| x.source == r.source && x.target == r.target) && rng.chance(0.5) {
                 out.mod_routes.push(*r);
             }
@@ -423,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn new_sounds_carry_version_2_and_existing_sounds_keep_theirs() {
+    fn new_sounds_carry_the_current_version_and_existing_sounds_keep_theirs() {
         let old = sound_made_by_version_1();
         // the sound keeps its version through saving, loading and editing
         let back = Patch::from_json(&old.to_json()).unwrap();
@@ -437,11 +482,11 @@ mod tests {
         for seed in 0..20u64 {
             for locks in [Locks::default(), unlocked.clone()] {
                 let child = mutate_once(&old, seed, 60.0, &locks);
-                assert_eq!((child.mutation.algorithm_version, child.mutation.seed), (2, seed));
-                assert_eq!(breed(&old, &child, seed, &locks).mutation.algorithm_version, 2);
+                assert_eq!((child.mutation.algorithm_version, child.mutation.seed), (3, seed));
+                assert_eq!(breed(&old, &child, seed, &locks).mutation.algorithm_version, 3);
             }
             let r = evolve(&old, 9, 1, seed as u32, 80.0, &Locks::default(), None);
-            assert_eq!(r.patch.mutation.algorithm_version, 2, "evolve {seed}");
+            assert_eq!(r.patch.mutation.algorithm_version, 3, "evolve {seed}");
         }
         // chaos 0 changes nothing, so the sound stays what it was
         assert_eq!(mutate(&old, &spec(5, 0.0)).patch.mutation.algorithm_version, 1);
@@ -494,7 +539,7 @@ mod tests {
         let hash = all.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         assert_eq!(
             (ALGORITHM_VERSION, hash),
-            (2, 0x5214_5c58_cdb0_82ad),
+            (3, 0xfbdd_6e0f_0c3d_c535),
             "the same seeds now give other sounds: bump ALGORITHM_VERSION, say what changed in its comment, and pin the new hash"
         );
     }
@@ -641,6 +686,140 @@ mod tests {
         locks.set_param(params::FILTER_CUTOFF, true);
         let locked = breed(&a, &b, 2, &locks);
         assert_eq!(locked.filter.cutoff_hz, a.filter.cutoff_hz);
+    }
+
+    /// A parent with everything Breed can bring another tuning in with: an oscillator of another
+    /// kind, more oscillators, vibrato, and a graph with a tuned oscillator.
+    fn detuned_parent(kind: usize) -> Patch {
+        let mut b = Patch::default();
+        let mut l = Layer::with_generator(Generator::default_of_kind(kind));
+        (l.coarse_semitones, l.transpose_semitones, l.fine_cents) = (-12, 5, 33.0);
+        match &mut l.generator {
+            Generator::Fm(s) => (s.operators[0].ratio, s.operators[0].detune_cents) = (1.5, 40.0),
+            Generator::Additive(s) => (s.stretch, s.detuned) = (0.03, true),
+            Generator::Granular { settings, .. } => settings.pitch_spread_semitones = 9.0,
+            _ => {}
+        }
+        b.layers = vec![l.clone(), l];
+        b.mod_routes = vec![
+            ModRoute { source: ModSource::Velocity, target: ModTarget::Cutoff, depth: 0.5, enabled: true },
+            ModRoute { source: ModSource::Lfo1, target: ModTarget::Pitch, depth: 0.7, enabled: true },
+        ];
+        b.graph = graph_with_oscillator(7.0);
+        b
+    }
+
+    fn graph_with_oscillator(semitones: f32) -> crate::graph::Graph {
+        use crate::graph::{Graph, Node, NodeKind, Scope, SubGraph};
+        let mut g = Graph { voice: SubGraph::passthrough(Scope::Voice), ..Graph::default() };
+        let mut osc = Node::new(g.voice.next_id(), NodeKind::Osc, 0.0, 0.0);
+        (osc.params[1], osc.params[2]) = (semitones, semitones);
+        g.voice.nodes.push(osc);
+        g
+    }
+
+    /// Every pitch of a sound that the Pitch lock covers.
+    fn tuning_of(p: &Patch) -> Vec<(i32, i32, f32, f32, f32)> {
+        let of = |l: &Layer| match &l.generator {
+            Generator::Fm(s) => (s.operators[0].ratio, s.operators[0].detune_cents),
+            Generator::Additive(s) => (1.0, s.stretch),
+            Generator::Granular { settings, .. } => (1.0, settings.pitch_spread_semitones),
+            _ => (1.0, 0.0),
+        };
+        p.layers.iter().map(|l| (l.coarse_semitones, l.transpose_semitones, l.fine_cents, of(l).0, of(l).1)).collect()
+    }
+
+    fn vibrato(p: &Patch) -> Vec<ModRoute> {
+        p.mod_routes.iter().filter(|r| r.target == ModTarget::Pitch).copied().collect()
+    }
+
+    fn graph_tuning(p: &Patch) -> Vec<(f32, f32)> {
+        p.graph.voice.nodes.iter().filter(|n| n.kind == crate::graph::NodeKind::Osc).map(|n| (n.param(1), n.param(2))).collect()
+    }
+
+    #[test]
+    fn breeding_with_pitch_locked_keeps_the_active_parents_tuning_and_vibrato() {
+        let mut plain = Patch::default();
+        plain.layers[0].fine_cents = 4.0;
+        plain.layers[0].coarse_semitones = 12;
+        let mut wobbly = plain.clone();
+        wobbly.mod_routes = vec![
+            ModRoute { source: ModSource::ModWheel, target: ModTarget::Pitch, depth: 0.1, enabled: true },
+            ModRoute { source: ModSource::Lfo2, target: ModTarget::Cutoff, depth: 0.2, enabled: true },
+        ];
+        wobbly.graph = graph_with_oscillator(-5.0);
+        let (mut swapped, mut added, mut inherited) = (0, 0, 0);
+        for a in [&plain, &wobbly] {
+            for kind in 0..6 {
+                let b = detuned_parent(kind);
+                for seed in 0..100u64 {
+                    let child = breed(a, &b, seed, &Locks::default());
+                    let at = format!("kind {kind}, seed {seed}");
+                    assert!(child.validate().is_ok(), "{at}: {:?}", child.validate());
+                    let t = tuning_of(&child);
+                    assert_eq!(t[0], (12, 0, 4.0, 1.0, 0.0), "{at}: the first oscillator");
+                    assert!(t[1..].iter().all(|x| *x == (0, 0, 0.0, 1.0, 0.0)), "{at}: an added oscillator plays the note: {t:?}");
+                    assert_eq!(vibrato(&child), vibrato(a), "{at}: vibrato");
+                    let own = if a.graph.is_empty() { (0.0, 0.0) } else { (-5.0, -5.0) };
+                    assert!(graph_tuning(&child).iter().all(|x| *x == own), "{at}: graph {:?}", graph_tuning(&child));
+                    swapped += usize::from(child.layers[0].generator.kind_index() != a.layers[0].generator.kind_index());
+                    added += child.layers.len() - 1;
+                    inherited += usize::from(a.graph.is_empty() && !child.graph.is_empty());
+                }
+            }
+        }
+        assert!(swapped > 200 && added > 200 && inherited > 100, "the other parent's structure still comes in: {swapped} {added} {inherited}");
+    }
+
+    #[test]
+    fn breeding_keeps_the_active_graphs_parameters_in_every_locked_category() {
+        use crate::graph::{Node, NodeKind};
+        let with_nodes = |cutoff: f32, drive: f32| {
+            let mut p = Patch { graph: graph_with_oscillator(0.0), ..Patch::default() };
+            let mut filter = Node::new(p.graph.voice.next_id(), NodeKind::Filter, 0.0, 0.0);
+            filter.params[1] = cutoff;
+            p.graph.voice.nodes.push(filter);
+            let mut shaper = Node::new(p.graph.voice.next_id(), NodeKind::Shaper, 0.0, 0.0);
+            shaper.params[1] = drive;
+            p.graph.voice.nodes.push(shaper);
+            p
+        };
+        let (a, b) = (with_nodes(500.0, 2.0), with_nodes(5_000.0, 20.0));
+        let mut locks = Locks::default();
+        locks.set_category(ParamCategory::Filter, true);
+        let mut blended = 0;
+        for seed in 0..40u64 {
+            let child = breed(&a, &b, seed, &locks);
+            let value = |kind| child.graph.voice.nodes.iter().find(|n| n.kind == kind).unwrap().param(1);
+            assert_eq!(value(NodeKind::Filter), 500.0, "seed {seed}: the filter is locked");
+            blended += usize::from(value(NodeKind::Shaper) > 2.5);
+        }
+        assert!(blended > 20, "the rest is still blended: {blended}");
+
+        // a node that stores fewer values than its kind has keeps the defaults of the others
+        let mut g = a.graph.clone();
+        let osc = g.voice.nodes.iter_mut().find(|n| n.kind == NodeKind::Osc).unwrap();
+        osc.params.clear();
+        let whole = Node::new(osc.id, NodeKind::Osc, 0.0, 0.0);
+        crate::graph::keep_params(&mut g, None, &|c| c == ParamCategory::Pitch);
+        assert_eq!(g.voice.nodes.iter().find(|n| n.kind == NodeKind::Osc).unwrap().params, whole.params);
+    }
+
+    #[test]
+    fn breeding_with_pitch_unlocked_still_mixes_the_tunings() {
+        let mut free = Locks::default();
+        free.set_category(ParamCategory::Pitch, false);
+        let (a, b) = (Patch::default(), detuned_parent(2));
+        let children: Vec<Patch> = (0..100u64).map(|seed| breed(&a, &b, seed, &free)).collect();
+        let count = |f: &dyn Fn(&Patch) -> bool| children.iter().filter(|c| f(c)).count();
+        assert!(count(&|c| c.layers[0].coarse_semitones == -12) > 20);
+        assert!(count(&|c| vibrato(c).iter().any(|r| r.depth == 0.7)) > 20);
+        assert!(count(&|c| graph_tuning(c) == [(7.0, 7.0)]) > 20);
+        // a single locked parameter holds as well
+        free.set_param(params::LAYER_BASE + params::L_COARSE, true);
+        for seed in 0..100u64 {
+            assert_eq!(breed(&a, &b, seed, &free).layers[0].coarse_semitones, 0, "seed {seed}");
+        }
     }
 
     #[test]
