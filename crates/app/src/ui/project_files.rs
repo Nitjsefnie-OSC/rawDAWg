@@ -376,7 +376,7 @@ impl App {
     pub(crate) fn is_never_saved(&self) -> bool {
         match &self.project_path {
             None => true,
-            Some(p) => self.unsaved_root.as_ref().is_some_and(|r| p.starts_with(r)),
+            Some(p) => Self::is_working_folder(self.unsaved_root.as_deref(), p),
         }
     }
 
@@ -406,24 +406,42 @@ impl App {
         (self.is_never_saved() && !self.holds(dir)).then(|| format!("Another rawDAWg window has the folder of this project ({}); use File › Save As… first", dir.display()))
     }
 
+    /// Whether `dir` ([`Self::project_dir`]) is the folder of a never-saved project: one of the per-user
+    /// area `root`. Everything that treats the two kinds apart asks this: the lock, what may be written
+    /// and offered, and what is deleted at the end.
+    fn is_working_folder(root: Option<&Path>, dir: &Path) -> bool {
+        root.is_some_and(|root| dir.parent() == Some(root))
+    }
+
+    /// The folders of never-saved projects in the area `root`. (A link in there to another folder is none.)
+    fn working_folders(root: &Path) -> impl Iterator<Item = PathBuf> {
+        let folders = std::fs::read_dir(root).into_iter().flatten().flatten();
+        folders.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path())
+    }
+
     /// The folder of the project at `path` (the folder, its `project.json` or marker), by the one name
-    /// everything goes by from here: a never-saved project's folder is told by its identity and has
-    /// its name in the per-user area, whichever path led to it (a link, a mount). By another one it
-    /// was taken for a saved project, and another window recorded into it (review 6574113004).
+    /// everything goes by from here. The path does not say what kind of project it is, the folder does:
+    /// - a never-saved project's folder has its name in the per-user area, whichever path led to it (a
+    ///   link, a mount). By another one it was taken for a saved project, and another window recorded
+    ///   into it (review 6574113004);
+    /// - a saved project's has none in there. By a link in the area it was taken for a never-saved one,
+    ///   and leaving it deleted a recovered recording (review 6574531692).
     pub(crate) fn project_dir(unsaved_root: Option<&Path>, path: &Path) -> Result<PathBuf, PersistError> {
         let dir = crate::prefs::absolute(&rawdawg_project::persist::resolve_project_dir(path)?);
-        let working = unsaved_root.zip(FolderId::at(&dir)).and_then(|(root, id)| {
-            // (a link in there to another folder is no working folder)
-            let folders = std::fs::read_dir(root).ok()?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
-            folders.map(|e| e.path()).find(|folder| FolderId::at(folder).as_ref() == Some(&id))
-        });
-        Ok(working.unwrap_or(dir))
+        let working = unsaved_root.zip(FolderId::at(&dir)).and_then(|(root, id)| Self::working_folders(root).find(|folder| FolderId::at(folder).as_ref() == Some(&id)));
+        if let Some(working) = working {
+            return Ok(working);
+        }
+        if Self::is_working_folder(unsaved_root, &dir) && dir.is_symlink() {
+            return std::fs::canonicalize(&dir).map_err(|source| PersistError::Io { path: dir, source });
+        }
+        Ok(dir)
     }
 
     /// Take the lock of the project in `dir` ([`Self::project_dir`]). A folder in the per-user area is only taken when it is
     /// still there, and in one step ([`ProjectLock::acquire_left`]).
     pub(crate) fn lock_project(unsaved_root: Option<&Path>, dir: &Path, force: bool) -> Result<ProjectLock, LockError> {
-        if unsaved_root.is_some_and(|root| dir.parent() == Some(root)) { ProjectLock::acquire_left(dir, force) } else { ProjectLock::acquire(dir, force) }
+        if Self::is_working_folder(unsaved_root, dir) { ProjectLock::acquire_left(dir, force) } else { ProjectLock::acquire(dir, force) }
     }
 
     /// This session is done with a never-saved project and lets go of its folder: the files of its
@@ -526,9 +544,8 @@ impl App {
         let own = self.unsaved_dir();
         let mut found = Vec::new();
         self.files.recovery_for_takes.clear();
-        for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-            let dir = e.path();
-            if !dir.is_dir() || Some(&dir) == own.as_ref() {
+        for dir in Self::working_folders(&root) {
+            if Some(&dir) == own.as_ref() {
                 continue;
             }
             // a clean exit removes the folder, or at least its lock; a running rawDAWg holds it

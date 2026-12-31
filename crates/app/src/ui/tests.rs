@@ -4040,20 +4040,76 @@ fn a_never_saved_project_is_let_go_and_deleted_in_one_step_for_every_other_windo
             assert!(!working.exists(), "{how}, by {by}: {}", b.app.status_line);
         }
     }
-    // a saved project is one by a link as well, also one that somebody put into the area
-    #[cfg(unix)]
-    for in_area in [false, true] {
-        let unsaved = root.join(format!("saved-{in_area}"));
-        std::fs::create_dir_all(&unsaved).unwrap();
-        let mut h = Harness::with_recovery_dir(None, None, unsaved.clone());
-        if in_area {
-            linked_to(&other, &unsaved.join("Other.rawdawg"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_saved_project_stays_one_by_whichever_link_it_is_opened() {
+    // review of 2026-12-31 (6574531692): by a link in the per-user area it was taken for a never-saved
+    // one, and New deleted a recording that a crash had left in it and that was not saved yet
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-saved-by-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let other = root.join("Other.rawdawg");
+    rawdawg_project::save_project_dir(&other, &Harness::new(None).app.project).unwrap();
+    for by in ["path", "link", "link in the area", "link to a link in the area", "folder in a linked one"] {
+        for (n, how) in ["new", "open", "close", "save as"].into_iter().enumerate() {
+            let case = format!("{by}, {how}");
+            let (dir, wav, journal) = crash_after_a_take(&root.join(format!("{by}-{n}")), (false, false));
+            // (the one that crashed is not there any more)
+            let mut lock: rawdawg_project::lock::LockInfo = serde_json::from_slice(&std::fs::read(lock_file(&dir)).unwrap()).unwrap();
+            lock.pid = u32::MAX - 7;
+            std::fs::write(lock_file(&dir), serde_json::to_vec(&lock).unwrap()).unwrap();
+            let area = root.join(format!("area {by}-{n}"));
+            std::fs::create_dir_all(&area).unwrap();
+            let real = std::fs::canonicalize(&dir).unwrap();
+            // the path it is opened by, and the one the app has for it
+            let (path, goes_by) = match by {
+                "path" => (dir.clone(), dir.clone()),
+                "link" => {
+                    let link = linked_to(&dir, &root.join(format!("link {n}")));
+                    (link.clone(), link)
+                }
+                "link in the area" => (linked_to(&dir, &area.join("C.rawdawg")), real),
+                "link to a link in the area" => {
+                    let link = linked_to(&linked_to(&dir, &area.join("C.rawdawg")), &root.join(format!("link to link {n}")));
+                    (link.clone(), link)
+                }
+                _ => {
+                    let inside = linked_to(dir.parent().unwrap(), &area.join("songs")).join("C.rawdawg");
+                    (inside.clone(), inside)
+                }
+            };
+            let mut h = Harness::with_recovery_dir(None, None, area.clone());
+            assert!(h.app.files.recovery.is_empty(), "{case}: not offered as a never-saved one");
+            let at_start = super::open_at_start(&path, Some(&area), &|| {});
+            assert_eq!(at_start.dir.as_ref(), Some(&goes_by), "{case}");
+            drop(at_start);
+            assert!(h.app.open_project_checked(path), "{case}: {}", h.app.status_line);
+            assert!(!h.app.is_never_saved() && h.app.project_path.as_ref() == Some(&goes_by), "{case}: {:?}", h.app.project_path);
+            assert_eq!(h.app.project.clips.len(), 1, "{case}: {}", h.app.status_line);
+            let vocals = h.app.project.tracks[0].id;
+            let (new_wav, _) = record_audio(&mut h, vocals);
+            assert!(new_wav.exists() && std::fs::canonicalize(&new_wav).unwrap().starts_with(std::fs::canonicalize(&dir).unwrap()));
+            match how {
+                "new" => h.app.new_project(),
+                "open" => assert!(h.app.open_project_checked(other.clone())),
+                "save as" => {
+                    let copy = root.join(format!("Copy {by}.rawdawg"));
+                    h.app.start_save(copy.clone(), None);
+                    h.settle_workers();
+                    assert_eq!(h.app.project_path, Some(copy), "{case}: {}", h.app.status_line);
+                }
+                _ => {
+                    h.app.history.mark_saved();
+                    eframe::App::on_exit(&mut h.app);
+                }
+            }
+            drop(h);
+            assert!(dir.join("project.json").is_file() && !locked(&dir), "{case}: there, and let go");
+            // (Save As has it in the copy: its files go there too)
+            assert_eq!((wav.exists(), journal.exists()), (how != "save as", how != "save as"), "{case}: the recording the crash left");
         }
-        let path = if in_area { other.clone() } else { linked_to(&other, &root.join("Saved.rawdawg")) };
-        assert!(h.app.open_project_checked(path.clone()));
-        assert!(!h.app.is_never_saved() && h.app.project_path.as_ref() == Some(&path) && h.app.working_dir() == Some(path));
-        h.app.new_project();
-        assert!(other.join("project.json").is_file());
     }
     let _ = std::fs::remove_dir_all(&root);
 }
