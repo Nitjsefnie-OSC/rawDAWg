@@ -387,7 +387,7 @@ struct Destination {
     /// The file that is written, by the real path of its folder. It may not be there: also one that a
     /// link names, which another export may just have set aside.
     file: PathBuf,
-    /// The folders of the links on the way to it.
+    /// The links on the way to it, by the real paths of their folders.
     links: Vec<PathBuf>,
 }
 
@@ -404,11 +404,27 @@ impl Destination {
             // (one that has just been replaced is looked at again)
             let Ok(to) = std::fs::read_link(&file) else { continue };
             let folder = folder_of(&file);
+            links.push(as_listed(&folder, &file));
             file = in_real_folder(folder.join(to));
-            links.push(folder);
         }
         Err(not_written(path, &"the link there leads to no file"))
     }
+
+    /// Whether `old`, a file there now, is a link on the way to the file that is written.
+    fn goes_through(&self, old: &Path) -> bool {
+        let old = old.file_name().map_or_else(|| old.to_path_buf(), |name| folder_of(old).join(name));
+        self.links.contains(&old)
+    }
+}
+
+/// `file`, which is in `folder`, by the name the folder lists it with: that can differ in case on a file
+/// system that ignores it.
+fn as_listed(folder: &Path, file: &Path) -> PathBuf {
+    let Some(name) = file.file_name() else { return file.to_path_buf() };
+    let listed: Vec<_> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+    let lower = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
+    let other = if listed.iter().any(|n| n == name) { None } else { listed.iter().find(|n| lower(n) == lower(name)) };
+    folder.join(other.map_or(name, |n| n.as_os_str()))
 }
 
 /// Where a file is: its folder and its name there. Two paths to one file are equal, also where the
@@ -501,7 +517,10 @@ fn write_together(
         }
         let mut publication = Publication::default();
         let files = parts.iter().zip(outputs).zip(&destinations).map(|((part, (path, ..)), to)| (part.as_path(), *path, to.file.as_path()));
-        match publication.publish(files, superseded) {
+        // a link that is written through is no leftover: it stays, and the file it leads to is set aside
+        // (review 6574466776: the link was, and went with the leftovers)
+        let leftovers: Vec<PathBuf> = superseded.iter().filter(|old| !destinations.iter().any(|to| to.goes_through(old))).cloned().collect();
+        match publication.publish(files, &leftovers) {
             Ok(()) => Ok(publication.finish()),
             Err(e) => Err(publication.undo(e)),
         }
@@ -527,7 +546,7 @@ fn destinations_of(outputs: &[Output<'_>]) -> Result<Vec<Destination>, RenderErr
 /// The folders to hold while an export is published, each once: those in which files change, and those
 /// of the links that lead there. (An earlier file goes where it is.)
 fn folders_of(destinations: &[Destination], superseded: &[PathBuf]) -> Vec<PathBuf> {
-    let written = destinations.iter().flat_map(|to| to.links.iter().cloned().chain([folder_of(&to.file)]));
+    let written = destinations.iter().flat_map(|to| to.links.iter().chain([&to.file]).map(|file| folder_of(file)));
     let mut folders: Vec<PathBuf> = written.chain(superseded.iter().map(|old| folder_of(old))).collect();
     folders.sort();
     folders.dedup();
@@ -777,6 +796,18 @@ mod tests {
         let paths_only = |a: PathBuf, b: PathBuf| each_its_own_file([a.as_path(), b.as_path()].into_iter(), &|_| None).is_ok();
         assert!(!paths_only(there.join("a.wav"), there.join("a.wav")) && paths_only(there.join("a.wav"), other.join("a.wav")));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_file_goes_by_the_name_its_folder_lists() {
+        let dir = std::env::temp_dir().join(format!("rawdawg-listed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("01-Kick.wav"), b"").unwrap();
+        let listed = |name: &str| as_listed(&dir, &dir.join(name)).file_name().unwrap().to_string_lossy().into_owned();
+        // (asked for only when there is such a file: on a file system that ignores case)
+        assert_eq!([listed("01-Kick.wav"), listed("01-KICK.wav"), listed("02-Kick.wav")], ["01-Kick.wav", "01-Kick.wav", "02-Kick.wav"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Review of 2026-12-31 (6574113011): while an export had the file of a link set aside, the link led

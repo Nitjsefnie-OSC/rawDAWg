@@ -7152,6 +7152,78 @@ fn an_export_that_does_not_finish_leaves_the_earlier_files_as_they_were() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_stem_that_is_a_link_is_written_through_and_stays_when_it_is_exported_again() {
+    use rawdawg_audio_engine::offline::{ExportFormat, export_with_stems};
+    use std::os::unix::fs::symlink;
+    // review of 2026-12-31 (6574466776): the app names every stem that is there as one of the earlier
+    // export; a link among them was set aside, written through all the same, and deleted
+    let root = std::env::temp_dir().join(format!("rawdawg-export-linked-stems-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (dir, disk, mix) = (root.join("mix-stems"), root.join("disk"), root.join("mix.wav"));
+    [&dir, &disk].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
+    let mut p = project_with_notes(&[(0, 960, 69)]);
+    while p.mixer.channels.len() < 4 {
+        let mut more = p.mixer.channels.last().unwrap().clone();
+        (more.id, more.name) = (rawdawg_types::MixerChannelId::new(), format!("More {}", p.mixer.channels.len()));
+        p.mixer.channels.push(more);
+    }
+    let opts = OfflineOptions { tail_seconds: 0.1, ..Default::default() };
+    let format = ExportFormat::Wav(WavFormat::Pcm16);
+    let (files, _) = export_with_stems(&p, &opts, format, &mix, &dir, &[], &mut |_| true).unwrap();
+    // one leads to another disk by another stem that is a link too, one there by a link in that folder,
+    // and one to a stem that is left over
+    let relink = |stem: &std::path::Path, to: &std::path::Path| {
+        std::fs::remove_file(stem).unwrap();
+        symlink(to, stem).unwrap();
+    };
+    for f in ["one.wav", "two.wav", "theirs.wav"] {
+        std::fs::write(disk.join(f), b"earlier").unwrap();
+    }
+    symlink(disk.join("one.wav"), dir.join("66-Way.wav")).unwrap();
+    relink(&files[0].path, "66-Way.wav".as_ref());
+    symlink("two.wav", disk.join("to two.wav")).unwrap();
+    relink(&files[1].path, "../disk/to two.wav".as_ref());
+    std::fs::write(dir.join("77-Gone.wav"), b"earlier").unwrap();
+    relink(&files[2].path, "77-Gone.wav".as_ref());
+    // a stem that is left over goes; of one that is a link, the link
+    std::fs::write(dir.join("88-Gone.wav"), b"earlier").unwrap();
+    symlink(disk.join("theirs.wav"), dir.join("99-Gone.wav")).unwrap();
+    let listing = || {
+        let all = [&root, &dir, &disk].into_iter().flat_map(|d| std::fs::read_dir(d).unwrap()).map(|e| e.unwrap().path());
+        all.filter(|p| !p.is_dir()).map(|p| (p.clone(), std::fs::read_link(&p).ok(), std::fs::read(&p).unwrap())).collect::<std::collections::BTreeSet<_>>()
+    };
+    let old: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    // one that fails at the last stem gives everything back
+    let last = files.last().unwrap().path.clone();
+    let was = std::fs::read(&last).unwrap();
+    std::fs::remove_file(&last).unwrap();
+    std::fs::create_dir(&last).unwrap();
+    let before = listing();
+    assert!(export_with_stems(&p, &opts, format, &mix, &dir, &old, &mut |_| true).is_err());
+    assert!(listing() == before, "{:?}", listing().iter().map(|(p, ..)| p).collect::<Vec<_>>());
+    std::fs::remove_dir(&last).unwrap();
+    std::fs::write(&last, was).unwrap();
+    // one that goes through, twice
+    let by_a_link: Vec<_> = old.iter().map(|stem| root.join("stems by a link").join(stem.file_name().unwrap())).collect();
+    symlink(&dir, root.join("stems by a link")).unwrap();
+    for old in [&old, &by_a_link] {
+        let (_, stats) = export_with_stems(&p, &opts, format, &mix, &dir, old, &mut |_| true).unwrap();
+        assert!(stats.still_there.is_empty());
+        for f in &files {
+            assert!(std::fs::read(&f.path).unwrap().starts_with(b"RIFF"), "{}", f.path.display());
+        }
+        assert!(files[..3].iter().all(|f| f.path.is_symlink()) && !last.is_symlink(), "the links stay");
+        assert!(["one.wav", "two.wav"].iter().all(|f| std::fs::read(disk.join(f)).unwrap().starts_with(b"RIFF")));
+        assert_eq!(std::fs::read(disk.join("theirs.wav")).unwrap(), b"earlier");
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        names.sort();
+        assert_eq!(names, files.iter().map(|f| f.path.clone()).chain(["66-Way.wav", "77-Gone.wav"].map(|f| dir.join(f))).collect::<Vec<_>>());
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn the_playhead_says_whether_the_transport_looped_or_was_moved() {
     let limits = EngineLimits::DEFAULT;

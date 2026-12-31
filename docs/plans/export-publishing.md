@@ -16,7 +16,8 @@ formats, MIDI export, and `render_project_to_wav`, the bare renderer that `xtask
    come back when a step fails.
 2. Where each file goes is worked out once (`Destination`): a link is followed to the file it names,
    whether that is there or not, as another export may just have it set aside (review 6574113011). The
-   file is written there, put back there, and the link stays. A link into a folder that is not there, or
+   file is written there, put back there, and the link stays. So an earlier stem that is a link on the way
+   to a new one is no leftover to set aside (review 6574466776). A link into a folder that is not there, or
    in a circle, is an error, and nothing is changed.
    For that last step it holds every folder in which a file changes, and those of the links that
    lead there (`publish_lock::HeldFolders`), from the check of the destinations to the end of the commit or the rollback. Another export that
@@ -77,6 +78,7 @@ the user's with the name of the Windows lock.
 |---|---|
 | `two_exports_to_the_same_files_leave_the_whole_of_one_of_them` | two exports in one process, the first held at its last step: it goes through, or gives up; a third is cancelled while it waits, and one to another folder is not held up |
 | `offline.rs`: `an_export_to_a_link_waits_for_the_one_that_has_its_file_set_aside` | two exports to one file by its path, a link and a link to that link (relative), each pair, the first stopped once it has the earlier file set aside, then through or undone; a link whose file is gone, two of those; a circle; a folder that is not there |
+| `a_stem_that_is_a_link_is_written_through_and_stays_when_it_is_exported_again` | the stems of the first export as earlier files of the next: a link to another disk, by another of the stems that is a link too, by a link elsewhere, and to a stem that is left over; the folder by a second path; undone at the last stem, then through twice; leftovers go, of a link the link only |
 | `a_render_waits_while_another_process_puts_its_files_in_the_same_folders` | the same with the program as the second process |
 | `a_folder_is_held_by_one_at_a_time_and_nothing_is_left_in_it` | all folders or none; one folder under two names |
 | `an_export_whose_files_would_be_one_is_refused_before_it_starts`, `offline.rs`: `two_paths_to_one_folder_that_no_link_explains_are_one_folder` | the mix named like a stem: in a folder that is there or not, by case, `..`, a link to the folder or the file; a second path without a link (simulated) |
@@ -91,6 +93,9 @@ runs on Linux, all caught.
 For review 6572903255 (one folder through a mount), 9 mutations, all caught.
 
 For review 6574113011 (a link whose file is set aside), 9 mutations, all caught.
+
+For reviews 6574466776 and 6574531689 (a stem that is a link, exported again), 9 mutations, all caught, two of them
+only after cases were added (a link by another stem, the folder by a second path).
 
 Not run: exports to a network folder; the Windows lock outside CI. HL-14 passes on the development machine; it is
 `BLOCKED` in CI, where Ubuntu 24.04 lets no ordinary user mount a folder.
