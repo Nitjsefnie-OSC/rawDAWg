@@ -9,6 +9,7 @@
 //! are each one step for every other window: they happen under one OS file lock ([`WORKING_GUARD`]).
 //! So nobody can take a folder that is being deleted, and of two that want one, one gets it.
 
+use crate::place::{Born, FolderId};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,8 +20,10 @@ pub const STALE_AFTER: Duration = Duration::from_secs(6 * 3600);
 /// hands or is deleted. It is empty and stays.
 pub const WORKING_GUARD: &str = "folders.lock";
 /// The file in a never-saved project's folder that says rawDAWg made it for one: it holds the folder's
-/// name. Only a folder with it is ever deleted ([`ProjectLock::end_working`]). That a folder lies in the
-/// per-user area is no proof: a saved project can be mounted there (review 6577347864).
+/// name and what tells that folder from any other ([`mark_for`]). Only the folder it was written for is ever
+/// deleted ([`ProjectLock::end_working`]). That a folder lies in the per-user area is no proof: a saved
+/// project can be mounted there (review 6577347864), and so can a backup, which has a copy of the file
+/// (review 6578706738).
 pub const WORKING_MARK: &str = "never-saved";
 /// How long another window may hold [`WORKING_GUARD`] (it deletes a folder) before we give up.
 const GUARD_WAIT: Duration = Duration::from_secs(5);
@@ -64,9 +67,33 @@ pub enum Ended {
     NotOurs,
 }
 
-/// Whether rawDAWg made the folder `dir` for a never-saved project ([`WORKING_MARK`]).
+/// What [`WORKING_MARK`] holds in the folder `born`, called `name`.
+fn mark_for(name: &std::ffi::OsStr, born: &Born) -> String {
+    format!("{}\n{} {}\n", name.to_string_lossy(), born.index, born.made_ns)
+}
+
+/// Whether `mark` was written for the folder `born`, called `name`, in an area on the file system
+/// `area_volume`. A folder that is made there is on the same one: another one's is mounted, and may be a
+/// snapshot, in which a folder has the number and the time of the one it shows.
+fn marks(mark: &[u8], name: &std::ffi::OsStr, born: &Born, area_volume: u64) -> bool {
+    born.volume == area_volume && mark == mark_for(name, born).as_bytes()
+}
+
+/// Whether the folder `dir` is one that rawDAWg made there for a never-saved project ([`WORKING_MARK`]).
+/// Not where the file system does not tell when a folder was made.
 pub fn is_made_working(dir: &Path) -> bool {
-    std::fs::read(dir.join(WORKING_MARK)).is_ok_and(|name| dir.file_name().is_some_and(|n| n.to_string_lossy().as_bytes() == name))
+    let (Ok(mark), Some(name), Some(area)) = (std::fs::read(dir.join(WORKING_MARK)), dir.file_name(), dir.parent()) else { return false };
+    let (Some(born), Some(area)) = (Born::of(dir), FolderId::at(area)) else { return false };
+    marks(&mark, name, &born, area.volume())
+}
+
+/// Mark the folder `dir`, which was just made for a never-saved project. (Where the file system does not
+/// tell enough of it there is no mark, and the folder stays when the project is done.)
+fn mark_working(dir: &Path) -> std::io::Result<()> {
+    match (dir.file_name(), Born::of(dir)) {
+        (Some(name), Some(born)) => std::fs::write(dir.join(WORKING_MARK), mark_for(name, &born)),
+        _ => Ok(()),
+    }
 }
 
 /// The guard of the never-saved projects' folders, held until dropped. `None` where the file system
@@ -254,10 +281,7 @@ impl ProjectLock {
         }
         let _guard = WorkingGuard::hold(dir, GUARD_WAIT)?;
         match std::fs::create_dir(dir) {
-            Ok(()) => {
-                let name = dir.file_name().unwrap_or_default().to_string_lossy();
-                std::fs::write(dir.join(WORKING_MARK), name.as_bytes()).map_err(|e| LockError::Io(e.to_string()))?;
-            }
+            Ok(()) => mark_working(dir).map_err(|e| LockError::Io(e.to_string()))?,
             // (one that was there already is not marked: it need not be ours)
             Err(_) if dir.is_dir() => {}
             Err(e) => return Err(LockError::Io(e.to_string())),
@@ -494,7 +518,7 @@ mod tests {
         let dir = area.join(name);
         std::fs::create_dir_all(dir.join("recovery/takes")).unwrap();
         std::fs::write(dir.join(crate::persist::PROJECT_FILE), "{}").unwrap();
-        std::fs::write(dir.join(WORKING_MARK), dir.file_name().unwrap().to_str().unwrap()).unwrap();
+        mark_working(&dir).unwrap();
         for i in 0..20 {
             std::fs::write(dir.join(format!("recovery/takes/{i}.wav")), "sound").unwrap();
         }
@@ -571,6 +595,21 @@ mod tests {
     }
 
     #[test]
+    fn the_mark_is_for_the_one_folder_it_was_written_for() {
+        let (name, born) = (std::ffi::OsStr::new("A.rawdawg"), Born { volume: 1, index: 2, made_ns: 3 });
+        let mark = mark_for(name, &born);
+        assert!(marks(mark.as_bytes(), name, &born, 1));
+        // another name; a copy; a later folder that got the number of a deleted one; and one in a snapshot of
+        // the file system, which is the same but for where it is
+        assert!(!marks(mark.as_bytes(), std::ffi::OsStr::new("B.rawdawg"), &born, 1));
+        assert!(!marks(mark.as_bytes(), name, &Born { index: 4, ..born.clone() }, 1));
+        assert!(!marks(mark.as_bytes(), name, &Born { made_ns: 4, ..born.clone() }, 1));
+        assert!(!marks(mark.as_bytes(), name, &Born { volume: 5, ..born.clone() }, 1));
+        // (the device number of all of it can change with a restart)
+        assert!(marks(mark.as_bytes(), name, &Born { volume: 5, ..born }, 5));
+    }
+
+    #[test]
     fn a_working_folder_is_ended_only_by_the_one_who_has_it() {
         let (mut windows, area, _) = two_windows();
         let dir = area.join("Mine.rawdawg");
@@ -596,17 +635,34 @@ mod tests {
         assert!(matches!(ProjectLock::acquire_left(&dir, true), Err(LockError::Gone(_))) && !dir.exists());
         // nor is a folder deleted that rawDAWg did not make here: without the mark, or with that of another
         // folder (it is a copy), also when a window took it for its own
-        for mark in [None, Some("Mine.rawdawg"), Some("")] {
+        for mark in [None, Some("Mine.rawdawg"), Some("Found.rawdawg"), Some("")] {
             let found = left_folder(&area, "Found.rawdawg".into(), None);
+            let own = std::fs::read_to_string(found.join(WORKING_MARK)).unwrap();
             std::fs::remove_file(found.join(WORKING_MARK)).unwrap();
             if let Some(mark) = mark {
-                std::fs::write(found.join(WORKING_MARK), mark).unwrap();
+                std::fs::write(found.join(WORKING_MARK), if mark == "Mine.rawdawg" { own.replace("Found", "Mine") } else { mark.into() }).unwrap();
             }
             for lock in [ProjectLock::acquire_left, ProjectLock::acquire_working] {
                 assert_eq!(lock(&found, false).unwrap().end_working(|_| false), Ended::NotMade, "{mark:?}");
                 assert!(ProjectLock::read(&found).is_none() && std::fs::read_dir(found.join("recovery/takes")).unwrap().count() == 20);
             }
             std::fs::remove_dir_all(found).unwrap();
+        }
+        // nor a copy of one that rawDAWg made, which has the file too, under the same name in its place
+        // (review of 2026-12-31, 6578706738)
+        let made = area.join("Copied.rawdawg");
+        drop(ProjectLock::acquire_working(&made, false).unwrap());
+        assert!(is_made_working(&made));
+        let backup = area.join("backup").join("Copied.rawdawg");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::copy(made.join(WORKING_MARK), backup.join(WORKING_MARK)).unwrap();
+        std::fs::write(backup.join(crate::persist::PROJECT_FILE), "{}").unwrap();
+        assert!(!is_made_working(&backup));
+        std::fs::remove_dir_all(&made).unwrap();
+        std::fs::rename(&backup, &made).unwrap();
+        for lock in [ProjectLock::acquire_left, ProjectLock::acquire_working] {
+            assert_eq!(lock(&made, false).unwrap().end_working(|_| false), Ended::NotMade);
+            assert!(made.join(crate::persist::PROJECT_FILE).is_file() && ProjectLock::read(&made).is_none());
         }
         // the folder of a project the user saved is never deleted this way
         let saved = left_folder(&area, "Song.rawdawg".into(), None);

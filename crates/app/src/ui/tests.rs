@@ -4122,23 +4122,38 @@ fn a_saved_project_shown_in_the_area_stays(root: &std::path::Path, show: &dyn Fn
     let _ = std::fs::remove_dir_all(root);
     let other = root.join("Other.rawdawg");
     rawdawg_project::save_project_dir(&other, &Harness::new(None).app.project).unwrap();
-    // (the second is called like the folder of a never-saved project)
-    for (name, named_alike) in [("Song.rawdawg".to_owned(), false), (format!("{}.rawdawg", rawdawg_types::ProjectId::new()), true)] {
+    // (the second is called like the folder of a never-saved project; the third is a backup of such a folder,
+    // which has the file by which rawDAWg knows the ones it made, review 6578706738)
+    let working_name = || format!("{}.rawdawg", rawdawg_types::ProjectId::new());
+    for (name, named_alike, is_backup) in [("Song.rawdawg".to_owned(), false, false), (working_name(), true, false), (working_name(), true, true)] {
         for how in ["new", "open", "close", "save as", "recover and new", "discard"] {
             for by_the_area in [false, true] {
-                let case = format!("{name}, {how}, by the area: {by_the_area}");
+                let case = format!("{name}, {how}, by the area: {by_the_area}, a backup: {is_backup}");
                 let offered = matches!(how, "recover and new" | "discard");
                 if offered && by_the_area {
                     continue;
                 }
-                let home = root.join(format!("{how} {named_alike} {by_the_area}"));
-                let (dir, wav, journal) = crash_after_a_take(&home, (false, offered));
+                let home = root.join(format!("{how} {named_alike} {by_the_area} {is_backup}"));
+                let (mut dir, mut wav, mut journal) = crash_after_a_take(&home, (false, offered));
                 let mut lock: rawdawg_project::lock::LockInfo = serde_json::from_slice(&std::fs::read(lock_file(&dir)).unwrap()).unwrap();
                 lock.pid = u32::MAX - 7;
                 std::fs::write(lock_file(&dir), serde_json::to_vec(&lock).unwrap()).unwrap();
                 let area = home.join("area");
                 std::fs::create_dir_all(&area).unwrap();
                 let shown = area.join(&name);
+                if is_backup {
+                    drop(rawdawg_project::lock::ProjectLock::acquire_working(&shown, false).unwrap());
+                    assert!(rawdawg_project::lock::is_made_working(&shown), "{case}");
+                    let backup = home.join("backup").join(&name);
+                    std::fs::create_dir(home.join("backup")).unwrap();
+                    std::fs::rename(&dir, &backup).unwrap();
+                    let in_backup = |file: &std::path::Path| backup.join(file.strip_prefix(&dir).unwrap());
+                    (wav, journal) = (in_backup(&wav), in_backup(&journal));
+                    dir = backup;
+                    let mark = rawdawg_project::lock::WORKING_MARK;
+                    std::fs::copy(shown.join(mark), dir.join(mark)).unwrap();
+                    std::fs::remove_dir_all(&shown).unwrap();
+                }
                 show(&dir, &shown);
                 assert!(shown.join("project.json").is_file() && !shown.is_symlink());
                 let kept = || tree(&dir).into_iter().filter(|(p, _)| !p.starts_with(dir.join("recovery"))).collect::<Vec<_>>();
