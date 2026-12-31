@@ -494,7 +494,7 @@ mod tests {
         for p in &all {
             let pitch = if p.name == "Kick Drum" { 36 } else { aud.pitch };
             let buf = render_patch(&p.patch, &AuditionSpec { pitch, ..aud }).unwrap();
-            assert!(buf.iter().all(|s| s.is_finite()), "{}", p.name);
+            assert!(buf.is_finite(), "{}", p.name);
             let f = SoundFeatures::of(&buf, aud.sample_rate);
             if f.rms <= 0.003 {
                 problems.push(format!("{} is silent (rms {})", p.name, f.rms));
@@ -508,7 +508,7 @@ mod tests {
         for i in 0..feats.len() {
             for j in (i + 1)..feats.len() {
                 let d = feats[i].1.distance(&feats[j].1);
-                let samples_differ = feats[i].2.iter().zip(&feats[j].2).any(|(a, b)| (a - b).abs() > 1e-3);
+                let samples_differ = feats[i].2.left.iter().zip(&feats[j].2.left).any(|(a, b)| (a - b).abs() > 1e-3);
                 assert!(samples_differ && (d > 0.05 || feats[i].2 != feats[j].2), "{} and {} sound the same (distance {d})", feats[i].0, feats[j].0);
             }
         }

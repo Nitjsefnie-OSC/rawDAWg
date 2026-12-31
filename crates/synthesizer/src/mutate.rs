@@ -18,6 +18,8 @@ use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping};
 /// The version of the algorithm below, stamped on every sound it generates (`mutate_once`,
 /// `breed`; stored with the sound and with presets). Bumped whenever the same inputs (parent,
 /// seed, chaos, locks) can give another sound; a sound keeps the version it was made with.
+/// Which candidates `mutate` refuses is no part of it: a sound records the seed and the chaos of
+/// the attempt that made it, not those it was asked with.
 /// A test pins what this version decides (`the_algorithm_decides_what_its_version_says`).
 ///
 /// 1: rawDAWg up to 0.4. 2: per-oscillator Transpose (ADR 0015): a new layer's fifth is a
@@ -585,8 +587,8 @@ mod tests {
         // a sample of them must render finite audio
         for seed in (0..1000u64).step_by(97) {
             let child = mutate_once(&parent, seed, 80.0, &locks);
-            let buf = render_patch(&child, &AuditionSpec { hold_seconds: 0.1, tail_seconds: 0.05, ..Default::default() }).unwrap();
-            assert!(buf.iter().all(|s| s.is_finite()), "seed {seed}");
+            let audition = render_patch(&child, &AuditionSpec { hold_seconds: 0.1, tail_seconds: 0.05, ..Default::default() }).unwrap();
+            assert!(audition.is_finite(), "seed {seed}");
         }
     }
 
@@ -606,6 +608,22 @@ mod tests {
             }
         }
         assert!(different * 10 >= n * 9, "only {different}/{n} default-chaos mutations differ perceptibly");
+    }
+
+    #[test]
+    fn a_sound_panned_hard_to_either_side_can_be_randomized() {
+        let aud = AuditionSpec { hold_seconds: 0.3, tail_seconds: 0.1, ..Default::default() };
+        for pan in [-1.0, 1.0] {
+            let mut parent = Patch::default();
+            parent.layers[0].pan = pan;
+            for seed in 0..30 {
+                let r = mutate(&parent, &MutationSpec { seed, chaos: 35.0, locks: Locks::default(), audition: Some(aud) });
+                assert!(r.chaos_used > 0.0, "pan {pan}, seed {seed}: no variation found");
+                assert_ne!(r.patch, parent, "pan {pan}, seed {seed}");
+                // the recorded seed and chaos give the sound again
+                assert_eq!(mutate_once(&parent, r.patch.mutation.seed, r.patch.mutation.chaos, &Locks::default()), r.patch);
+            }
+        }
     }
 
     #[test]

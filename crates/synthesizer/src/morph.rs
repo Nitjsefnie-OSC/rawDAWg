@@ -147,16 +147,16 @@ mod tests {
         assert_eq!(morph(&corners, 0.0, 1.0).unwrap(), c[2]);
         assert_eq!(morph(&corners, 1.0, 1.0).unwrap(), c[3]);
         let aud = AuditionSpec { hold_seconds: 0.15, tail_seconds: 0.05, ..Default::default() };
-        let mut prev: Option<Vec<f32>> = None;
+        let mut prev: Option<crate::audition::Audition> = None;
         for step in 0..=10 {
             let x = step as f32 / 10.0;
             let m = morph(&corners, x, x).unwrap();
             m.validate().unwrap();
             let buf = render_patch(&m, &aud).unwrap();
-            assert!(buf.iter().all(|s| s.is_finite()));
+            assert!(buf.is_finite());
             if let Some(p) = &prev {
-                let (_, ca, _) = rawdawg_dsp::analysis::features(p, aud.sample_rate);
-                let (_, cb, _) = rawdawg_dsp::analysis::features(&buf, aud.sample_rate);
+                let (_, ca, _) = rawdawg_dsp::analysis::features(p.louder(), aud.sample_rate);
+                let (_, cb, _) = rawdawg_dsp::analysis::features(buf.louder(), aud.sample_rate);
                 assert!((ca / cb).log2().abs() < 1.5, "step {step}: centroid jump {ca} -> {cb}");
             }
             prev = Some(buf);
