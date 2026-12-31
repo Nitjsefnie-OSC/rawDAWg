@@ -220,7 +220,8 @@ finding can be judged against it.
   the route sends it at once, unless a mapping uses it (review of 2026-12-28). Devices on one MIDI
   channel of an instrument share its pedal and controllers (ADR 0012), so this order holds between
   them as well: what one sends there is not undone by what another played before it and the UI had
-  (review 6526475273).
+  (review 6526475273). Each rack channel's pedal has its own newest message: a press on one takes no
+  pedal-up away from another (review 6569786971).
 - *Ending a device releases its notes*, in rawDAWg's instruments and in hosted plugins.
   Disabling and unplugging queue a note-off for each note the device holds, on the MIDI
   channel it was played on, before the device's cancellation, so a plugin gets the same
