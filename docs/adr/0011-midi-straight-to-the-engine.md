@@ -225,7 +225,9 @@ finding can be judged against it.
   keeps it through the UI, so messages of two devices that come back in another order still count in the
   order they were played; and controllers that reach the engine late keep the order they came in there
   (review 6571584108), as do those asked for after one that was moved or put off to the next block
-  (reviews 6572903117 and 6574112973).
+  (reviews 6572903117 and 6574112973). A press of a pedal does not take the place of a pedal-up played
+  before it that the UI still has: the route lifts the pedal first, so the notes it held end (review
+  6574531672).
 - *Ending a device releases its notes*, in rawDAWg's instruments and in hosted plugins.
   Disabling and unplugging queue a note-off for each note the device holds, on the MIDI
   channel it was played on, before the device's cancellation, so a plugin gets the same
