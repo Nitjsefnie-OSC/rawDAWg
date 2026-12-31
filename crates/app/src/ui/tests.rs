@@ -3430,7 +3430,7 @@ fn a_rack_preset_too_many_and_a_midi_file_without_note_offs_leave_a_project_that
     let gain = rawdawg_effects::CATALOG[0].type_id;
     let chain: Vec<_> = (0..12).map(|_| rawdawg_project::Instance::native(gain, serde_json::Value::Null)).collect();
     let rack = root.join("Rack.rawdawgpreset");
-    rawdawg_project::preset::write_preset(&rack, &rawdawg_project::preset::PresetManifest::new_rack("Rack", &chain), &[]).unwrap();
+    rawdawg_project::preset::write_preset(&rack, &rawdawg_project::preset::PresetManifest::new_rack("Rack", &chain).unwrap().0, &[]).unwrap();
     h.app.mixer.selected = Some(master);
     h.app.mixer.rack_preset_path = rack.display().to_string();
     for (loads, held) in [(1, 12), (2, 24), (3, 24)] {
@@ -3455,6 +3455,98 @@ fn a_rack_preset_too_many_and_a_midi_file_without_note_offs_leave_a_project_that
     assert_eq!(h.app.project.patterns.last().unwrap().lanes.iter().map(|l| l.notes.len()).sum::<usize>(), 12, "{}", h.app.status_line);
     h.app.save_project_checked();
     assert!(!h.app.history.is_dirty(), "{}", h.app.status_line);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_rack_preset_with_a_hosted_plugin_loads_as_that_plugin_and_the_project_still_plays() {
+    use rawdawg_project::{Command, Instance, PluginFormat};
+    // issue #113
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-rack-plugin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let rack = root.join("Chain.rawdawgpreset");
+    let plays = |h: &Harness| {
+        let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+        rawdawg_audio_engine::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets)
+            .map(|out| out.missing_plugins.len())
+            .map_err(|e| e.to_string())
+    };
+    let chain = |h: &Harness| h.app.project.mixer_channel(h.app.project.mixer.master_id).unwrap().inserts.clone();
+
+    // a hosted CLAP reverb with one edited parameter, between two of our effects, and a plugin
+    // that is installed nowhere, with a state large enough to be a file of its own
+    let mut h = Harness::with_preset(None, Some("mixer"));
+    let lib = hosted_catalog();
+    let module = lib.path.clone();
+    h.app.plugin_host.catalog.insert_library(lib);
+    let master = h.app.project.mixer.master_id;
+    let gain = rawdawg_effects::CATALOG[0].type_id;
+    h.app.apply(Command::AddInsert { mixer_id: master, instance: Instance::native(gain, serde_json::Value::Null), index: None });
+    let reverb = h.app.plugin_host.catalog.find(rawdawg_plugin_host::Format::Clap, "rawdawg.fx.reverb", None).map(|(_, p)| p.clone()).unwrap();
+    h.app.add_catalog_plugin(&reverb, &module, master);
+    h.app.apply(Command::AddInsert { mixer_id: master, instance: Instance::native(gain, serde_json::Value::Null), index: None });
+    let mut absent = Instance::external(PluginFormat::Vst3, "ABCD", "Example FX", "Example", "1.0", None);
+    absent.state = serde_json::json!({ "format": "vst3", "plugin_id": "ABCD", "vst3_component_b64": rawdawg_types::b64::encode(&[7; 20_000]) });
+    h.app.apply(Command::AddInsert { mixer_id: master, instance: absent, index: None });
+    h.frame(vec![]);
+    let plugin = chain(&h)[1].id;
+    // the edit was just made in the plugin's own window: not in the project yet
+    h.app.rebuild_mirrors();
+    let mirror = h.app.other_mirrors.get_mut(&plugin).expect("hosted");
+    let param = *mirror.descriptors().iter().find(|d| !d.flags.is_bypass && !d.flags.stepped).expect("a continuous parameter");
+    assert!(mirror.set_param(param.id, 0.33));
+    h.app.plugin_editor_edits.insert(plugin, std::time::Instant::now());
+    h.app.editor_view = EditorView::Mixer;
+    h.app.mixer.selected = Some(master);
+    h.app.mixer.rack_preset_path = rack.display().to_string();
+    click_menu_item(&mut h, "Rack preset…", "Save");
+    assert!(h.app.status_line.starts_with("Saved rack preset"), "{}", h.app.status_line);
+    let saved = chain(&h);
+    drop(h);
+
+    // another project, in the mixer: the same plugin with the edited value
+    let mut h = Harness::with_preset(None, Some("mixer"));
+    h.app.plugin_host.catalog.insert_library(hosted_catalog());
+    let master = h.app.project.mixer.master_id;
+    h.app.mixer.selected = Some(master);
+    h.app.mixer.rack_preset_path = rack.display().to_string();
+    click_menu_item(&mut h, "Rack preset…", "Load");
+    // (the edit's own report of the stand-in follows the load's)
+    assert!(h.app.status_line.starts_with("1 plugin(s) not available (state preserved)") && h.app.status_line.contains("Example FX"), "{}", h.app.status_line);
+    let loaded = chain(&h);
+    assert_eq!(loaded.len(), 4);
+    for (l, s) in loaded.iter().zip(&saved) {
+        assert_eq!(Instance { id: s.id, ..l.clone() }, *s);
+    }
+    h.app.rebuild_mirrors();
+    let live = h.app.other_mirrors.get(&loaded[1].id).expect("a live plugin");
+    assert!(rawdawg_plugin_host::is_hosted(live.as_ref()));
+    assert!((live.param(param.id).unwrap() - 0.33).abs() < 1e-4);
+    assert_eq!(plays(&h), Ok(2), "the plugins are plugins for the engine too");
+    drop(h);
+
+    // where the plugin is not installed, opened as a file: a stand-in with its settings
+    let mut h = Harness::new(None);
+    h.app.import_preset_file(&rack);
+    assert!(h.app.status_line.starts_with("Added rack preset “Chain” (4 effects); 2 plugin(s) not available (state preserved): rawDAWg Reverb"), "{}", h.app.status_line);
+    let loaded = chain(&h);
+    assert_eq!((loaded[1].format, &loaded[1].state), (PluginFormat::Clap, &saved[1].state));
+    assert_eq!(plays(&h), Ok(2));
+
+    // an effect the engine cannot play is refused instead of silencing the project
+    let unknown = Instance::native("com.example.fx", serde_json::Value::Null);
+    let (manifest, _) = rawdawg_project::preset::PresetManifest::new_rack("Unknown", &[unknown]).unwrap();
+    rawdawg_project::preset::write_preset(&rack, &manifest, &[]).unwrap();
+    h.app.import_preset_file(&rack);
+    assert!(h.app.status_line.contains("does not know (com.example.fx)"), "{}", h.app.status_line);
+    h.app.editor_view = EditorView::Mixer;
+    h.app.mixer.selected = Some(h.app.project.mixer.master_id);
+    h.app.mixer.rack_preset_path = rack.display().to_string();
+    h.frame(vec![]);
+    click_menu_item(&mut h, "Rack preset…", "Load");
+    assert!(h.app.status_line.starts_with("Could not load the rack preset") && h.app.status_line.contains("com.example.fx"), "{}", h.app.status_line);
+    assert_eq!(chain(&h).len(), 4, "nothing added");
     let _ = std::fs::remove_dir_all(&root);
 }
 

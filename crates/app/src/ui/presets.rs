@@ -276,10 +276,26 @@ pub(crate) fn name_key(name: &str) -> String {
 /// after the name check, never over another file), and these writers could add a second preset
 /// of a taken name or replace one. The check is made where the file will really be written
 /// (`write_preset_outside`), also when the library or a folder on the way is still to be created.
-pub(crate) fn write_preset_file(library: Option<&Path>, path: &Path, manifest: &rawdawg_project::preset::PresetManifest) -> Result<(), rawdawg_project::preset::PresetError> {
+pub(crate) fn write_preset_file(
+    library: Option<&Path>,
+    path: &Path,
+    manifest: &rawdawg_project::preset::PresetManifest,
+    assets: &[(String, Vec<u8>)],
+) -> Result<(), rawdawg_project::preset::PresetError> {
     match library {
-        Some(library) => rawdawg_project::preset::write_preset_outside(path, manifest, &[], library),
-        None => rawdawg_project::preset::write_preset(path, manifest, &[]),
+        Some(library) => rawdawg_project::preset::write_preset_outside(path, manifest, assets, library),
+        None => rawdawg_project::preset::write_preset(path, manifest, assets),
+    }
+}
+
+/// The effects of a rack preset, ready to add to a mixer channel, or why they cannot be. A
+/// native effect this version does not have is refused here: in the project it would stop the
+/// whole song from playing (a plugin that is not available is a stand-in instead).
+pub(crate) fn rack_inserts(file: &rawdawg_project::preset::PresetFile) -> Result<Vec<rawdawg_project::Instance>, String> {
+    let inserts = file.rack_inserts().map_err(|e| e.to_string())?;
+    match inserts.iter().find(|i| i.format == rawdawg_project::PluginFormat::Native && rawdawg_effects::info(i.type_id.as_str()).is_none()) {
+        Some(unknown) => Err(format!("it has an effect this version does not know ({})", unknown.type_id.as_str())),
+        None => Ok(inserts),
     }
 }
 
@@ -1091,7 +1107,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                 let library = st.dir.clone();
                 let patch = app.synth_mirrors[&instance].patch().clone();
                 let manifest = rawdawg_project::preset::PresetManifest::new_synth(&patch.name, &patch, &[]);
-                app.status_line = match write_preset_file(library.as_deref(), &path, &manifest) {
+                app.status_line = match write_preset_file(library.as_deref(), &path, &manifest, &[]) {
                     Ok(()) => format!("Exported {}", path.display()),
                     Err(rawdawg_project::preset::PresetError::InLibrary) => "Not exported: that is the preset library folder. To add this sound there, use Save as preset…".into(),
                     Err(e) => format!("Not exported: {e}"),
@@ -1256,18 +1272,29 @@ impl App {
                 self.status_line = format!("Added effect preset “{}”{asset_note}", m.name);
             }
             "rack" => {
-                let inserts = m.rack_inserts();
+                let inserts = match rack_inserts(&file) {
+                    Ok(inserts) => inserts,
+                    Err(e) => {
+                        self.status_line = format!("Could not open preset {}: {e}", path.display());
+                        return;
+                    }
+                };
                 if inserts.is_empty() {
                     self.status_line = format!("Rack preset {} has no effects", path.display());
                     return;
                 }
                 let n = inserts.len();
+                let plugins = inserts.iter().filter(|i| i.format != rawdawg_project::PluginFormat::Native);
+                let missing: Vec<String> = plugins.filter_map(|i| self.plugin_host.unavailable_reason(i).map(|why| format!("{} — {why}", i.display_name))).collect();
                 if !self.try_apply(Command::Batch { commands: inserts.into_iter().map(|instance| Command::AddInsert { mixer_id: target_mixer, instance, index: None }).collect() })
                 {
                     return;
                 }
                 self.editor_view = EditorView::Mixer;
-                self.status_line = format!("Added rack preset “{}” ({n} effects){asset_note}", m.name);
+                self.status_line = format!("Added rack preset “{}” ({n} effects)", m.name);
+                if !missing.is_empty() {
+                    self.status_line += &format!("; {} plugin(s) not available (state preserved): {}", missing.len(), missing.join("; "));
+                }
             }
             other => self.status_line = format!("Presets of kind “{other}” cannot be opened here"),
         }
