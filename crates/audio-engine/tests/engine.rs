@@ -2539,6 +2539,86 @@ fn what_a_device_sends_after_a_controller_that_was_put_off_does_not_overtake_it(
 }
 
 #[test]
+fn a_controller_asked_for_before_one_that_was_put_off_plays_at_its_frame() {
+    use rawdawg_types::events::EventKind;
+    // review of 2026-12-31 (6574112973): once a controller had no room in its block, every one that came
+    // in after it waited too, also one asked for before it, and what follows that one did not
+    let block = 4 * 64;
+    let mut p = project_with_notes(&[]);
+    for _ in 0..4 {
+        let mut more = p.channels[0].clone();
+        (more.id, more.instrument.id) = (rawdawg_types::ChannelId::new(), rawdawg_types::InstanceId::new());
+        p.channels.push(more);
+    }
+    let racks: Vec<_> = p.channels.iter().map(|c| c.id).collect();
+    let limits = EngineLimits::DEFAULT;
+    let rig = || {
+        let plan = compile(&p, 1, 64, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 64, &limits);
+        engine.install_plan(plan);
+        let live = handle.take_live_input().unwrap();
+        (engine, handle, live)
+    };
+    let from = EventSource::MidiDevice;
+    // device 1 has a late event for every frame of the block: what it sends next has no room there
+    let fill = |live: &mut rawdawg_audio_engine::LiveInputSender| {
+        (0..64).for_each(|i| assert!(live.send_event(racks[0], TimedEvent::new(0, from(1), 0, EventKind::PitchBend { value: 0.0 }), i)));
+    };
+    // the last of `moves` (device, place, offset it is asked for at), on places of 16 MIDI channels an
+    // instrument: the offset it is played at, or `None` in the next block
+    let last_of = |moves: &[(u16, usize, u64)]| {
+        let (mut engine, mut handle, mut live) = rig();
+        handle.send(EngineCommand::SetRecording(true)).unwrap();
+        handle.send(EngineCommand::Play).unwrap();
+        render_peak(&mut engine, 64, 4);
+        fill(&mut live);
+        for (i, &(device, place, offset)) in moves.iter().enumerate() {
+            let cc = if i + 1 == moves.len() { 64 } else { 1 };
+            assert!(live.send_event(racks[place / 16], TimedEvent::new(0, from(device), (place % 16) as u8, EventKind::Control { cc, value: 1.0 }), block + offset));
+        }
+        render_peak(&mut engine, 64, 4);
+        assert_eq!(handle.status.dropped_events.get(), 0);
+        let played: Vec<_> = std::iter::from_fn(|| handle.poll_recorded()).filter(|r| matches!(r.event.kind, EventKind::Control { cc: 64, .. })).map(|r| r.clock as u64).collect();
+        assert_eq!(played.len(), 1);
+        Some(played[0] - block).filter(|offset| *offset < 64)
+    };
+    for (asked, plays) in [(4, Some(4)), (39, Some(39)), (40, None), (41, None)] {
+        assert_eq!(last_of(&[(1, 0, 40), (0, 0, asked)]), plays, "one put off at 40, then one for {asked}");
+    }
+    // another MIDI channel, or another instrument, does not wait for it
+    for place in [1, 16] {
+        assert_eq!(last_of(&[(1, 0, 40), (0, place, 41)]), Some(41), "place {place}");
+    }
+    // of several that were put off the first counts, whichever came in first
+    for both in [[20, 40], [40, 20]] {
+        let two = |asked| last_of(&[(1, 0, both[0]), (1, 0, both[1]), (0, 0, asked)]);
+        assert_eq!((two(19), two(30)), (Some(19), None), "{both:?}");
+    }
+    // also where there are more places than are kept apart
+    let mut many: Vec<(u16, usize, u64)> = (0..70).map(|place| (1, place, if place == 68 { 20 } else { 40 })).collect();
+    for (asked, plays) in [(19, Some(19)), (30, None)] {
+        many.push((0, 79, asked));
+        assert_eq!(last_of(&many), plays, "70 places put off, then one for {asked}");
+        many.pop();
+    }
+    // the reviewer's case: a pedal goes down before the key of a third device comes up, and holds its note
+    for pedal in [true, false] {
+        let (mut engine, handle, mut live) = rig();
+        assert!(live.send_event(racks[0], TimedEvent::note_on(0, from(2), 0, 1, 60, 0.9), 0));
+        render_peak(&mut engine, 64, 4);
+        fill(&mut live);
+        assert!(live.send_event(racks[0], TimedEvent::new(0, from(1), 0, EventKind::Control { cc: 1, value: 0.0 }), block + 40));
+        if pedal {
+            assert!(live.send_event(racks[0], TimedEvent::new(0, from(0), 0, EventKind::Control { cc: 64, value: 1.0 }), block + 4));
+        }
+        assert!(live.send_event(racks[0], TimedEvent::note_off(0, from(2), 0, 1, 60), block + 5));
+        render_peak(&mut engine, 64, 4000);
+        assert_eq!(handle.status.dropped_events.get(), 0);
+        assert_eq!(render_peak(&mut engine, 64, 20) > 0.01, pedal, "pedal: {pedal}");
+    }
+}
+
+#[test]
 fn a_burst_of_direct_input_is_rendered_without_allocating_and_in_bounded_batches() {
     use rawdawg_audio_engine::engine::{LIVE_CANCEL_RESERVE, MAX_INPUTS_PER_BLOCK};
     let (mut engine, handle, mut live, ch) = live_rig(64);

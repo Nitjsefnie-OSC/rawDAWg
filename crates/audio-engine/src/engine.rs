@@ -1132,9 +1132,10 @@ pub struct Engine {
     /// Those that found no room there, together: the earliest `asked` and the last `at` of them. Every
     /// place takes it for its own, so a controller may play a little later than it has to, never early.
     moved_rest: Option<MovedControl>,
-    put_off_controls: Vec<ControlPlace>,
-    /// There was no room for a place in `put_off_controls`: any may be one.
-    put_off_anywhere: bool,
+    /// Each with the earliest offset such a controller was asked for at.
+    put_off_controls: Vec<(ControlPlace, u32)>,
+    /// The same for the places that found no room in `put_off_controls`, together: any may be one.
+    put_off_rest: Option<u32>,
     /// Held events due in this block, in arrival order (preallocated, for the FIFO drain).
     due_live: Vec<HeldLive>,
     plans: HandoffConsumer<Plan>,
@@ -1442,7 +1443,7 @@ impl Engine {
             moved_controls: Vec::with_capacity(MOVED_CONTROLS),
             moved_rest: None,
             put_off_controls: Vec::with_capacity(MOVED_CONTROLS),
-            put_off_anywhere: false,
+            put_off_rest: None,
             due_live: Vec::with_capacity(MAX_PENDING_LIVE),
             sample_rate: rate,
             max_frames,
@@ -2293,24 +2294,30 @@ impl Engine {
         }
     }
 
-    /// `event`, which was to play in this block, plays in the next one. A controller there after it,
-    /// from any source, waits as well ([`Self::follows_put_off`]).
-    fn put_off(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, seq: u64, sent: Sent) {
-        let place = (channel, event.channel);
-        if matches!(event.kind, EventKind::Control { .. }) && !self.put_off_controls.contains(&place) {
-            if self.put_off_controls.len() < MOVED_CONTROLS {
-                self.put_off_controls.push(place);
+    /// `event`, asked for at `asked` in this block, plays in the next one. A controller there that was
+    /// asked for after it, from any source, waits as well ([`Self::follows_put_off`]).
+    fn put_off(&mut self, channel: rawdawg_types::ChannelId, event: TimedEvent, asked: u32, seq: u64, sent: Sent) {
+        if matches!(event.kind, EventKind::Control { .. }) {
+            let place = (channel, event.channel);
+            if let Some((_, first)) = self.put_off_controls.iter_mut().find(|(p, _)| *p == place) {
+                *first = asked.min(*first);
+            } else if self.put_off_controls.len() < MOVED_CONTROLS {
+                self.put_off_controls.push((place, asked));
             } else {
-                self.put_off_anywhere = true;
+                self.put_off_rest = Some(self.put_off_rest.map_or(asked, |first| asked.min(first)));
             }
         }
         self.hold_live(channel, event, self.rendered + self.block_frames as u64, seq, sent);
     }
 
-    /// Whether a controller sent before `event` for the same place was put off to the next block. (All
-    /// Sound Off and All Notes Off wait for nothing: they are releases.)
-    fn follows_put_off(&self, channel: rawdawg_types::ChannelId, event: &TimedEvent) -> bool {
-        matches!(event.kind, EventKind::Control { cc, .. } if !matches!(cc, 120 | 123)) && (self.put_off_anywhere || self.put_off_controls.contains(&(channel, event.channel)))
+    /// Whether `event`, asked for at `asked`, comes after a controller for the same place that was put
+    /// off to the next block. One asked for before that plays here, though it came in after it (review
+    /// 6574112973: a pedal waited, and the key release after it did not). (All Sound Off and All Notes Off
+    /// wait for nothing: they are releases.)
+    fn follows_put_off(&self, channel: rawdawg_types::ChannelId, event: &TimedEvent, asked: u32) -> bool {
+        let place = (channel, event.channel);
+        let mut put_off = self.put_off_controls.iter().filter(|(p, _)| *p == place).map(|(_, first)| *first).chain(self.put_off_rest);
+        matches!(event.kind, EventKind::Control { cc, .. } if !matches!(cc, 120 | 123)) && put_off.any(|first| first <= asked)
     }
 
     /// Recording stops here (Rec off, Stop, Pause; handled at the start of a block, so the
@@ -2384,7 +2391,7 @@ impl Engine {
         // (review 6198226783: a release for B waited behind one owed on A, in a full hold)
         let release = matches!(event.kind, EventKind::AllNotesOff { .. });
         if !param && !release && self.owes_release(event.source, channel) {
-            return self.put_off(channel, event, seq, sent);
+            return self.put_off(channel, event, offset, seq, sent);
         }
         // sent after its source's cancellation, which kept an older release of every source for
         // this channel (held for later or waiting for its plan): it plays once that release has
@@ -2422,16 +2429,16 @@ impl Engine {
         }
         // after the source's previous event in this block, and a controller after those before it, or
         // in the next block when there is no room for that
-        if self.follows_put_off(channel, &event) {
+        if self.follows_put_off(channel, &event, offset) {
             self.close_source(event.source);
-            return self.put_off(channel, event, seq, sent);
+            return self.put_off(channel, event, offset, seq, sent);
         }
         let place = matches!(event.kind, EventKind::Control { .. }).then_some((channel, event.channel));
         let asked = offset;
         let after = place.map_or(asked, |place| self.after_moved_controls(place, event.source, asked));
         let Some(offset) = self.ordered_offset(event.source, after) else {
             self.close_source(event.source);
-            return self.put_off(channel, event, seq, sent);
+            return self.put_off(channel, event, offset, seq, sent);
         };
         if let Some(place) = place {
             self.note_moved_control(place, asked, (offset, event.source));
@@ -3684,7 +3691,7 @@ impl Engine {
         self.moved_controls.clear();
         self.moved_rest = None;
         self.put_off_controls.clear();
-        self.put_off_anywhere = false;
+        self.put_off_rest = None;
         // held events due now, in the order they arrived (a source's order is its timing)
         let mut keep = 0;
         for i in 0..self.pending_live.len() {
