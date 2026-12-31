@@ -152,6 +152,9 @@ jobs:
           for pattern in $expected SHA256SUMS; do ls -l $pattern || { echo "missing: $pattern"; exit 1; }; done
           for pattern in $expected; do case $pattern in *.txt) ;; *) grep -q "  $(basename $(ls $pattern))\$" SHA256SUMS || { echo "no checksum for $pattern"; exit 1; } ;; esac; done
           cat SHA256SUMS
+      - name: Install the MSI, another build of its version over it, and uninstall
+        if: runner.os == 'Windows'
+        run: packaging/windows/test-upgrade.ps1
       - name: Upload Ubuntu package (unsigned)
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

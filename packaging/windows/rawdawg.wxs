@@ -5,7 +5,9 @@
      projects and preferences are never touched by install or uninstall. -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="rawDAWg" Manufacturer="rawDAWg" Version="$(var.Version)" UpgradeCode="7A57D4A6-0A01-4B00-9F2C-B0A53E110001" Language="1033" Scope="perMachine">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of rawDAWg is already installed." />
+    <!-- AllowSameVersionUpgrades: a release candidate and its final release have the same version
+         here (Windows Installer takes numbers only), and without it Windows keeps both installed -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of rawDAWg is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="rawdawg.ico" SourceFile="$(var.Payload)\rawdawg.ico" />
     <Property Id="ARPPRODUCTICON" Value="rawdawg.ico" />

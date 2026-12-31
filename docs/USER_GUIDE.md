@@ -179,7 +179,7 @@ Validation with `clap-validator`, the VST3 validator and independent hosts is tr
 ## Installing
 
 - **Ubuntu 24.04**: `sudo dpkg -i rawdawg-<version>-x86_64.deb` (dependencies: libasound2, glibc). Installs `rawdawg`, a desktop entry that opens projects (double-click the `project.rawdawg` file inside a project folder) and `.rawdawgpreset` presets (double-click imports the sound into a new project), and the rawDAWg CLAP/VST3 plugins into `/usr/lib/clap` and `/usr/lib/vst3` for other hosts. `sudo apt remove rawdawg` keeps your projects and preferences.
-- **Windows 11**: run `rawdawg-<version>-x86_64.msi` (per-machine, unsigned: Windows will warn), or unzip the portable build and run `rawdawg.exe` from the folder. The installer registers `.rawdawg` (the `project.rawdawg` marker in each project folder) and `.rawdawgpreset`, and puts the plugins into the common CLAP/VST3 folders.
+- **Windows 11**: run `rawdawg-<version>-x86_64.msi` (per-machine, unsigned: Windows will warn), or unzip the portable build and run `rawdawg.exe` from the folder. The installer registers `.rawdawg` (the `project.rawdawg` marker in each project folder) and `.rawdawgpreset`, and puts the plugins into the common CLAP/VST3 folders. Running a newer installer replaces the installed rawDAWg.
 - **The rawDAWg icon** (the dog with headphones) shows on the window, the taskbar or dock, the Start menu and `rawdawg.exe` itself. On Ubuntu under Wayland, the dock takes it from the installed desktop entry, so a rawDAWg built from source and started with `cargo run` shows a generic icon there (X11 shows the icon either way).
 - **From source**: see `README.md` (pinned toolchain, `cargo build --workspace --release --locked`).
 
