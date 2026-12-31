@@ -3,6 +3,11 @@
 //! stale lock is reclaimed: on this host one whose process is gone, whose pid was reused or
 //! that was written before the last boot (however old or young it is); from another host one
 //! older than `STALE_AFTER`.
+//!
+//! The folders of never-saved projects lie side by side in rawDAWg's per-user area, and windows
+//! recover, take over and delete them. There, taking a lock, letting go of it and deleting the folder
+//! are each one step for every other window: they happen under one OS file lock ([`WORKING_GUARD`]).
+//! So nobody can take a folder that is being deleted, and of two that want one, one gets it.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -10,6 +15,11 @@ use std::time::Duration;
 
 pub const LOCK_FILE: &str = "recovery/lock.json";
 pub const STALE_AFTER: Duration = Duration::from_secs(6 * 3600);
+/// The file beside the never-saved projects' folders whose OS lock is held while one of them changes
+/// hands or is deleted. It is empty and stays.
+pub const WORKING_GUARD: &str = "folders.lock";
+/// How long another window may hold [`WORKING_GUARD`] (it deletes a folder) before we give up.
+const GUARD_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockInfo {
@@ -24,11 +34,47 @@ pub enum LockError {
     Held(LockInfo),
     #[error("could not write the lock: {0}")]
     Io(String),
+    #[error("{} is gone: another rawDAWg window saved or discarded that project", .0.display())]
+    Gone(PathBuf),
+    #[error("another rawDAWg window is busy in {}", .0.display())]
+    Busy(PathBuf),
 }
 
 pub struct ProjectLock {
     path: PathBuf,
     pub info: LockInfo,
+    /// Of a never-saved project's folder: it changes hands under the guard.
+    working: bool,
+}
+
+/// What became of a never-saved project's folder ([`ProjectLock::end_working`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    Deleted,
+    /// It stays, and nobody holds it.
+    Stays,
+    /// Nothing in it was touched: another window has taken it over, or it could not be told.
+    NotOurs,
+}
+
+/// The guard of the never-saved projects' folders, held until dropped. `None` where the file system
+/// has no such locks, or the area cannot be written into: it goes on without, as before there was one.
+struct WorkingGuard(Option<std::fs::File>);
+
+impl WorkingGuard {
+    fn hold(dir: &Path, wait: Duration) -> Result<Self, LockError> {
+        let area = dir.parent().unwrap_or(Path::new("."));
+        let Ok(file) = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(area.join(WORKING_GUARD)) else { return Ok(Self(None)) };
+        let started = std::time::Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(Some(file))),
+                Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => std::thread::sleep(Duration::from_millis(5)),
+                Err(std::fs::TryLockError::WouldBlock) => return Err(LockError::Busy(area.to_path_buf())),
+                Err(std::fs::TryLockError::Error(_)) => return Ok(Self(None)),
+            }
+        }
+    }
 }
 
 /// This machine's name as the lock records it, read from the system and not from a shell
@@ -183,17 +229,71 @@ impl ProjectLock {
         if !dir.join(crate::persist::PROJECT_FILE).is_file() {
             return Err(LockError::Io(format!("{} is not a project folder (any more)", dir.display())));
         }
-        Self::write(dir, force)
+        Self::write(dir, force, LockInfo::ours(), false)
     }
 
-    /// Take the lock of a per-user working folder (a never-saved project's), made if missing.
-    /// Not for a folder the user chose: those are projects, locked with `acquire`.
+    /// Take the lock of this session's per-user working folder (a never-saved project's), made if
+    /// missing. Not for a folder the user chose: those are projects, locked with `acquire`.
     pub fn acquire_working(dir: &Path, force: bool) -> Result<Self, LockError> {
+        if let Some(area) = dir.parent() {
+            std::fs::create_dir_all(area).map_err(|e| LockError::Io(e.to_string()))?;
+        }
+        let _guard = WorkingGuard::hold(dir, GUARD_WAIT)?;
         std::fs::create_dir_all(dir).map_err(|e| LockError::Io(e.to_string()))?;
-        Self::write(dir, force)
+        Self::write(dir, force, LockInfo::ours(), true)
     }
 
-    fn write(dir: &Path, force: bool) -> Result<Self, LockError> {
+    /// Take the lock of the working folder that another session left, or has: only of one that is
+    /// there. One that was deleted meanwhile is never made again.
+    pub fn acquire_left(dir: &Path, force: bool) -> Result<Self, LockError> {
+        Self::acquire_left_as(dir, force, LockInfo::ours())
+    }
+
+    fn acquire_left_as(dir: &Path, force: bool, info: LockInfo) -> Result<Self, LockError> {
+        if !dir.is_dir() {
+            return Err(LockError::Gone(dir.to_path_buf()));
+        }
+        let _guard = WorkingGuard::hold(dir, GUARD_WAIT)?;
+        if !dir.is_dir() {
+            return Err(LockError::Gone(dir.to_path_buf()));
+        }
+        Self::write(dir, force, info, true)
+    }
+
+    /// This session is done with its working folder. While it is certainly ours, and nobody can take
+    /// it, `finish` clears up in it and answers whether it has to stay; else it is deleted, and only
+    /// then let go. Nothing in it is touched when another window has taken it over.
+    pub fn end_working(self, finish: impl FnOnce(&Path) -> bool) -> Ended {
+        self.end_working_within(finish, GUARD_WAIT)
+    }
+
+    fn end_working_within(mut self, finish: impl FnOnce(&Path) -> bool, wait: Duration) -> Ended {
+        let Some(dir) = self.path.parent().and_then(Path::parent).map(Path::to_path_buf).filter(|_| self.working) else { return Ended::NotOurs };
+        let guard = WorkingGuard::hold(&dir, wait);
+        // (from here the record goes under this guard, or stays)
+        self.working = false;
+        if guard.is_err() {
+            // it stays with its record, like that of a crash: the next start offers it
+            self.path = PathBuf::new();
+            return Ended::NotOurs;
+        }
+        if Self::read(&dir).as_ref() != Some(&self.info) {
+            return Ended::NotOurs;
+        }
+        if finish(&dir) {
+            return self.let_go(Ended::Stays);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        self.let_go(Ended::Deleted)
+    }
+
+    /// Remove our record (the caller holds the guard and has looked that it is ours).
+    fn let_go(&mut self, ended: Ended) -> Ended {
+        let _ = std::fs::remove_file(std::mem::take(&mut self.path));
+        ended
+    }
+
+    fn write(dir: &Path, force: bool, info: LockInfo, working: bool) -> Result<Self, LockError> {
         let path = dir.join(LOCK_FILE);
         if let Some(existing) = Self::read(dir)
             && is_live(&existing)
@@ -202,9 +302,14 @@ impl ProjectLock {
             return Err(LockError::Held(existing));
         }
         crate::persist::make_dirs_in(dir, crate::persist::RECOVERY_DIR).map_err(|e| LockError::Io(format!("{}: {e}", dir.display())))?;
-        let info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
         std::fs::write(&path, serde_json::to_vec_pretty(&info).map_err(|e| LockError::Io(e.to_string()))?).map_err(|e| LockError::Io(e.to_string()))?;
-        Ok(Self { path, info })
+        Ok(Self { path, info, working })
+    }
+}
+
+impl LockInfo {
+    fn ours() -> Self {
+        Self { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() }
     }
 }
 
@@ -223,8 +328,7 @@ impl ProjectLock {
             }
             Err(e) => return Err(LockError::Io(e.to_string())),
         };
-        let info = LockInfo { pid: std::process::id(), host: hostname(), acquired_unix_ms: now_ms() };
-        let lock = Self { path, info };
+        let lock = Self { path, info: LockInfo::ours(), working: false };
         f.write_all(&serde_json::to_vec_pretty(&lock.info).map_err(|e| LockError::Io(e.to_string()))?).and_then(|()| f.sync_all()).map_err(|e| LockError::Io(e.to_string()))?;
         Ok(lock)
     }
@@ -237,7 +341,14 @@ impl ProjectLock {
 
 impl Drop for ProjectLock {
     fn drop(&mut self) {
-        if Self::read(self.path.parent().and_then(|p| p.parent()).unwrap_or(Path::new("."))).as_ref() == Some(&self.info) {
+        let Some(dir) = self.path.parent().and_then(Path::parent) else { return };
+        let _guard = if self.working {
+            let Ok(guard) = WorkingGuard::hold(dir, GUARD_WAIT) else { return };
+            Some(guard)
+        } else {
+            None
+        };
+        if Self::read(dir).as_ref() == Some(&self.info) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -336,5 +447,131 @@ mod tests {
         drop(taken);
         assert!(ProjectLock::read(&dir).is_none(), "released on drop");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two windows, by the processes they would run in, and a folder that a third left in a crash.
+    fn two_windows() -> ([std::process::Child; 2], PathBuf, LockInfo) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let area = std::env::temp_dir().join(format!("rawdawg-lock-working-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&area);
+        std::fs::create_dir_all(&area).unwrap();
+        let crashed = LockInfo { acquired_unix_ms: 1, ..LockInfo::ours() };
+        ([sleeper(), sleeper()], area, crashed)
+    }
+
+    fn of(window: &std::process::Child) -> LockInfo {
+        LockInfo { pid: window.id(), ..LockInfo::ours() }
+    }
+
+    fn left_folder(area: &Path, name: String, crashed: Option<&LockInfo>) -> PathBuf {
+        let dir = area.join(name);
+        std::fs::create_dir_all(dir.join("recovery/takes")).unwrap();
+        std::fs::write(dir.join(crate::persist::PROJECT_FILE), "{}").unwrap();
+        for i in 0..20 {
+            std::fs::write(dir.join(format!("recovery/takes/{i}.wav")), "sound").unwrap();
+        }
+        if let Some(crashed) = crashed {
+            std::fs::write(dir.join(LOCK_FILE), serde_json::to_vec(crashed).unwrap()).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn of_two_windows_that_want_a_left_folder_one_gets_it() {
+        // review of 2026-12-31 (6572903175): both read that nobody held it, then both wrote their lock
+        let (mut windows, area, crashed) = two_windows();
+        for round in 0..200 {
+            let dir = left_folder(&area, format!("{round}.rawdawg"), (round % 2 == 0).then_some(&crashed));
+            let start = std::sync::Barrier::new(2);
+            let got: Vec<_> = std::thread::scope(|s| {
+                let both = [0, 1].map(|w| {
+                    let (dir, start, info) = (&dir, &start, of(&windows[w]));
+                    s.spawn(move || {
+                        start.wait();
+                        ProjectLock::acquire_left_as(dir, false, info)
+                    })
+                });
+                both.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let held: Vec<_> = got.iter().filter_map(|r| r.as_ref().ok()).collect();
+            assert_eq!(held.len(), 1, "{round}");
+            assert!(got.iter().any(|r| matches!(r, Err(LockError::Held(by)) if *by == held[0].info)), "{round}");
+            assert_eq!(ProjectLock::read(&dir).as_ref(), Some(&held[0].info));
+        }
+        windows.iter_mut().for_each(|w| (w.kill().unwrap(), w.wait().unwrap()).0);
+        let _ = std::fs::remove_dir_all(area);
+    }
+
+    #[test]
+    fn a_left_folder_is_recovered_whole_or_deleted_and_never_both() {
+        let (mut windows, area, crashed) = two_windows();
+        for round in 0..150 {
+            let dir = left_folder(&area, format!("{round}.rawdawg"), Some(&crashed));
+            // held from before the other one looks, or not; it stays, or is deleted
+            let (first, stays) = (round % 3 != 0, round % 5 == 0);
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                let discard = s.spawn(|| {
+                    let before = first.then(|| ProjectLock::acquire_left_as(&dir, false, of(&windows[0])).unwrap());
+                    start.wait();
+                    let Some(lock) = before.or_else(|| ProjectLock::acquire_left_as(&dir, false, of(&windows[0])).ok()) else { return None };
+                    Some(lock.end_working(|_| stays))
+                });
+                start.wait();
+                let recovered = loop {
+                    match ProjectLock::acquire_left_as(&dir, false, of(&windows[1])) {
+                        Ok(lock) => break Some(lock),
+                        Err(LockError::Held(by)) => assert_eq!(by.pid, windows[0].id()),
+                        Err(LockError::Gone(_)) => break None,
+                        Err(e) => panic!("{round}: {e}"),
+                    }
+                };
+                // (whoever has it now has all of it, and keeps it)
+                let discarded = discard.join().unwrap();
+                match &recovered {
+                    Some(lock) => {
+                        assert!(matches!(discarded, None | Some(Ended::Stays)), "{round}: {discarded:?}");
+                        assert_eq!(ProjectLock::read(&dir).as_ref(), Some(&lock.info), "{round}");
+                        assert!(dir.join(crate::persist::PROJECT_FILE).is_file() && std::fs::read_dir(dir.join("recovery/takes")).unwrap().count() == 20, "{round}");
+                    }
+                    None => assert!(discarded == Some(Ended::Deleted) && !dir.exists(), "{round}: {discarded:?}"),
+                }
+            });
+        }
+        windows.iter_mut().for_each(|w| (w.kill().unwrap(), w.wait().unwrap()).0);
+        let _ = std::fs::remove_dir_all(area);
+    }
+
+    #[test]
+    fn a_working_folder_is_ended_only_by_the_one_who_has_it() {
+        let (mut windows, area, _) = two_windows();
+        let dir = area.join("Mine.rawdawg");
+        let mine = ProjectLock::acquire_working(&dir, false).unwrap();
+        // taken over: nothing is touched, and its lock stays
+        let theirs = ProjectLock::acquire_left_as(&dir, true, of(&windows[0])).unwrap();
+        assert_eq!(mine.end_working(|_| panic!("not ours")), Ended::NotOurs);
+        assert_eq!(ProjectLock::read(&dir).as_ref(), Some(&theirs.info));
+        // it stays, let go of
+        assert_eq!(theirs.end_working(|at| at == dir), Ended::Stays);
+        assert!(dir.is_dir() && ProjectLock::read(&dir).is_none());
+        // another window that never lets go of the guard: it is left like after a crash
+        let mine = ProjectLock::acquire_left(&dir, false).unwrap();
+        let info = mine.info.clone();
+        let busy = WorkingGuard::hold(&dir, GUARD_WAIT).unwrap();
+        assert_eq!(mine.end_working_within(|_| panic!("not certain"), Duration::from_millis(50)), Ended::NotOurs);
+        assert_eq!(ProjectLock::read(&dir), Some(info));
+        drop(busy);
+        // let go by dropping it, and deleted
+        drop(ProjectLock::acquire_left(&dir, false).unwrap());
+        assert!(ProjectLock::read(&dir).is_none());
+        assert_eq!(ProjectLock::acquire_left(&dir, false).unwrap().end_working(|_| false), Ended::Deleted);
+        assert!(matches!(ProjectLock::acquire_left(&dir, true), Err(LockError::Gone(_))) && !dir.exists());
+        // the folder of a project the user saved is never deleted this way
+        let saved = left_folder(&area, "Song.rawdawg".into(), None);
+        assert_eq!(ProjectLock::acquire(&saved, false).unwrap().end_working(|_| false), Ended::NotOurs);
+        assert!(saved.join(crate::persist::PROJECT_FILE).is_file() && ProjectLock::read(&saved).is_none());
+        windows.iter_mut().for_each(|w| (w.kill().unwrap(), w.wait().unwrap()).0);
+        let _ = std::fs::remove_dir_all(area);
     }
 }

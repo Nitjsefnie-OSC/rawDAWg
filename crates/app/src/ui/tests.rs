@@ -3790,6 +3790,8 @@ fn a_never_saved_project_that_another_window_holds_is_left_as_it_is() {
     let _ = std::fs::remove_dir_all(&root);
     let other = root.join("Other.rawdawg");
     rawdawg_project::save_project_dir(&other, &Harness::new(None).app.project).unwrap();
+    let sample = root.join("Kick.wav");
+    a_wav(&sample);
     for (n, how) in ["save as", "new", "open", "close", "discard and close", "recover another"].into_iter().enumerate() {
         for take in [true, false] {
             let unsaved = root.join(format!("unsaved-{n}-{take}"));
@@ -3806,8 +3808,16 @@ fn a_never_saved_project_that_another_window_holds_is_left_as_it_is() {
             assert!(b.app.files.recovery.is_empty(), "in use: not offered");
             assert!(b.app.open_project_checked(working.clone()));
             assert!(b.app.files.read_only.is_some() && b.app.is_never_saved(), "{}", b.app.status_line);
-            add_track(&mut b, "Mine");
+            let track = add_track(&mut b, "Mine");
             b.app.autosave_now(&working);
+            // (review 6572885127: its media and recordings went into the other one's folder, and were
+            // deleted with it)
+            assert!(b.app.import_asset_only(&sample).is_err_and(|e| e.contains("Another rawDAWg window has the folder")));
+            b.app.import_file_as_channel(&sample);
+            assert!(b.app.status_line.contains("Another rawDAWg window has the folder"), "{}", b.app.status_line);
+            b.app.start_audio_take(0, 0, 0.0, 48_000, track);
+            assert!(b.app.record.audio.is_none() && b.app.status_line.contains("Another rawDAWg window has the folder"), "{}", b.app.status_line);
+            assert!(b.app.project.assets.is_empty());
             match how {
                 "save as" => {
                     let copy = root.join(format!("Copy {take}.rawdawg"));
@@ -3840,34 +3850,166 @@ fn a_never_saved_project_that_another_window_holds_is_left_as_it_is() {
             assert!(tree(&working) == before, "{how}, a take: {take}: once closed");
         }
     }
-    // held until another window took it over: from then on it is that one's
-    let unsaved = root.join("taken over");
-    let (mut a, working, ..) = never_saved_with_a_left_take(&unsaved);
+    // held until another window took it over, just before or while Save As was writing the copy: from then
+    // on it is that one's, with the autosave and the recordings, placed or not, that this one made in it
+    for (n, how) in ["save as", "during a save as", "new", "open", "close", "discard and close"].into_iter().enumerate() {
+        let (mut a, taken, ..) = never_saved_with_a_left_take(&root.join(format!("taken over-{n}")));
+        let track = add_track(&mut a, "Guitar");
+        let (_, placed) = record_audio(&mut a, track);
+        a.app.autosave_now(&taken);
+        assert!(a.app.files.placed_takes.len() == 1 && a.app.files.session_autosaves.len() == 1 && placed.is_file(), "{}", a.app.status_line);
+        if how != "during a save as" {
+            foreign_lock(&taken);
+        }
+        let mut before = tree(&taken);
+        match how {
+            "save as" | "during a save as" => {
+                let copy = root.join(format!("Copy of a taken one {n}.rawdawg"));
+                a.app.start_save(copy.clone(), None);
+                foreign_lock(&taken);
+                before = tree(&taken);
+                a.settle_workers();
+                assert_eq!(a.app.project_path, Some(copy), "{}", a.app.status_line);
+            }
+            "new" => a.app.new_project(),
+            "open" => assert!(a.app.open_project_checked(other.clone())),
+            "close" => {
+                a.app.history.mark_saved();
+                eframe::App::on_exit(&mut a.app);
+            }
+            _ => assert!(!a.app.give_up_session_work()),
+        }
+        assert!(tree(&taken) == before, "{how}: {}", a.app.status_line);
+        drop(a);
+        assert!(tree(&taken) == before, "{how}: once closed");
+    }
+    // a recording that was under way then stays where it is, and this window says so
+    let (mut a, working, ..) = never_saved_with_a_left_take(&root.join("under way"));
+    let track = add_track(&mut a, "Guitar");
+    let assets = tree(&working.join("assets"));
+    let (mut producer, queues) = rawdawg_audio_io::capture::CaptureProducer::new(1, rawdawg_audio_io::capture::InputChannels::Mono(0)).unwrap();
+    let writer = rawdawg_audio_io::capture_writer::CaptureWriter::start(&working, queues.writer, 48_000, 0).unwrap();
+    let wav = writer.wav_path.clone();
+    producer.push_interleaved(&vec![0.3f32; 24_000]);
+    producer.flush_partial();
+    a.app.record.audio = Some(super::recording::AudioTake { writer, track, start_frame: 0, sample_rate: 48_000 });
     foreign_lock(&working);
-    let before = tree(&working);
-    a.app.new_project();
-    assert!(tree(&working) == before, "{}", a.app.status_line);
+    a.app.finish_audio_take();
+    assert!(a.app.status_line.contains("could not be placed") && a.app.status_line.contains(&wav.display().to_string()), "{}", a.app.status_line);
+    assert!(wav.is_file() && a.app.project.clips.is_empty() && tree(&working.join("assets")) == assets);
     drop(a);
-    // taken over while Save As was writing the copy
-    let unsaved_too = root.join("taken over during a save");
-    let (mut a, taken, ..) = never_saved_with_a_left_take(&unsaved_too);
-    let copy = root.join("Copy of a taken one.rawdawg");
-    a.app.start_save(copy.clone(), None);
-    foreign_lock(&taken);
-    let before_too = tree(&taken);
-    a.settle_workers();
-    assert_eq!(a.app.project_path, Some(copy), "{}", a.app.status_line);
-    assert!(tree(&taken) == before_too, "{}", a.app.status_line);
+    let unsaved = root.join("offered");
+    let (a, working, ..) = never_saved_with_a_left_take(&unsaved);
     drop(a);
-    assert!(tree(&taken) == before_too);
     // offered for its recording, and taken by another window before Discard was clicked
-    std::fs::remove_file(lock_file(&working)).unwrap();
     let mut b = Harness::with_recovery_dir(None, None, unsaved.clone());
     assert_eq!(b.app.files.recovery.len(), 1);
     foreign_lock(&working);
     let before = tree(&working);
     b.app.discard_recovery();
     assert!(tree(&working) == before && b.app.status_line.contains("another rawDAWg window"), "{}", b.app.status_line);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_never_saved_project_is_let_go_and_deleted_in_one_step_for_every_other_window() {
+    // review of 2026-12-31 (6572903175): the lock was let go first, so another window could take the
+    // folder and open the project just before it was deleted
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-one-step-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let other = root.join("Other.rawdawg");
+    rawdawg_project::save_project_dir(&other, &Harness::new(None).app.project).unwrap();
+    for (n, how) in ["save as", "new", "open", "close"].into_iter().enumerate() {
+        for taken in [true, false] {
+            let case = format!("{how}, taken: {taken}");
+            let unsaved = root.join(format!("unsaved-{n}-{taken}"));
+            let mut a = Harness::with_recovery_dir(None, None, unsaved.clone());
+            let working = a.app.working_dir().unwrap();
+            // another window is just taking the folder over, or looks and lets it be: it has the guard
+            // while this one gets there
+            let guard = std::fs::File::options().write(true).open(unsaved.join(rawdawg_project::lock::WORKING_GUARD)).unwrap();
+            guard.lock().unwrap();
+            let theirs = working.clone();
+            let window = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                // nothing has happened to it meanwhile
+                let whole = theirs.join("project.json").is_file();
+                if taken {
+                    foreign_lock(&theirs);
+                }
+                let held = locked(&theirs);
+                drop(guard);
+                (whole, held)
+            });
+            match how {
+                "save as" => {
+                    let copy = root.join(format!("Copy {taken}.rawdawg"));
+                    a.app.start_save(copy.clone(), None);
+                    a.settle_workers();
+                    assert_eq!(a.app.project_path, Some(copy), "{}", a.app.status_line);
+                }
+                "new" => a.app.new_project(),
+                "open" => assert!(a.app.open_project_checked(other.clone())),
+                _ => {
+                    a.app.history.mark_saved();
+                    eframe::App::on_exit(&mut a.app);
+                }
+            }
+            assert_eq!(window.join().unwrap(), (true, true), "{case}: held until the end");
+            assert_eq!(working.join("project.json").is_file(), taken, "{case}: {}", a.app.status_line);
+            assert_eq!(working.exists() && locked(&working), taken, "{case}");
+        }
+    }
+    // two windows were offered the same crash: one discarded it, and the other one's Recover, Discard or
+    // Open does not make its folder again
+    for how in ["recover", "discard", "open"] {
+        let unsaved = root.join(format!("crash-{how}"));
+        let (a, working, ..) = never_saved_with_a_left_take(&unsaved);
+        drop(a);
+        let mut windows = [(); 2].map(|()| Harness::with_recovery_dir(None, None, unsaved.clone()));
+        assert!(windows.iter().all(|w| w.app.files.recovery.len() == 1));
+        windows[0].app.discard_recovery();
+        assert!(!working.exists());
+        let b = &mut windows[1];
+        let c = b.app.files.recovery[0].clone();
+        match how {
+            "recover" => {
+                b.app.recover_from(&c);
+                assert!(b.app.status_line.contains("is gone"), "{}", b.app.status_line);
+            }
+            "discard" => b.app.discard_recovery(),
+            _ => assert!(!b.app.open_project_checked(working.clone())),
+        }
+        assert!(!working.exists() && b.app.project_path.is_none() && (how == "open" || b.app.files.recovery.is_empty()), "{how}");
+    }
+    // nor does a window that had it open read-only, and takes it over once its owner has left. One that
+    // opened it, or took it over while it was there, deletes it when it goes on, as its own
+    for how in ["gone", "taken over", "opened"] {
+        let unsaved = root.join(format!("left-{how}"));
+        let mut a = Harness::with_recovery_dir(None, None, unsaved.clone());
+        let working = a.app.working_dir().unwrap();
+        a.app.files.lock = None;
+        if how != "opened" {
+            foreign_lock(&working);
+        }
+        let mut b = Harness::with_recovery_dir(None, None, unsaved);
+        assert!(b.app.open_project_checked(working.clone()), "{}", b.app.status_line);
+        assert_eq!(b.app.files.read_only.is_some(), how != "opened", "{how}");
+        if how == "gone" {
+            std::fs::remove_dir_all(&working).unwrap();
+        }
+        if how != "opened" {
+            b.app.take_over_lock();
+        }
+        if how == "gone" {
+            assert!(!working.exists() && b.app.files.lock.is_none() && b.app.files.read_only.is_some());
+            assert!(b.app.status_line.contains("is gone"), "{}", b.app.status_line);
+        } else {
+            assert!(b.app.files.lock.is_some() && b.app.files.read_only.is_none(), "{how}: {}", b.app.status_line);
+            b.app.new_project();
+            assert!(!working.exists(), "{how}: {}", b.app.status_line);
+        }
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -16132,7 +16274,7 @@ fn startup_locks_a_project_before_it_reads_it() {
     // between the two), also when started on its manifest
     for start in [song.clone(), song.join("project.json")] {
         let locked_when_read = std::cell::Cell::new(false);
-        let opened = super::open_at_start(&start, &|| locked_when_read.set(rawdawg_project::lock::ProjectLock::read(&song).is_some()));
+        let opened = super::open_at_start(&start, None, &|| locked_when_read.set(rawdawg_project::lock::ProjectLock::read(&song).is_some()));
         assert!(locked_when_read.get(), "locked before it is read ({})", start.display());
         assert_eq!(opened.project.name, "Song");
         assert_eq!(opened.dir.as_deref(), Some(song.as_path()));

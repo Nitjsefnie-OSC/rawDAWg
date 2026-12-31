@@ -334,7 +334,9 @@ against it.
   (an owner record published by a rename under an OS file lock, a session bound to the
   manifest it read, lock refresh for other machines) was built in this PR's rounds 19–22 and
   is kept on the branch `feat/project-lock-protocol` (commit `7c93f7a`) for a change of its
-  own; see the 2026-12-01 amendment.
+  own; see the 2026-12-01 amendment. (Since 2026-12-31 the folders of never-saved projects, which
+  windows also delete, change hands under one OS file lock beside them: see
+  `docs/plans/finished-takes-are-kept.md`, design 5. Projects the user saved are as described here.)
 
 ## Alternatives
 

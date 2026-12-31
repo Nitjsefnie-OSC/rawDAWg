@@ -665,12 +665,13 @@ impl App {
         }
     }
 
-    fn start_audio_take(&mut self, frame: i64, out_latency: i64, in_latency_s: f64, sample_rate: u32, track: TrackId) {
+    pub(crate) fn start_audio_take(&mut self, frame: i64, out_latency: i64, in_latency_s: f64, sample_rate: u32, track: TrackId) {
         if self.held_for_saving() {
             return;
         }
+        self.status_line.clear();
         let Some(dir) = self.working_dir() else {
-            self.status_line = "No writable folder for the recording".into();
+            self.status_line = self.why_no_folder("the recording");
             return;
         };
         let in_latency = (in_latency_s * f64::from(sample_rate)).round() as i64;
@@ -736,8 +737,9 @@ impl App {
     /// first of them that goes in.
     fn place_take_on(&mut self, audio: &RecordedAudio, recovered: Option<&Track>) -> bool {
         let RecordedAudio { ref wav_path, ref journal_path, clip, track, start_frame, frames, lost, sample_rate } = *audio;
+        self.status_line.clear();
         let Some(dir) = self.working_dir() else {
-            self.status_line = format!("The recording could not be placed: no writable project folder. It stays in {}", wav_path.display());
+            self.status_line = format!("The recording could not be placed: {}. It stays in {}", self.why_no_folder("it"), wav_path.display());
             return false;
         };
         let asset = match rawdawg_project::assets::import_asset(&dir, wav_path) {
