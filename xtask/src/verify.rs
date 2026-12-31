@@ -1102,6 +1102,28 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
         check_audio_systems(&built, cfg!(target_os = "windows"))?;
         Ok((built.join(", "), None))
     }));
+    #[cfg(target_os = "linux")]
+    {
+        const HL15: &str = "HL-15 a saved project that is mounted among the never-saved ones is never deleted";
+        // (in user and mount namespaces of its own: no root, and nothing is left mounted)
+        let apart = |script: &str| Command::new("unshare").args(["-rm", "sh", "-c", script]).current_dir(root).output();
+        let dir = std::env::temp_dir().join(format!("rawdawg-verify-mount-{}", std::process::id()));
+        let probe = std::fs::create_dir_all(&dir).is_ok() && apart(&format!("mount --bind '{0}' '{0}'", dir.display())).is_ok_and(|o| o.status.success());
+        let _ = std::fs::remove_dir(&dir);
+        if probe {
+            checks.push(check(HL15, &["IO-04"], || {
+                let o = apart("cargo test --locked -q -p rawdawg --bin rawdawg a_saved_project_mounted_in_the_never_saved_area -- --ignored")?;
+                let text = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+                if !o.status.success() || !text.contains("1 passed") {
+                    let tail: Vec<&str> = text.lines().filter(|l| ["panicked", "FAILED", "error", "assertion"].iter().any(|w| l.contains(w))).take(8).collect();
+                    bail!("the test failed: {}", tail.join(" | "));
+                }
+                Ok(("opened by its path and by the mount, left in every way".into(), None))
+            }));
+        } else {
+            checks.push(blocked(HL15, &["IO-04"], "no bind mounts here (unshare -rm): needs unprivileged user namespaces"));
+        }
+    }
     checks
 }
 

@@ -18,6 +18,10 @@ pub const STALE_AFTER: Duration = Duration::from_secs(6 * 3600);
 /// The file beside the never-saved projects' folders whose OS lock is held while one of them changes
 /// hands or is deleted. It is empty and stays.
 pub const WORKING_GUARD: &str = "folders.lock";
+/// The file in a never-saved project's folder that says rawDAWg made it for one: it holds the folder's
+/// name. Only a folder with it is ever deleted ([`ProjectLock::end_working`]). That a folder lies in the
+/// per-user area is no proof: a saved project can be mounted there (review 6577347864).
+pub const WORKING_MARK: &str = "never-saved";
 /// How long another window may hold [`WORKING_GUARD`] (it deletes a folder) before we give up.
 const GUARD_WAIT: Duration = Duration::from_secs(5);
 
@@ -53,8 +57,16 @@ pub enum Ended {
     Deleted,
     /// It stays, and nobody holds it.
     Stays,
+    /// It stays, and nobody holds it: nothing says that rawDAWg made it ([`WORKING_MARK`]), so what is in
+    /// it is not ours to delete.
+    NotMade,
     /// Nothing in it was touched: another window has taken it over, or it could not be told.
     NotOurs,
+}
+
+/// Whether rawDAWg made the folder `dir` for a never-saved project ([`WORKING_MARK`]).
+pub fn is_made_working(dir: &Path) -> bool {
+    std::fs::read(dir.join(WORKING_MARK)).is_ok_and(|name| dir.file_name().is_some_and(|n| n.to_string_lossy().as_bytes() == name))
 }
 
 /// The guard of the never-saved projects' folders, held until dropped. `None` where the file system
@@ -241,7 +253,15 @@ impl ProjectLock {
             std::fs::create_dir_all(area).map_err(|e| LockError::Io(e.to_string()))?;
         }
         let _guard = WorkingGuard::hold(dir, GUARD_WAIT)?;
-        std::fs::create_dir_all(dir).map_err(|e| LockError::Io(e.to_string()))?;
+        match std::fs::create_dir(dir) {
+            Ok(()) => {
+                let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                std::fs::write(dir.join(WORKING_MARK), name.as_bytes()).map_err(|e| LockError::Io(e.to_string()))?;
+            }
+            // (one that was there already is not marked: it need not be ours)
+            Err(_) if dir.is_dir() => {}
+            Err(e) => return Err(LockError::Io(e.to_string())),
+        }
         Self::write(dir, force, LockInfo::ours(), true)
     }
 
@@ -263,8 +283,9 @@ impl ProjectLock {
     }
 
     /// This session is done with its working folder. While it is certainly ours, and nobody can take
-    /// it, `finish` clears up in it and answers whether it has to stay; else it is deleted, and only
-    /// then let go. Nothing in it is touched when another window has taken it over.
+    /// it, `finish` clears up in it and answers whether it has to stay; else it is deleted, if rawDAWg
+    /// made it ([`WORKING_MARK`]), and only then let go. Nothing in it is touched when another window has
+    /// taken it over.
     pub fn end_working(self, finish: impl FnOnce(&Path) -> bool) -> Ended {
         self.end_working_within(finish, GUARD_WAIT)
     }
@@ -284,6 +305,9 @@ impl ProjectLock {
         }
         if finish(&dir) {
             return self.let_go(Ended::Stays);
+        }
+        if !is_made_working(&dir) {
+            return self.let_go(Ended::NotMade);
         }
         let _ = std::fs::remove_dir_all(&dir);
         self.let_go(Ended::Deleted)
@@ -470,6 +494,7 @@ mod tests {
         let dir = area.join(name);
         std::fs::create_dir_all(dir.join("recovery/takes")).unwrap();
         std::fs::write(dir.join(crate::persist::PROJECT_FILE), "{}").unwrap();
+        std::fs::write(dir.join(WORKING_MARK), dir.file_name().unwrap().to_str().unwrap()).unwrap();
         for i in 0..20 {
             std::fs::write(dir.join(format!("recovery/takes/{i}.wav")), "sound").unwrap();
         }
@@ -569,6 +594,20 @@ mod tests {
         assert!(ProjectLock::read(&dir).is_none());
         assert_eq!(ProjectLock::acquire_left(&dir, false).unwrap().end_working(|_| false), Ended::Deleted);
         assert!(matches!(ProjectLock::acquire_left(&dir, true), Err(LockError::Gone(_))) && !dir.exists());
+        // nor is a folder deleted that rawDAWg did not make here: without the mark, or with that of another
+        // folder (it is a copy), also when a window took it for its own
+        for mark in [None, Some("Mine.rawdawg"), Some("")] {
+            let found = left_folder(&area, "Found.rawdawg".into(), None);
+            std::fs::remove_file(found.join(WORKING_MARK)).unwrap();
+            if let Some(mark) = mark {
+                std::fs::write(found.join(WORKING_MARK), mark).unwrap();
+            }
+            for lock in [ProjectLock::acquire_left, ProjectLock::acquire_working] {
+                assert_eq!(lock(&found, false).unwrap().end_working(|_| false), Ended::NotMade, "{mark:?}");
+                assert!(ProjectLock::read(&found).is_none() && std::fs::read_dir(found.join("recovery/takes")).unwrap().count() == 20);
+            }
+            std::fs::remove_dir_all(found).unwrap();
+        }
         // the folder of a project the user saved is never deleted this way
         let saved = left_folder(&area, "Song.rawdawg".into(), None);
         assert_eq!(ProjectLock::acquire(&saved, false).unwrap().end_working(|_| false), Ended::NotOurs);

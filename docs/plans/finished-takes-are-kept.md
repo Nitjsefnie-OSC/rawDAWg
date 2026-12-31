@@ -63,6 +63,14 @@ engine, the recorder, the recorded files, the alignment of takes, the project fo
      and a second window recorded into it (review 6574113004). A link in the area is no such folder: a
      project opened by one goes by the folder it leads to, and is a saved one, which nothing deletes
      (review 6574531692). The offer at the start passes over it too.
+   - Lying in the per-user area does not make a folder ours to delete: a saved project can be mounted
+     there, and New deleted it (review 6577347864). rawDAWg marks each folder it makes for a never-saved
+     project, with a file `never-saved` that holds the folder's name (`lock::WORKING_MARK`), and only a
+     marked folder is ever deleted (`ProjectLock::end_working`). By another path only a marked folder is
+     taken for a never-saved project's, and in the area only one with such a name (the project's id).
+   - The folders that rawDAWg made before there was a mark are still offered after a crash. They are
+     never deleted: the autosaves go, a recording goes once it is saved or discarded, the lock goes, and
+     the rest stays there. **Discard** says so, with the path.
    - The session ends with such a project in one step (`App::end_never_saved`, for New, Open, a close, a
      recovery and Save As): the files of its placed takes, its autosaves and the folder go, or the folder
      stays for a take, and only then is the lock let go. All of it only if the folder is still ours
@@ -98,6 +106,7 @@ engine, the recorder, the recorded files, the alignment of takes, the project fo
 - No window changes or deletes a never-saved project's folder that another one holds. (A recording
   under way when another window takes the folder over is written to its end there.)
 - A never-saved project's folder is recovered whole or deleted, never both, and by one window.
+- Only a folder that rawDAWg itself made for a never-saved project is deleted, and it can tell.
 - What cannot be read is never taken for nothing.
 - A MIDI take leaves the app's memory only when the project has it, or the user discarded it.
 - A take goes in as one undo step, and never among the notes of a pattern or channel it was not
@@ -112,7 +121,8 @@ a never-saved project saved, closed or replaced while its working folder holds a
 be placed (that disk full as well); a Save As that cannot copy the take; a journal cut short, empty or
 unreadable, or the folder of the takes; a never-saved project open read-only in a second window, or
 taken over by it, at any moment, also while this one saves or deletes it, and whichever path it was
-opened by; two windows that recover,
+opened by; a saved project that is linked or mounted in the area of the never-saved ones, under any
+name; two windows that recover,
 discard or open the same one at once; a crash while recording into a never-saved project; a crash after the take was placed and
 before the project was saved, with autosaves from before or after it, whichever way their offer is
 answered; an open that fails while such a take is in the open project.
@@ -129,6 +139,8 @@ answered; an open that fails while such a take is in the open project.
   folder stays, and the next start offers it.
 - Where the per-user area has no OS file locks (some network homes), two windows can still get one
   folder in the same instant, as before. An older rawDAWg does not know of `folders.lock` either.
+- A folder of a never-saved project from before the mark stays on the disk once the project is saved or
+  discarded, with its media, until the user deletes it. It is not offered again.
 - An autosave asks who holds the folder just before it is written, not while. One written in the instant
   of a take-over is one more autosave there.
 - An audio take that cannot be imported is tried again on the next open, not in the same session.
@@ -155,7 +167,9 @@ capture writer, fed by a mock input.
 | `a_never_saved_project_that_another_window_holds_is_left_as_it_is` | every file of the folder before and after an import, a recording, an autosave and then Save As, New, Open, a close, giving up the work and recovering another project, with a take in it and without; the same after the folder was taken over, with an autosave and a placed take of this window in it; a recording under way then; Discard after another window took the offered project |
 | `a_never_saved_project_is_let_go_and_deleted_in_one_step_for_every_other_window` | another window that is just taking the folder over, or only looks, for each way to leave; Recover, Discard and Open of a project that another window discarded; a folder opened or taken over, which goes with that window, or is gone by then, by its path, a link to it, to its `project.json` or to the area, also at startup; saved projects by a link |
 | `a_saved_project_stays_one_by_whichever_link_it_is_opened` | a saved project with a recording that a crash left, opened by its path, a link, a link in the area, a link to that, and a folder in a linked one; left by New, Open, a close and Save As: the project, that recording and its journal stay (Save As takes them along); a link in the area is not offered at the start |
-| `lock.rs`: `of_two_windows_that_want_a_left_folder_one_gets_it`, `a_left_folder_is_recovered_whole_or_deleted_and_never_both`, `a_working_folder_is_ended_only_by_the_one_who_has_it` | hundreds of races of two threads that stand for two live processes; taken over, let go, a busy guard, a saved project |
+| `a_saved_project_that_the_never_saved_area_shows_too_is_never_deleted` | a saved project with a recording that a crash left, that is also a folder of the area, under a name of its own or one like a never-saved project's; opened by either path, also at startup, and offered; left by New, Open, a close, Save As, Recover then New, and Discard: every file of the project stays, and the recording unless it was saved or discarded |
+| `a_saved_project_mounted_in_the_never_saved_area_is_never_deleted` | the same with a real bind mount (HL-15) |
+| `lock.rs`: `of_two_windows_that_want_a_left_folder_one_gets_it`, `a_left_folder_is_recovered_whole_or_deleted_and_never_both`, `a_working_folder_is_ended_only_by_the_one_who_has_it` | hundreds of races of two threads that stand for two live processes; taken over, let go, a busy guard, a saved project; a folder without the mark, or with that of another |
 | `a_recording_whose_journal_cannot_be_read_is_never_deleted_with_its_project` | a journal cut short, empty, and unreadable, for Save As, New, Open and a close: the WAV, what is said, the offer, Recover, Save As again, and the journal back; what keeps nothing |
 | `a_recording_that_was_never_saved_comes_back_whatever_is_done_with_an_older_autosave` | a placed take, a crash, an autosave from before it: all three answers, a second crash, then Save |
 | `a_recording_that_the_recovered_autosave_has_is_not_brought_back_twice` | an autosave from after it, recovered or not |
@@ -203,6 +217,9 @@ After review 6574113004 (a folder opened by another path), 5 mutations, all caug
 
 After review 6574531692 (a saved project opened by a link in the area), 5 mutations, all caught.
 
-Not run: such a folder through a bind mount, or through a link on Windows.
+After review 6577347864 (a saved project mounted in the area), 12 mutations, all caught, one of them only after
+a case was added (the autosaves of a project that is discarded).
+
+Not run: such a folder through a link or a mount on Windows.
 
 Not run: a recording from a real input device or MIDI keyboard (HW-01, MIDI-01, E2E-03).

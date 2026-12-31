@@ -7,10 +7,11 @@
 use super::{App, EditorView, EngineCommand};
 use crate::theme;
 use rawdawg_audio_io::capture_writer::{LeftTake, LeftTakes};
-use rawdawg_project::lock::{Ended, LockError, ProjectLock};
+use rawdawg_project::lock::{Ended, LockError, ProjectLock, is_made_working};
 use rawdawg_project::persist::{PersistError, RecoveryCandidate};
 use rawdawg_project::place::FolderId;
 use rawdawg_project::{Command, History, Project};
+use rawdawg_types::ProjectId;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -407,16 +408,19 @@ impl App {
     }
 
     /// Whether `dir` ([`Self::project_dir`]) is the folder of a never-saved project: one of the per-user
-    /// area `root`. Everything that treats the two kinds apart asks this: the lock, what may be written
-    /// and offered, and what is deleted at the end.
+    /// area `root` with such a name (the project's id). Everything that treats the two kinds apart asks
+    /// this: the lock, what may be written and offered, and how a session with it ends. It goes by the name
+    /// alone, which stays when another window deletes the folder. What is deleted needs more: that rawDAWg
+    /// made it ([`is_made_working`]).
     fn is_working_folder(root: Option<&Path>, dir: &Path) -> bool {
-        root.is_some_and(|root| dir.parent() == Some(root))
+        let named = || dir.extension().is_some_and(|e| e == "rawdawg") && dir.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.parse::<ProjectId>().is_ok());
+        root.is_some_and(|root| dir.parent() == Some(root)) && named()
     }
 
     /// The folders of never-saved projects in the area `root`. (A link in there to another folder is none.)
     fn working_folders(root: &Path) -> impl Iterator<Item = PathBuf> {
         let folders = std::fs::read_dir(root).into_iter().flatten().flatten();
-        folders.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path())
+        folders.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).filter(|dir| Self::is_working_folder(Some(root), dir))
     }
 
     /// The folder of the project at `path` (the folder, its `project.json` or marker), by the one name
@@ -425,14 +429,17 @@ impl App {
     ///   link, a mount). By another one it was taken for a saved project, and another window recorded
     ///   into it (review 6574113004);
     /// - a saved project's has none in there. By a link in the area it was taken for a never-saved one,
-    ///   and leaving it deleted a recovered recording (review 6574531692).
+    ///   and leaving it deleted a recovered recording (review 6574531692). Where the area shows it as a
+    ///   folder of its own (a mount), it is one that rawDAWg did not make (review 6577347864).
     pub(crate) fn project_dir(unsaved_root: Option<&Path>, path: &Path) -> Result<PathBuf, PersistError> {
         let dir = crate::prefs::absolute(&rawdawg_project::persist::resolve_project_dir(path)?);
-        let working = unsaved_root.zip(FolderId::at(&dir)).and_then(|(root, id)| Self::working_folders(root).find(|folder| FolderId::at(folder).as_ref() == Some(&id)));
+        let working = unsaved_root
+            .zip(FolderId::at(&dir))
+            .and_then(|(root, id)| Self::working_folders(root).find(|folder| is_made_working(folder) && FolderId::at(folder).as_ref() == Some(&id)));
         if let Some(working) = working {
             return Ok(working);
         }
-        if Self::is_working_folder(unsaved_root, &dir) && dir.is_symlink() {
+        if unsaved_root.is_some_and(|root| dir.parent() == Some(root)) && dir.is_symlink() {
             return std::fs::canonicalize(&dir).map_err(|source| PersistError::Io { path: dir, source });
         }
         Ok(dir)
@@ -447,11 +454,13 @@ impl App {
     /// This session is done with a never-saved project and lets go of its folder: the files of its
     /// placed `takes` and its `autosaves` go, and the folder with them, unless it has to stay for a
     /// recording that is not in the project (`keep`, [`Self::stays_for_a_take`]). Whether it does. All
-    /// of it only as long as the folder is ours, and nobody can take it before it is gone.
+    /// of it only as long as the folder is ours, and nobody can take it before it is gone. In one that
+    /// rawDAWg did not mark as made by it (an earlier version made it, or it is somebody's), nothing goes
+    /// but the takes this session made and the autosaves: recovered takes stay, as in a saved project.
     fn end_never_saved(lock: Option<ProjectLock>, takes: Vec<super::recording::PlacedTake>, mut autosaves: Vec<PathBuf>, keep: Option<&Project>) -> bool {
         let Some(lock) = lock else { return false };
         let ended = lock.end_working(|dir| {
-            Self::forget_placed_takes(takes, false);
+            Self::forget_placed_takes(takes, keep.is_some() && !is_made_working(dir));
             let stays = keep.is_some_and(|project| Self::stays_for_a_take(dir, project, &mut autosaves));
             Self::forget_autosaves(autosaves);
             stays
@@ -845,7 +854,15 @@ impl App {
             // with its lock or not at all: another window may have taken it meanwhile
             match ProjectLock::acquire_left(&c.dir, false) {
                 Ok(held) => {
-                    held.end_working(|_| false);
+                    // (what is offered goes in any case, or it would be offered again)
+                    let ended = held.end_working(|dir| {
+                        Self::forget_autosaves(autosave_paths(dir));
+                        let _ = std::fs::remove_dir_all(rawdawg_audio_io::capture_writer::takes_dir(dir));
+                        false
+                    });
+                    if ended == Ended::NotMade {
+                        self.status_line = format!("Discarded. The project's folder is not one that this rawDAWg made, so it stays: {}", c.dir.display());
+                    }
                 }
                 Err(LockError::Gone(_)) => {}
                 Err(LockError::Held(_)) => self.status_line = "That project was recovered in another rawDAWg window".to_owned(),

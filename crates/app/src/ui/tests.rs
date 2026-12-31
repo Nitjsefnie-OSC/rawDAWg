@@ -4114,6 +4114,120 @@ fn a_saved_project_stays_one_by_whichever_link_it_is_opened() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A saved project with a recording that a crash left, which the never-saved projects' area also shows as
+/// a folder of its own (`show` puts the first there as the second): however it is opened and left, it
+/// stays.
+#[cfg(unix)]
+fn a_saved_project_shown_in_the_area_stays(root: &std::path::Path, show: &dyn Fn(&std::path::Path, &std::path::Path)) {
+    let _ = std::fs::remove_dir_all(root);
+    let other = root.join("Other.rawdawg");
+    rawdawg_project::save_project_dir(&other, &Harness::new(None).app.project).unwrap();
+    // (the second is called like the folder of a never-saved project)
+    for (name, named_alike) in [("Song.rawdawg".to_owned(), false), (format!("{}.rawdawg", rawdawg_types::ProjectId::new()), true)] {
+        for how in ["new", "open", "close", "save as", "recover and new", "discard"] {
+            for by_the_area in [false, true] {
+                let case = format!("{name}, {how}, by the area: {by_the_area}");
+                let offered = matches!(how, "recover and new" | "discard");
+                if offered && by_the_area {
+                    continue;
+                }
+                let home = root.join(format!("{how} {named_alike} {by_the_area}"));
+                let (dir, wav, journal) = crash_after_a_take(&home, (false, offered));
+                let mut lock: rawdawg_project::lock::LockInfo = serde_json::from_slice(&std::fs::read(lock_file(&dir)).unwrap()).unwrap();
+                lock.pid = u32::MAX - 7;
+                std::fs::write(lock_file(&dir), serde_json::to_vec(&lock).unwrap()).unwrap();
+                let area = home.join("area");
+                std::fs::create_dir_all(&area).unwrap();
+                let shown = area.join(&name);
+                show(&dir, &shown);
+                assert!(shown.join("project.json").is_file() && !shown.is_symlink());
+                let kept = || tree(&dir).into_iter().filter(|(p, _)| !p.starts_with(dir.join("recovery"))).collect::<Vec<_>>();
+                let before = kept();
+                let mut h = Harness::with_recovery_dir(None, None, area.clone());
+                // (by that name it can be one that an earlier rawDAWg made, which marked none)
+                assert_eq!(h.app.files.recovery.len(), usize::from(named_alike), "{case}");
+                if offered {
+                    let Some(c) = h.app.files.recovery.first().cloned() else { continue };
+                    if how == "discard" {
+                        h.app.discard_recovery();
+                        assert!(h.app.status_line.contains("so it stays"), "{case}: {}", h.app.status_line);
+                    } else {
+                        h.app.recover_from(&c);
+                        assert!(h.app.is_never_saved(), "{case}: {}", h.app.status_line);
+                    }
+                } else {
+                    let path = if by_the_area { &shown } else { &dir };
+                    let at_start = super::open_at_start(path, Some(&area), &|| {});
+                    assert_eq!(at_start.dir.as_ref(), Some(path), "{case}");
+                    drop(at_start);
+                    assert!(h.app.open_project_checked(path.clone()), "{case}: {}", h.app.status_line);
+                    assert_eq!(h.app.is_never_saved(), by_the_area && named_alike, "{case}");
+                    assert_eq!(h.app.project.clips.len(), 1, "{case}: {}", h.app.status_line);
+                }
+                match how {
+                    "new" | "recover and new" => h.app.new_project(),
+                    "open" => assert!(h.app.open_project_checked(other.clone())),
+                    "save as" => {
+                        let copy = home.join("Copy.rawdawg");
+                        h.app.start_save(copy.clone(), None);
+                        h.settle_workers();
+                        assert_eq!(h.app.project_path, Some(copy), "{case}: {}", h.app.status_line);
+                    }
+                    "close" => {
+                        h.app.history.mark_saved();
+                        eframe::App::on_exit(&mut h.app);
+                    }
+                    _ => {}
+                }
+                drop(h);
+                let after = kept();
+                assert!(before.iter().all(|f| after.contains(f)), "{case}: all of the project is there");
+                assert!(!locked(&dir), "{case}: let go");
+                // (Save As has the recording in the copy, and Discard is what the user chose)
+                let take_goes = matches!(how, "save as" | "discard");
+                assert_eq!((wav.exists(), journal.exists()), (!take_goes, !take_goes), "{case}: the recording the crash left");
+                let next = Harness::with_recovery_dir(None, None, area.clone());
+                let autosaves = std::fs::read_dir(dir.join(rawdawg_project::persist::AUTOSAVE_DIR)).map_or(0, |d| d.count());
+                assert!(how != "discard" || autosaves == 0, "{case}: {autosaves} autosaves");
+                assert!(!take_goes || next.app.files.recovery.is_empty(), "{case}: not offered again");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_saved_project_that_the_never_saved_area_shows_too_is_never_deleted() {
+    // review of 2026-12-31 (6577347864): a folder counted as a never-saved project's because it was listed
+    // in the area, so New and a close deleted a saved project that was mounted there. (Here it is moved
+    // there and its own path leads to it, which looks the same: one folder, by two paths, of which only the
+    // identity tells. With a mount: the next test)
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-shown-in-area-{}", std::process::id()));
+    a_saved_project_shown_in_the_area_stays(&root, &|dir, shown| {
+        std::fs::rename(dir, shown).unwrap();
+        linked_to(shown, dir);
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts folders: run it in a mount namespace of its own (unshare -rm); see xtask verify, HL-15"]
+fn a_saved_project_mounted_in_the_never_saved_area_is_never_deleted() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-mounted-in-area-{}", std::process::id()));
+    let mounted = std::cell::RefCell::new(Vec::new());
+    a_saved_project_shown_in_the_area_stays(&root, &|dir, shown| {
+        std::fs::create_dir(shown).unwrap();
+        assert!(std::process::Command::new("mount").arg("--bind").args([dir, shown]).status().unwrap().success());
+        assert_ne!(std::fs::canonicalize(dir).unwrap(), std::fs::canonicalize(shown).unwrap(), "no path tells that they are one");
+        mounted.borrow_mut().push(shown.to_path_buf());
+    });
+    for shown in mounted.into_inner() {
+        assert!(std::process::Command::new("umount").arg(shown).status().unwrap().success());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_recording_whose_journal_cannot_be_read_is_never_deleted_with_its_project() {
     // review of 2026-12-31 (6571584047): it was taken for none, and New, Open, a close and Save As
