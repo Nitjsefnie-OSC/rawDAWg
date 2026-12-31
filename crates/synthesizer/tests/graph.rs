@@ -368,6 +368,151 @@ fn oscillator_node_follows_voice_pitch_and_global_lfo_modulates_all_voices() {
     assert!(loud > 0.05 && quiet < loud * 0.02, "square LFO gates the whole mix: loud {loud} quiet {quiet}");
 }
 
+/// `key` played by a sine patch, almost silent before the voice graph `g`.
+fn play(key: u8, g: SubGraph, total: usize) -> Vec<f32> {
+    let mut p = with_voice_graph(sine_patch(), g);
+    p.layers[0].level_db = -60.0;
+    Harness::new(p).render(total, 256, &[(0, on(1, key, 1.0))]).0
+}
+
+#[test]
+fn an_oscillator_with_a_free_pitch_input_plays_the_note_whatever_else_reads_the_pitch() {
+    // issue #121: Voice in's pitch also wired to another oscillator, and a control value (a
+    // Constant of 0.5, 320 Hz as a pitch) computed between the two
+    let mut g = SubGraph::passthrough(Scope::Voice);
+    let a = g.add_node(NodeKind::Osc, 0.0, 0.0);
+    let c = g.add_node(NodeKind::Const, 0.0, 0.0);
+    let b = g.add_node(NodeKind::Osc, 0.0, 0.0);
+    let gain = g.add_node(NodeKind::Gain, 0.0, 0.0);
+    for o in [a, b] {
+        g.node_mut(o).unwrap().params[0] = 0.0; // sine
+    }
+    g.node_mut(c).unwrap().params[0] = 0.5;
+    g.edges = vec![edge(1, 2, a.0, 0), edge(c.0, 0, gain.0, 1), edge(b.0, 0, gain.0, 0), edge(gain.0, 0, 2, 0)];
+    let f = rawdawg_dsp::analysis::dominant_frequency(&play(69, g.clone(), 48_000)[8_000..], SR);
+    assert!((f - 440.0).abs() < 1.0, "the played key: {f}");
+    // and with Voice in last in the list, as a file may have it: another key than the pitch
+    // port's own default, which is A4
+    g.nodes.rotate_left(1);
+    let f = rawdawg_dsp::analysis::dominant_frequency(&play(57, g, 48_000)[8_000..], SR);
+    assert!((f - 220.0).abs() < 1.0, "the played key, Voice in last: {f}");
+}
+
+#[test]
+fn the_out_node_plays_what_is_wired_to_it_and_nothing_else() {
+    // issue #122: nodes that run after the out node took its buffer
+    let gained = |scope: Scope, source: NodeKind, extra: bool| {
+        let mut g = SubGraph::passthrough(scope);
+        let o = g.add_node(source, 0.0, 0.0);
+        g.node_mut(o).unwrap().params[0] = 0.0; // sine
+        let gain = g.add_node(NodeKind::Gain, 0.0, 0.0);
+        g.edges = vec![edge(o.0, 0, gain.0, 0), edge(gain.0, 0, 2, 0)];
+        if extra {
+            let noise = g.add_node(NodeKind::Noise, 0.0, 0.0);
+            let z = g.add_node(NodeKind::Z1, 0.0, 0.0);
+            g.edges.push(edge(noise.0, 0, z.0, 0));
+        }
+        g
+    };
+    let alone = play(69, gained(Scope::Voice, NodeKind::Osc, false), 24_000);
+    assert!(rms(&alone) > 0.05);
+    assert_eq!(play(69, gained(Scope::Voice, NodeKind::Osc, true), 24_000), alone, "a noise wired to nothing audible");
+    let global = |extra| Harness::new(with_global_graph(sine_patch(), gained(Scope::Global, NodeKind::Osc, extra))).render(24_000, 256, &[(0, on(1, 69, 1.0))]).0;
+    let alone = global(false);
+    assert!(rms(&alone) > 0.05);
+    assert_eq!(global(true), alone, "the global graph");
+    // a loop with a filter, only its 250 ms delay wired to the out node: silent until then
+    let mut g = SubGraph::passthrough(Scope::Voice);
+    let mono = g.add_node(NodeKind::ToMono, 0.0, 0.0);
+    let mix = g.add_node(NodeKind::Mix, 0.0, 0.0);
+    let delay = g.add_node(NodeKind::Delay, 0.0, 0.0);
+    let filter = g.add_node(NodeKind::Filter, 0.0, 0.0);
+    g.node_mut(delay).unwrap().params[0] = 250.0;
+    g.edges =
+        vec![edge(1, 0, mono.0, 0), edge(mono.0, 0, mix.0, 0), edge(mix.0, 0, delay.0, 0), edge(delay.0, 0, filter.0, 0), edge(filter.0, 0, mix.0, 1), edge(delay.0, 0, 2, 0)];
+    let (out, _) = Harness::new(with_voice_graph(sine_patch(), g)).render(24_000, 256, &[(0, on(1, 69, 1.0))]);
+    let first = out.iter().position(|v| v.abs() > 1e-4).expect("the delayed note sounds");
+    assert!((12_000..12_200).contains(&first), "first sound at frame {first}");
+}
+
+#[test]
+fn every_input_of_a_compiled_graph_reads_the_output_it_is_wired_to() {
+    // random graphs of every node kind, in any list order: replays the schedule, noting which
+    // output each buffer holds, and checks every read against the wiring
+    use graph::{Dst, Src, StepKind};
+    use rawdawg_dsp::rng::DeterministicRng;
+    use std::collections::HashMap;
+    type Slot = (u8, u16);
+    let written = |d: Dst| match d {
+        Dst::Audio(i) => Some((0u8, i)),
+        Dst::Stereo(i) => Some((1, i)),
+        Dst::Ctrl(i) => Some((2, i)),
+        Dst::Event(i) => Some((3, i)),
+        Dst::Unused => None,
+    };
+    let read = |s: Src| match s {
+        Src::Audio(i) | Src::AudioAsStereo(i) => Some((0u8, i)),
+        Src::Stereo(i) => Some((1, i)),
+        Src::Ctrl(i) => Some((2, i)),
+        Src::Event(i) => Some((3, i)),
+        Src::Const(_) | Src::Param(_) | Src::Silence => None,
+    };
+    let (mut graphs, mut reads, mut implicit) = (0, 0, 0);
+    for seed in 0..4_000u64 {
+        let mut rng = DeterministicRng::new(seed, 0);
+        let mut below = |n: usize| rng.next_u64() as usize % n;
+        let scope = if seed % 4 == 0 { Scope::Global } else { Scope::Voice };
+        let mut g = SubGraph::passthrough(scope);
+        g.edges.clear();
+        for _ in 0..below(10) + 2 {
+            g.add_node(NodeKind::USER[below(NodeKind::USER.len())], 0.0, 0.0);
+        }
+        for i in (1..g.nodes.len()).rev() {
+            g.nodes.swap(i, below(i + 1));
+        }
+        // wires that keep the graph valid, one at a time
+        for _ in 0..40 {
+            let (a, b) = (g.nodes[below(g.nodes.len())].clone(), g.nodes[below(g.nodes.len())].clone());
+            if a.kind.outputs().is_empty() || b.kind.inputs().is_empty() {
+                continue;
+            }
+            g.edges.push(edge(a.id.0, below(a.kind.outputs().len()) as u8, b.id.0, below(b.kind.inputs().len()) as u8));
+            if graph::compile(&g, scope).is_err() {
+                g.edges.pop();
+            }
+        }
+        let Ok(c) = graph::compile(&g, scope) else { continue };
+        graphs += 1;
+        let source = g.nodes.iter().position(|n| matches!(n.kind, NodeKind::VoiceIn | NodeKind::GlobalIn)).unwrap();
+        // the runtime fills the in node's buffers first
+        let mut holds: HashMap<Slot, (usize, usize)> = c.source_dst.iter().enumerate().filter_map(|(p, d)| Some((written(*d)?, (source, p)))).collect();
+        let wired = |node: usize, port: usize| {
+            let e = g.edges.iter().find(|e| e.to == g.nodes[node].id && e.to_port as usize == port)?;
+            Some((g.nodes.iter().position(|n| n.id == e.from).unwrap(), e.from_port as usize))
+        };
+        for step in &c.steps {
+            for (port, src) in step.inputs.iter().enumerate() {
+                let from_voice = match (scope, g.nodes[step.node].kind, port) {
+                    (Scope::Voice, NodeKind::Osc, 0) => Some((source, 2)),
+                    (Scope::Voice, NodeKind::Env, 0) => Some((source, 3)),
+                    _ => None,
+                };
+                implicit += usize::from(wired(step.node, port).is_none() && from_voice.is_some());
+                let expected = wired(step.node, port).or(from_voice);
+                let got = read(*src).map(|slot| holds[&slot]);
+                assert_eq!(got, expected, "seed {seed}: input {port} of node {} ({:?})", step.node, g.nodes[step.node].kind);
+                reads += usize::from(got.is_some());
+            }
+            if step.kind == StepKind::Node && step.node != source {
+                holds.extend(step.outputs.iter().enumerate().filter_map(|(p, d)| Some((written(*d)?, (step.node, p)))));
+            }
+        }
+        let out = g.nodes.iter().position(|n| matches!(n.kind, NodeKind::VoiceOut | NodeKind::GlobalOut)).unwrap();
+        assert_eq!(read(c.sink).map(|slot| holds[&slot]), wired(out, 0), "seed {seed}: what the out node plays");
+    }
+    assert!(graphs > 3_500 && reads > 20_000 && implicit > 1_000, "{graphs} graphs, {reads} reads, {implicit} of them implicit");
+}
+
 #[test]
 fn graph_patch_round_trips_and_older_patches_load_without_graph() {
     let mut g = SubGraph::passthrough(Scope::Voice);

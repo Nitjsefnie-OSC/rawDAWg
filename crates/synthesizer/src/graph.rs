@@ -866,7 +866,9 @@ pub fn compile(g: &SubGraph, scope: Scope) -> Result<CompiledGraph, GraphError> 
     let mut indeg: Vec<usize> = deps.iter().map(|d| d.len()).collect();
     let mut done = vec![false; vcount];
     let mut order_v: Vec<usize> = Vec::with_capacity(vcount);
-    while let Some(v) = (0..vcount).find(|&v| active[v] && !done[v] && indeg[v] == 0) {
+    // (the in node first, wherever it is in the list: the runtime fills its buffers before any step,
+    // so no step before it may write to one)
+    while let Some(v) = std::iter::once(2 * in_node).chain(0..vcount).find(|&v| active[v] && !done[v] && indeg[v] == 0) {
         done[v] = true;
         order_v.push(v);
         for &u in &users[v] {
@@ -892,6 +894,16 @@ pub fn compile(g: &SubGraph, scope: Scope) -> Result<CompiledGraph, GraphError> 
     // Buffer allocation with liveness: consumers per (node, port).
     let mut consumers: Vec<Vec<u32>> = g.nodes.iter().map(|x| vec![0; x.kind.outputs().len()]).collect();
     for &(a, ap, _, _) in &resolved {
+        consumers[a][ap] += 1;
+    }
+    // read outside the steps' own inputs, so never released: the voice pitch and gate, which any
+    // unconnected oscillator or envelope reads, and what feeds the out node, which the runtime
+    // copies after the last step
+    if scope == Scope::Voice {
+        consumers[in_node][2] += 1;
+        consumers[in_node][3] += 1;
+    }
+    if let Some(&(a, ap, _, _)) = resolved.iter().find(|&&(_, _, b, _)| b == out_node) {
         consumers[a][ap] += 1;
     }
     let mut pools = Pools::default();
@@ -938,16 +950,13 @@ pub fn compile(g: &SubGraph, scope: Scope) -> Result<CompiledGraph, GraphError> 
         // outputs (Delay write has none)
         if !(kind == NodeKind::Delay && is_write) {
             for (pi, p) in kind.outputs().iter().enumerate() {
-                let implicit = scope == Scope::Voice && ni == in_node && matches!(pi, 2 | 3); // pitch/gate may be read implicitly
-                let d = if consumers[ni][pi] > 0 || implicit { pools.acquire(p.ty) } else { Dst::Unused };
+                let d = if consumers[ni][pi] > 0 { pools.acquire(p.ty) } else { Dst::Unused };
                 out_dst[ni][pi] = d;
                 outputs.push(d);
             }
-            // outputs with no consumer (but allocated for implicit reads) stay alive for the whole run
         }
         steps.push(Step { node: ni, kind: if is_write { StepKind::DelayWrite } else { StepKind::Node }, inputs, outputs });
     }
-    // Patch implicit defaults that referenced in-node buffers allocated after use order (in node is always first: it has no inputs)
     let sink = steps.iter().find(|s| s.node == out_node).and_then(|s| s.inputs.first().copied()).unwrap_or(Src::Silence);
     let source_dst = out_dst[in_node].clone();
     Ok(CompiledGraph {
