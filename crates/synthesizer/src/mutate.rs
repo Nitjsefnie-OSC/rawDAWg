@@ -27,7 +27,9 @@ use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping};
 /// parameters a mutation picks from. 3: Breed keeps the active parent's tuning and vibrato while
 /// Pitch is locked (issue #131), and its graph's node parameters in every locked category.
 /// 4: a structural change that would lose a locked wave or parameter is left out (issue #132).
-pub const ALGORITHM_VERSION: u32 = 4;
+/// 5: Breed blends the modulation routes both parents have and takes any other whole or not at
+/// all, instead of joining the source of one with the target of another (issue #133).
+pub const ALGORITHM_VERSION: u32 = 5;
 /// Bounded candidate attempts before falling back to a smaller mutation.
 pub const MAX_ATTEMPTS: u32 = 8;
 
@@ -364,6 +366,44 @@ fn inherited_layer(other: &Layer, active: Option<&Layer>, index: usize, locks: &
     layer
 }
 
+/// The modulation routes of a child of `a` (the active parent) and `b`. A route is what it joins:
+/// one that both parents have, the same source to the same target wherever it stands in their
+/// lists, is blended; any other is taken whole or left out. A child never has a route that
+/// neither parent has (issue #133).
+fn bred_routes(a: &[ModRoute], b: &[ModRoute], locks: &Locks, rng: &mut DeterministicRng) -> Vec<ModRoute> {
+    if locks.is_category_locked(ParamCategory::Modulation) {
+        return a.to_vec();
+    }
+    // vibrato is part of the pitch: while it is locked, the routes to Pitch are the active parent's
+    let held = |r: &ModRoute| r.target == ModTarget::Pitch && locks.is_category_locked(ParamCategory::Pitch);
+    let locked = |i: usize, offset| locks.params.contains(&params::mod_param(i as u32, offset));
+    // a route left out moves those after it to another number, away from their locks
+    let removable = |i: usize| !locks.params.iter().any(|id| matches!(params::decode(*id), Some(ParamBlock::Mod { route, .. }) if route >= i));
+    let mut others: Vec<ModRoute> = b.iter().filter(|r| !held(r)).copied().collect();
+    let mut child = Vec::with_capacity(MAX_MOD_ROUTES);
+    for (i, own) in a.iter().enumerate() {
+        if held(own) {
+            child.push(*own);
+        } else if let Some(k) = others.iter().position(|r| r.source == own.source && r.target == own.target) {
+            let other = others.remove(k);
+            let (t, switch) = (rng.unit_f32(), rng.chance(0.5));
+            child.push(ModRoute {
+                depth: if locked(i, params::MOD_DEPTH) { own.depth } else { own.depth + (other.depth - own.depth) * t },
+                enabled: if switch && !locked(i, params::MOD_ENABLED) { other.enabled } else { own.enabled },
+                ..*own
+            });
+        } else if rng.chance(0.5) || !removable(i) {
+            child.push(*own);
+        }
+    }
+    for other in others {
+        if rng.chance(0.5) && child.len() < MAX_MOD_ROUTES {
+            child.push(other);
+        }
+    }
+    child
+}
+
 /// Blend two parents. `a` is the active parent whose locks are honored and whose
 /// structure wins when the parents are incompatible.
 pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
@@ -423,7 +463,9 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
     // continuous parameters: lerp with a random t per parameter; discrete: pick a parent
     let _ = synth_a.set_patch(child.clone());
     for d in DESCRIPTORS.iter() {
-        if d.flags.read_only || locks.is_param_locked(d) || params::decode(d.id.0) == Some(ParamBlock::Arp) {
+        // a modulation route is inherited as a whole, below
+        let inherited_apart = matches!(params::decode(d.id.0), Some(ParamBlock::Arp | ParamBlock::Mod { .. }));
+        if d.flags.read_only || locks.is_param_locked(d) || inherited_apart {
             continue;
         }
         let (Some(va), Some(vb)) = (synth_a.param(d.id), synth_b.param(d.id)) else { continue };
@@ -443,23 +485,7 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
         synth_a.set_param(d.id, v);
     }
     let mut out = synth_a.patch().clone();
-    // vibrato is part of the pitch: while it is locked, the routes to Pitch are the active
-    // parent's, and the parameters above may neither change one nor point another there
-    if pitch_locked {
-        for (r, own) in out.mod_routes.iter_mut().zip(&a.mod_routes) {
-            if r.target == ModTarget::Pitch || own.target == ModTarget::Pitch {
-                *r = *own;
-            }
-        }
-    }
-    // modulation routes: union up to the limit
-    if !locks.is_category_locked(ParamCategory::Modulation) {
-        for r in b.mod_routes.iter().filter(|r| !(pitch_locked && r.target == ModTarget::Pitch)) {
-            if out.mod_routes.len() < MAX_MOD_ROUTES && !out.mod_routes.iter().any(|x| x.source == r.source && x.target == r.target) && rng.chance(0.5) {
-                out.mod_routes.push(*r);
-            }
-        }
-    }
+    out.mod_routes = bred_routes(&a.mod_routes, &b.mod_routes, locks, &mut rng);
     out.mutation.seed = seed;
     out.mutation.locks = locks.clone();
     out.mutation.algorithm_version = ALGORITHM_VERSION;
@@ -507,11 +533,11 @@ mod tests {
         for seed in 0..20u64 {
             for locks in [Locks::default(), unlocked.clone()] {
                 let child = mutate_once(&old, seed, 60.0, &locks);
-                assert_eq!((child.mutation.algorithm_version, child.mutation.seed), (4, seed));
-                assert_eq!(breed(&old, &child, seed, &locks).mutation.algorithm_version, 4);
+                assert_eq!((child.mutation.algorithm_version, child.mutation.seed), (5, seed));
+                assert_eq!(breed(&old, &child, seed, &locks).mutation.algorithm_version, 5);
             }
             let r = evolve(&old, 9, 1, seed as u32, 80.0, &Locks::default(), None);
-            assert_eq!(r.patch.mutation.algorithm_version, 4, "evolve {seed}");
+            assert_eq!(r.patch.mutation.algorithm_version, 5, "evolve {seed}");
         }
         // chaos 0 changes nothing, so the sound stays what it was
         assert_eq!(mutate(&old, &spec(5, 0.0)).patch.mutation.algorithm_version, 1);
@@ -568,7 +594,7 @@ mod tests {
         let hash = all.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         assert_eq!(
             (ALGORITHM_VERSION, hash),
-            (4, 0x4d97_fc63_7f7d_db65),
+            (5, 0x978e_b7ec_a7e6_c115),
             "the same seeds now give other sounds: bump ALGORITHM_VERSION, say what changed in its comment, and pin the new hash"
         );
     }
@@ -997,6 +1023,130 @@ mod tests {
                 assert_eq!(read(c, ParamId(params::LAYER_BASE + offset)), read(&a, ParamId(params::LAYER_BASE + offset)), "parameter {offset}");
             }
         }
+    }
+
+    fn with_routes(routes: &[ModRoute]) -> Patch {
+        Patch { mod_routes: routes.to_vec(), ..Patch::default() }
+    }
+
+    const fn route(source: ModSource, target: ModTarget, depth: f32) -> ModRoute {
+        ModRoute { source, target, depth, enabled: true }
+    }
+
+    #[test]
+    fn a_child_has_only_modulation_routes_of_its_parents() {
+        let mut free = Locks::default();
+        free.set_category(ParamCategory::Pitch, false);
+        let one = route(ModSource::Velocity, ModTarget::Cutoff, 0.8);
+        let two = route(ModSource::ModWheel, ModTarget::Amp, -0.3);
+        let three = ModRoute { enabled: false, ..route(ModSource::Lfo2, ModTarget::Pan, 0.6) };
+        let vibrato = route(ModSource::Lfo1, ModTarget::Pitch, 0.2);
+        // a route that shares only its source or only its target with another is another route
+        let (same_source, same_target) = (route(ModSource::Velocity, ModTarget::Amp, 0.1), route(ModSource::Lfo2, ModTarget::Cutoff, -0.9));
+        // nothing in common: one route against none, against another in the same place, and more of them
+        for (own, other) in [
+            (vec![one], vec![same_source, same_target]),
+            (vec![one], vec![]),
+            (vec![], vec![one]),
+            (vec![one], vec![two]),
+            (vec![one, two], vec![three, vibrato]),
+            (vec![vibrato], vec![one, two, three]),
+        ] {
+            let (a, b) = (with_routes(&own), with_routes(&other));
+            let children: Vec<Patch> = (0..200u64).map(|seed| breed(&a, &b, seed, &free)).collect();
+            for (seed, c) in children.iter().enumerate() {
+                for (i, r) in c.mod_routes.iter().enumerate() {
+                    assert!(own.contains(r) || other.contains(r), "seed {seed}: neither parent has {r:?}");
+                    assert!(!c.mod_routes[..i].contains(r), "seed {seed}: twice {r:?}");
+                }
+            }
+            // each route is inherited by some children and left out of others
+            for r in own.iter().chain(&other) {
+                let n = children.iter().filter(|c| c.mod_routes.contains(r)).count();
+                assert!((60..=140).contains(&n), "{r:?} in {n} of 200");
+            }
+        }
+    }
+
+    #[test]
+    fn a_modulation_route_both_parents_have_is_blended_wherever_it_stands() {
+        let shared = |depth, enabled| ModRoute { enabled, ..route(ModSource::Velocity, ModTarget::Cutoff, depth) };
+        let (first, last) = (route(ModSource::ModWheel, ModTarget::Amp, 0.5), route(ModSource::Lfo2, ModTarget::Pan, 0.5));
+        let a = with_routes(&[shared(-0.4, true), first]);
+        let b = with_routes(&[last, shared(0.8, false)]);
+        let (mut on, mut between) = (0, 0);
+        for seed in 0..200u64 {
+            let c = breed(&a, &b, seed, &Locks::default());
+            let of: Vec<&ModRoute> = c.mod_routes.iter().filter(|r| r.source == ModSource::Velocity).collect();
+            assert_eq!(of.len(), 1, "seed {seed}: {of:?}");
+            assert!(of[0].target == ModTarget::Cutoff && (-0.4..=0.8).contains(&of[0].depth), "seed {seed}: {of:?}");
+            on += usize::from(of[0].enabled);
+            between += usize::from((-0.3..0.7).contains(&of[0].depth));
+        }
+        assert!((60..=140).contains(&on) && between > 120, "{on} {between}");
+
+        // the same route twice in a parent is two routes: each is blended with one of the other's
+        let a = with_routes(&[shared(0.1, true), shared(0.2, true)]);
+        let b = with_routes(&[shared(0.1, true), shared(0.2, true), shared(0.9, true)]);
+        for seed in 0..100u64 {
+            let c = breed(&a, &b, seed, &Locks::default());
+            let depths: Vec<f32> = c.mod_routes.iter().map(|r| r.depth).collect();
+            assert!(depths == [0.1, 0.2] || depths == [0.1, 0.2, 0.9], "seed {seed}: {depths:?}");
+        }
+    }
+
+    #[test]
+    fn breeding_keeps_locked_modulation_in_its_place() {
+        let own = [route(ModSource::Velocity, ModTarget::Cutoff, 0.8), route(ModSource::ModWheel, ModTarget::Amp, -0.3), route(ModSource::Lfo2, ModTarget::Pan, 0.6)];
+        let other = [ModRoute { enabled: false, ..route(ModSource::ModWheel, ModTarget::Amp, 0.9) }, route(ModSource::Random, ModTarget::Resonance, 0.4)];
+        let (a, b) = (with_routes(&own), with_routes(&other));
+        for offset in [params::MOD_SOURCE, params::MOD_TARGET, params::MOD_DEPTH, params::MOD_ENABLED] {
+            let mut locks = Locks::default();
+            locks.set_param(params::mod_param(1, offset), true);
+            let (mut third_gone, mut depth_blended, mut switched) = (0, 0, 0);
+            for seed in 0..100u64 {
+                let c = breed(&a, &b, seed, &locks);
+                // a route left out in front of it would move it away from its lock
+                assert_eq!(c.mod_routes[0], own[0], "seed {seed}");
+                let r = c.mod_routes[1];
+                assert!(r.source == own[1].source && r.target == own[1].target, "seed {seed}: {r:?}");
+                assert!(offset != params::MOD_DEPTH || r.depth == own[1].depth, "seed {seed}: {r:?}");
+                assert!(offset != params::MOD_ENABLED || r.enabled, "seed {seed}: {r:?}");
+                third_gone += usize::from(!c.mod_routes.contains(&own[2]));
+                depth_blended += usize::from(r.depth != own[1].depth);
+                switched += usize::from(!r.enabled);
+            }
+            assert!(third_gone > 25, "a route after it is free: {third_gone}");
+            assert_eq!(depth_blended == 0, offset == params::MOD_DEPTH, "{depth_blended}");
+            assert_eq!(switched == 0, offset == params::MOD_ENABLED, "{switched}");
+        }
+        // a lock on a route without a counterpart keeps that route
+        let mut locks = Locks::default();
+        locks.set_param(params::mod_param(2, params::MOD_DEPTH), true);
+        // and the whole category keeps the matrix
+        let mut all = Locks::default();
+        all.set_category(ParamCategory::Modulation, true);
+        for seed in 0..100u64 {
+            assert_eq!(breed(&a, &b, seed, &locks).mod_routes[2], own[2], "seed {seed}");
+            assert_eq!(breed(&a, &b, seed, &all).mod_routes, own, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn bred_modulation_stays_within_the_limit_of_routes() {
+        let full = |sources: [ModSource; 2]| {
+            let routes: Vec<ModRoute> = sources.iter().flat_map(|s| ModTarget::ALL.iter().map(move |t| route(*s, *t, 0.5))).take(MAX_MOD_ROUTES).collect();
+            with_routes(&routes)
+        };
+        let (a, b) = (full([ModSource::Velocity, ModSource::Random]), full([ModSource::Lfo1, ModSource::Lfo2]));
+        assert_eq!((a.mod_routes.len(), b.mod_routes.len()), (MAX_MOD_ROUTES, MAX_MOD_ROUTES));
+        let mut most = 0;
+        for seed in 0..200u64 {
+            let c = breed(&a, &b, seed, &Locks::default());
+            assert!(c.validate().is_ok(), "seed {seed}: {:?}", c.validate());
+            most = most.max(c.mod_routes.len());
+        }
+        assert_eq!(most, MAX_MOD_ROUTES);
     }
 
     #[test]
