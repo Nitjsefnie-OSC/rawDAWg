@@ -8,7 +8,8 @@ use super::{App, EditorView, EngineCommand};
 use crate::theme;
 use rawdawg_audio_io::capture_writer::{LeftTake, LeftTakes};
 use rawdawg_project::lock::{Ended, LockError, ProjectLock};
-use rawdawg_project::persist::RecoveryCandidate;
+use rawdawg_project::persist::{PersistError, RecoveryCandidate};
+use rawdawg_project::place::FolderId;
 use rawdawg_project::{Command, History, Project};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -405,7 +406,21 @@ impl App {
         (self.is_never_saved() && !self.holds(dir)).then(|| format!("Another rawDAWg window has the folder of this project ({}); use File › Save As… first", dir.display()))
     }
 
-    /// Take the lock of the project in `dir`. A folder in the per-user area is only taken when it is
+    /// The folder of the project at `path` (the folder, its `project.json` or marker), by the one name
+    /// everything goes by from here: a never-saved project's folder is told by its identity and has
+    /// its name in the per-user area, whichever path led to it (a link, a mount). By another one it
+    /// was taken for a saved project, and another window recorded into it (review 6574113004).
+    pub(crate) fn project_dir(unsaved_root: Option<&Path>, path: &Path) -> Result<PathBuf, PersistError> {
+        let dir = crate::prefs::absolute(&rawdawg_project::persist::resolve_project_dir(path)?);
+        let working = unsaved_root.zip(FolderId::at(&dir)).and_then(|(root, id)| {
+            // (a link in there to another folder is no working folder)
+            let folders = std::fs::read_dir(root).ok()?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+            folders.map(|e| e.path()).find(|folder| FolderId::at(folder).as_ref() == Some(&id))
+        });
+        Ok(working.unwrap_or(dir))
+    }
+
+    /// Take the lock of the project in `dir` ([`Self::project_dir`]). A folder in the per-user area is only taken when it is
     /// still there, and in one step ([`ProjectLock::acquire_left`]).
     pub(crate) fn lock_project(unsaved_root: Option<&Path>, dir: &Path, force: bool) -> Result<ProjectLock, LockError> {
         if unsaved_root.is_some_and(|root| dir.parent() == Some(root)) { ProjectLock::acquire_left(dir, force) } else { ProjectLock::acquire(dir, force) }
@@ -568,8 +583,8 @@ impl App {
         if self.project_busy() {
             return false;
         }
-        let dir = match rawdawg_project::persist::resolve_project_dir(&path) {
-            Ok(d) => crate::prefs::absolute(&d),
+        let dir = match Self::project_dir(self.unsaved_root.as_deref(), &path) {
+            Ok(d) => d,
             Err(e) => {
                 self.status_line = format!("Could not open {}: {e}", path.display());
                 self.files.error = Some(e.to_string());

@@ -3276,8 +3276,8 @@ struct StartupOpen {
 fn open_at_start(p: &std::path::Path, unsaved_root: Option<&std::path::Path>, before_load: &dyn Fn()) -> StartupOpen {
     let failed = |e: &dyn std::fmt::Display| StartupOpen { project: default_project(), dir: None, status: format!("Could not open {}: {e}", p.display()), lock: None };
     // the folder, also when started on its project.json or project.rawdawg marker
-    let dir = match rawdawg_project::persist::resolve_project_dir(p) {
-        Ok(d) => crate::prefs::absolute(&d),
+    let dir = match App::project_dir(unsaved_root, p) {
+        Ok(d) => d,
         Err(e) => return failed(&e),
     };
     let lock = App::lock_project(unsaved_root, &dir, false);

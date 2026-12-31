@@ -3782,6 +3782,14 @@ fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     files
 }
 
+/// `link`, a symbolic link to the folder `dir`.
+fn linked_to(dir: &std::path::Path, link: &std::path::Path) -> PathBuf {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir, link).unwrap();
+    assert!(link.is_symlink(), "no links to {} here", dir.display());
+    link.to_path_buf()
+}
+
 #[test]
 fn a_never_saved_project_that_another_window_holds_is_left_as_it_is() {
     // review of 2026-12-31 (6570783414): Save As from the read-only copy deleted the other window's
@@ -3793,8 +3801,12 @@ fn a_never_saved_project_that_another_window_holds_is_left_as_it_is() {
     let sample = root.join("Kick.wav");
     a_wav(&sample);
     for (n, how) in ["save as", "new", "open", "close", "discard and close", "recover another"].into_iter().enumerate() {
-        for take in [true, false] {
-            let unsaved = root.join(format!("unsaved-{n}-{take}"));
+        // (with a take in it or not; opened by its path or by a link to it, review 6574113004)
+        for (take, linked) in [(true, false), (false, false), (true, true), (false, true)] {
+            if linked && cfg!(not(unix)) {
+                continue;
+            }
+            let unsaved = root.join(format!("unsaved-{n}-{take}-{linked}"));
             let (a, working, wav, journal) = never_saved_with_a_left_take(&unsaved);
             drop(a);
             if !take {
@@ -3806,8 +3818,10 @@ fn a_never_saved_project_that_another_window_holds_is_left_as_it_is() {
             assert_eq!(before.contains_key(&wav), take);
             let mut b = Harness::with_recovery_dir(None, None, unsaved.clone());
             assert!(b.app.files.recovery.is_empty(), "in use: not offered");
-            assert!(b.app.open_project_checked(working.clone()));
+            let path = if linked { linked_to(&working, &root.join(format!("link-{n}-{take}"))) } else { working.clone() };
+            assert!(b.app.open_project_checked(path));
             assert!(b.app.files.read_only.is_some() && b.app.is_never_saved(), "{}", b.app.status_line);
+            assert_eq!(b.app.project_path.as_ref(), Some(&working));
             let track = add_track(&mut b, "Mine");
             b.app.autosave_now(&working);
             // (review 6572885127: its media and recordings went into the other one's folder, and were
@@ -3820,7 +3834,7 @@ fn a_never_saved_project_that_another_window_holds_is_left_as_it_is() {
             assert!(b.app.project.assets.is_empty());
             match how {
                 "save as" => {
-                    let copy = root.join(format!("Copy {take}.rawdawg"));
+                    let copy = root.join(format!("Copy {take} {linked}.rawdawg"));
                     b.app.start_save(copy.clone(), None);
                     b.settle_workers();
                     assert_eq!(b.app.project_path, Some(copy), "{}", b.app.status_line);
@@ -3845,9 +3859,9 @@ fn a_never_saved_project_that_another_window_holds_is_left_as_it_is() {
                     assert_eq!(b.app.project_path, Some(crashed), "{}", b.app.status_line);
                 }
             }
-            assert!(tree(&working) == before, "{how}, a take: {take}: {}", b.app.status_line);
+            assert!(tree(&working) == before, "{how}, a take: {take}, linked: {linked}: {}", b.app.status_line);
             drop(b);
-            assert!(tree(&working) == before, "{how}, a take: {take}: once closed");
+            assert!(tree(&working) == before, "{how}, a take: {take}, linked: {linked}: once closed");
         }
     }
     // held until another window took it over, just before or while Save As was writing the copy: from then
@@ -3984,16 +3998,32 @@ fn a_never_saved_project_is_let_go_and_deleted_in_one_step_for_every_other_windo
     }
     // nor does a window that had it open read-only, and takes it over once its owner has left. One that
     // opened it, or took it over while it was there, deletes it when it goes on, as its own
-    for how in ["gone", "taken over", "opened"] {
-        let unsaved = root.join(format!("left-{how}"));
+    // (by its path, or by a link to it, to its project file or to the whole area, review 6574113004)
+    for (how, by) in ["gone", "taken over", "opened"].into_iter().flat_map(|how| ["path", "link", "file", "area"].map(|by| (how, by))) {
+        if by != "path" && cfg!(not(unix)) {
+            continue;
+        }
+        let unsaved = root.join(format!("left-{how}-{by}"));
         let mut a = Harness::with_recovery_dir(None, None, unsaved.clone());
         let working = a.app.working_dir().unwrap();
         a.app.files.lock = None;
         if how != "opened" {
             foreign_lock(&working);
         }
-        let mut b = Harness::with_recovery_dir(None, None, unsaved);
-        assert!(b.app.open_project_checked(working.clone()), "{}", b.app.status_line);
+        let mut b = Harness::with_recovery_dir(None, None, unsaved.clone());
+        let link = root.join(format!("link-{how}-{by}"));
+        let path = match by {
+            "path" => working.clone(),
+            "link" => linked_to(&working, &link),
+            "file" => linked_to(&working, &link).join("project.json"),
+            _ => linked_to(&unsaved, &link).join(working.file_name().unwrap()),
+        };
+        // (as at startup, which opens it by itself)
+        let at_start = super::open_at_start(&path, Some(&unsaved), &|| {});
+        assert_eq!(at_start.dir.as_ref(), Some(&working), "{how}, by {by}");
+        assert_eq!(at_start.lock.as_ref().unwrap().is_ok(), how == "opened");
+        drop(at_start);
+        assert!(b.app.open_project_checked(path), "{}", b.app.status_line);
         assert_eq!(b.app.files.read_only.is_some(), how != "opened", "{how}");
         if how == "gone" {
             std::fs::remove_dir_all(&working).unwrap();
@@ -4007,8 +4037,23 @@ fn a_never_saved_project_is_let_go_and_deleted_in_one_step_for_every_other_windo
         } else {
             assert!(b.app.files.lock.is_some() && b.app.files.read_only.is_none(), "{how}: {}", b.app.status_line);
             b.app.new_project();
-            assert!(!working.exists(), "{how}: {}", b.app.status_line);
+            assert!(!working.exists(), "{how}, by {by}: {}", b.app.status_line);
         }
+    }
+    // a saved project is one by a link as well, also one that somebody put into the area
+    #[cfg(unix)]
+    for in_area in [false, true] {
+        let unsaved = root.join(format!("saved-{in_area}"));
+        std::fs::create_dir_all(&unsaved).unwrap();
+        let mut h = Harness::with_recovery_dir(None, None, unsaved.clone());
+        if in_area {
+            linked_to(&other, &unsaved.join("Other.rawdawg"));
+        }
+        let path = if in_area { other.clone() } else { linked_to(&other, &root.join("Saved.rawdawg")) };
+        assert!(h.app.open_project_checked(path.clone()));
+        assert!(!h.app.is_never_saved() && h.app.project_path.as_ref() == Some(&path) && h.app.working_dir() == Some(path));
+        h.app.new_project();
+        assert!(other.join("project.json").is_file());
     }
     let _ = std::fs::remove_dir_all(&root);
 }

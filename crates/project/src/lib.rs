@@ -8,6 +8,7 @@ pub mod compare;
 pub mod lock;
 pub mod model;
 pub mod persist;
+pub mod place;
 pub mod plugin_state;
 pub mod preset;
 pub mod replace;
