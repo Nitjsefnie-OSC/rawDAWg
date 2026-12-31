@@ -11347,6 +11347,63 @@ fn the_on_screen_piano_lights_and_names_what_the_mouse_plays() {
     assert!(h.app.held_notes.pitches().is_empty());
 }
 
+/// Issue #105: scrolled up, the piano repeated G9 for every key past the top of the MIDI range,
+/// and its last step left it starting on G.
+#[test]
+fn the_on_screen_piano_scrolls_by_octaves_and_draws_each_key_once_up_to_the_top_of_midi() {
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    h.scroll_into_view("the on-screen piano", |h| h.node("Click or drag to play"));
+    let button = |h: &mut Harness, name: &str| {
+        let row = h.node("Click or drag to play").expect("the piano's row").center().y;
+        let at = h.drawn_nodes().into_iter().find(|(t, r)| t == name && (r.center().y - row).abs() < 6.0).expect("its button").1.center();
+        h.click_at(at, egui::PointerButton::Primary);
+    };
+    // the range in its label, how many white keys are drawn, and the pitches the two at each end play
+    let keys = |h: &mut Harness| {
+        let hint = h.node("Click or drag to play").expect("the piano's row");
+        let range = h.drawn_nodes().into_iter().find(|(t, r)| t.contains(" … ") && (r.center().y - hint.center().y).abs() < 6.0).expect("its range").0;
+        let mut whites: Vec<egui::Rect> = filled_rects(&h.shapes())
+            .into_iter()
+            .filter(|(c, r)| *c == theme::TEXT && (r.height() - 72.0).abs() < 1.0 && r.bottom() <= hint.top() && hint.top() - r.bottom() < 12.0)
+            .map(|(_, r)| r)
+            .collect();
+        whites.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let mut played = Vec::new();
+        let n = whites.len();
+        for r in [whites[0], whites[1], whites[n - 2], whites[n - 1]] {
+            let at = egui::pos2(r.center().x, r.bottom() - 10.0);
+            h.move_to(at);
+            h.frame(vec![primary(at, true)]);
+            h.frame(vec![]);
+            played.extend(h.app.held_notes.pitches());
+            h.frame(vec![primary(at, false)]);
+            h.frame(vec![]);
+        }
+        (range, n, played)
+    };
+    let from = |range: &str, low: u8, high: u8| {
+        let whites: Vec<u8> = (low..=high).filter(|p| ![1, 3, 6, 8, 10].contains(&(p % 12))).collect();
+        let n = whites.len();
+        (range.to_owned(), n, vec![whites[0], whites[1], whites[n - 2], whites[n - 1]])
+    };
+    let steps = [("C2 … B5", 36, 83), ("C3 … B6", 48, 95), ("C4 … B7", 60, 107), ("C5 … B8", 72, 119), ("C6 … G9", 84, 127), ("C6 … G9", 84, 127)];
+    for (i, (range, low, high)) in steps.into_iter().enumerate() {
+        if i > 0 {
+            button(&mut h, ">");
+        }
+        assert_eq!(keys(&mut h), from(range, low, high), "after {i} steps up");
+    }
+    // back down it is on C all the way, to the lowest one
+    for (range, low, high) in
+        [("C5 … B8", 72, 119), ("C4 … B7", 60, 107), ("C3 … B6", 48, 95), ("C2 … B5", 36, 83), ("C1 … B4", 24, 71), ("C0 … B3", 12, 59), ("C-1 … B2", 0, 47), ("C-1 … B2", 0, 47)]
+    {
+        button(&mut h, "<");
+        assert_eq!(keys(&mut h), from(range, low, high), "back down to {range}");
+    }
+}
+
 #[test]
 fn the_running_status_puts_voices_first_and_only_shows_counters_that_matter() {
     let plain = super::running_status(3, 0.0, 0, 0, None);
