@@ -5,6 +5,20 @@ Policy: `deny.toml`. CI runs the same check on every push (`.github/workflows/ci
 license list (`THIRD-PARTY-LICENSES.txt`) and a CycloneDX SBOM (`sbom.cdx.json`), both generated
 from `Cargo.lock` by `cargo xtask package`.
 
+## Run of 2026-12-31 (branch `fix/zbus-zvariant-advisories`)
+
+CI's "Dependency audit" failed on a pull request that does not touch `Cargo.lock` (#286), on two
+new advisories: RUSTSEC-2026-0740 (`zbus` 5.19.0: one message can cut a program off from D-Bus or
+use up its memory) and RUSTSEC-2026-0741 (`zvariant` 5.15.1: untrusted data can use up memory or
+cause a panic). Both crates come in only on Linux, through eframe 0.37's accessibility bridge.
+
+- **Upgrade:** `zbus` and `zbus_macros` 5.19.0 → 5.19.2, `zvariant` 5.15.1 → 5.15.2,
+  `zvariant_utils` 4.2.0 → 4.2.1. No other crate changes.
+- **Exception removed:** RUSTSEC-2026-0724, accepted on 2026-12-27 because only `zbus` 6.9 fixed it
+  then, is also fixed in 5.19.1. The three *unmaintained* notices stay.
+
+`cargo deny check` exited 0: advisories ok, bans ok, licenses ok, sources ok.
+
 ## Run of 2026-12-27 (branch `fix/zbus-advisory`)
 
 CI's "Dependency audit" failed on `main` at `afb9c1d` (run 52166698512) and on the open pull

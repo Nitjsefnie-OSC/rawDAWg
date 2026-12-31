@@ -12,16 +12,10 @@ yanked = "deny"
 # Transitive, Linux-only D-Bus crates pulled by eframe 0.37's accesskit (AT-SPI
 # accessibility bridge). Upstream merged them into zbus 6; accesskit_unix 0.24 still
 # depends on the 5.x line. Unmaintained (not vulnerable); revisit on the next eframe bump.
-#
-# RUSTSEC-2026-0724 is a vulnerability in the same zbus 5.x: a local program can cut the
-# accessibility bridge off from D-Bus (denial of service, local only). It is fixed in zbus 6.9
-# only, which no accesskit_unix release accepts yet. Accepted by the owner on 2026-12-27; remove
-# it as soon as eframe's accesskit moves to zbus 6.
 ignore = [
   { id = "RUSTSEC-2026-0371", reason = "zbus_names merged into zbus 6; pulled by accesskit_unix via eframe 0.37" },
   { id = "RUSTSEC-2026-0370", reason = "zvariant merged into zbus 6; pulled by accesskit_unix via eframe 0.37" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive merged into zbus 6; pulled by accesskit_unix via eframe 0.37" },
-  { id = "RUSTSEC-2026-0724", reason = "local denial of service of the accessibility bridge; fixed only in zbus 6.9, accesskit_unix 0.24 needs zbus 5" },
 ]
 
 [licenses]
