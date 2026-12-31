@@ -836,6 +836,7 @@ impl App {
         let track = Track { id: TrackId::new(), name: "Recovered".into(), color: Some([0xE6, 0x6E, 0x6E]), mute: false, solo: false, height: None, mixer_id: None };
         let tid = track.id;
         let mut found = Vec::new();
+        let unread = rawdawg_audio_io::capture_writer::scan_left(&dir).unread.into_iter().find(|(path, _)| !ours.contains(path));
         for (journal_path, mut journal) in rawdawg_audio_io::capture_writer::scan_unplaced(&dir) {
             if ours.contains(&journal_path) {
                 continue;
@@ -867,10 +868,18 @@ impl App {
             }
             !has
         });
-        if found.is_empty() {
-            return;
+        if !found.is_empty() {
+            self.place_left_takes(&found, &track);
         }
-        let placed = found.iter().filter(|audio| self.place_take_on(audio, Some(&track))).count();
+        // one we cannot read is not ours to give up: where it is, for the user to fetch it
+        if let Some((path, why)) = unread {
+            let sep = if self.status_line.is_empty() { "" } else { ". " };
+            self.status_line.push_str(&format!("{sep}A recording could not be read ({}: {why}); its files stay there", path.display()));
+        }
+    }
+
+    fn place_left_takes(&mut self, found: &[RecordedAudio], track: &Track) {
+        let placed = found.iter().filter(|audio| self.place_take_on(audio, Some(track))).count();
         // (one that was not placed said why)
         if placed == found.len() {
             self.status_line = format!("Recovered {placed} unfinished recording(s) onto the “Recovered” track");

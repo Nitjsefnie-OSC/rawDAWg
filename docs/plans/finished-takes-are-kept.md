@@ -52,6 +52,15 @@ engine, the recorder, the recorded files, the alignment of takes, the project fo
      the next open of it brings them in. All go or none; when they do not, the never-saved project's
      folder stays and is offered as above. A saved project's folder keeps its own, as Save As leaves it
      as it was. Not from a folder that another window holds: it may be recording there.
+   - Only the window that holds a never-saved project's folder writes into it or deletes it
+     (`App::holds`: its own lock is on it). That the folder is in the per-user area says nothing: it can
+     be open here read-only while its owner records (review 6570783414). Discarding an offered one takes
+     its lock first.
+   - The folder is deleted only when it is certain that no recording is in it
+     (`capture_writer::scan_left`, review 6571584047). A journal that cannot be read or understood,
+     beside a file with sound, may be one, and so may a folder that cannot be listed. All of it stays
+     then, as for a take that could not be placed; Save As copies none of it; the next start offers it,
+     and **Recover** says which file could not be read.
 6. A track that is gone is no longer armed.
 7. A MIDI take the project refuses (its channel was deleted, and the mixer has no room for a new
    one's strip) is kept with the reason (`RecordState::refused`), and a window says so. The user makes
@@ -70,6 +79,8 @@ engine, the recorder, the recorded files, the alignment of takes, the project fo
 - A take goes in where it was played, whatever number of attempts it took.
 - An audio take that is not in a project is offered, or comes in, in the app: by the next start for a
   never-saved project, by the next open for a saved one. Until then its files stay.
+- No window changes or deletes a never-saved project's folder that another one holds.
+- What cannot be read is never taken for nothing.
 - A MIDI take leaves the app's memory only when the project has it, or the user discarded it.
 - A take goes in as one undo step, and never among the notes of a pattern or channel it was not
   recorded on.
@@ -80,7 +91,9 @@ The track, channel or pattern deleted, or the pattern shortened, while recording
 opened with a track armed; a drag or the quantize preview open when the take ends; the take's file
 cannot be imported into the project's folder; the project refuses a take's edit (it is full); a crash after the take ended and before it was placed;
 a never-saved project saved, closed or replaced while its working folder holds a take that could not
-be placed (that disk full as well); a Save As that cannot copy the take; a crash while recording into a never-saved project; a crash after the take was placed and
+be placed (that disk full as well); a Save As that cannot copy the take; a journal cut short, empty or
+unreadable, or the folder of the takes; a never-saved project open read-only in a second window, or
+taken over by it; a crash while recording into a never-saved project; a crash after the take was placed and
 before the project was saved, with autosaves from before or after it, whichever way their offer is
 answered; an open that fails while such a take is in the open project.
 
@@ -88,6 +101,9 @@ answered; an open that fails while such a take is in the open project.
 
 - A MIDI take waiting for a drag to end, or for room in the project, is in memory only: a crash in
   that time loses it, as a crash during the recording does.
+- A take whose journal cannot be read does not come in by itself: its start, its length and its clip are
+  in there. The app says where it is, for the user to import the WAV beside it, and offers the project
+  until it is discarded.
 - An audio take that cannot be imported is tried again on the next open, not in the same session.
 - Taking over another window's lock does not look for left takes (that window may still be
   recording); the next open does.
@@ -109,6 +125,8 @@ capture writer, fed by a mock input.
 | `a_recording_left_by_new_open_or_a_close_is_offered_at_the_next_start` | design 5: a second start of the app for each way to leave the project, one with no room for the project; what the offer says; Not now, Recover (at the tempo it was recorded at), Save As, and nothing left to offer; Discard |
 | `save_as_takes_a_recording_that_could_not_be_placed_along` | design 5: from a never-saved and a saved project; the next start with the copy; a placed take, and a folder another window holds |
 | `a_recording_that_does_not_get_into_the_copy_is_offered_at_the_next_start` | design 5: the copy of the take fails |
+| `a_never_saved_project_that_another_window_holds_is_left_as_it_is` | every file of the folder before and after Save As, New, Open, a close, giving up the work and recovering another project, with a take in it and without; a lock taken over; Discard after another window took the offered project |
+| `a_recording_whose_journal_cannot_be_read_is_never_deleted_with_its_project` | a journal cut short, empty, and unreadable, for Save As, New, Open and a close: the WAV, what is said, the offer, Recover, Save As again, and the journal back; what keeps nothing |
 | `a_recording_that_was_never_saved_comes_back_whatever_is_done_with_an_older_autosave` | a placed take, a crash, an autosave from before it: all three answers, a second crash, then Save |
 | `a_recording_that_the_recovered_autosave_has_is_not_brought_back_twice` | an autosave from after it, recovered or not |
 | `of_two_recordings_with_the_same_samples_the_one_that_was_not_saved_comes_back` | which clip is the take's; journals from before; crash after crash, then Save |
@@ -143,5 +161,8 @@ After the review of 2026-12-28 (a refused MIDI take is kept), 8 mutations, all c
 After review 6526477501 (a refused Song take keeps its times), 4 mutations, all caught.
 
 After review 6569786979 (a take a never-saved project leaves is offered), 14 mutations, all caught.
+
+After reviews 6570783414 (a folder another window holds) and 6571584047 (a journal that cannot be read),
+12 mutations, all caught, one of them only after a case was added (a folder taken over during Save As).
 
 Not run: a recording from a real input device or MIDI keyboard (HW-01, MIDI-01, E2E-03).

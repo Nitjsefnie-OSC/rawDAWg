@@ -172,41 +172,104 @@ pub fn clip_of(journal_path: &Path, j: &mut TakeJournal) -> ClipId {
     id
 }
 
-/// Takes that never went into a saved project, oldest first: journals whose WAV exists. The app
-/// deletes both once a project with the take is saved, so what is left was cut off by a crash
-/// (`finished == false`), could not be placed, or was placed in work that was not saved.
-pub fn scan_unplaced(project_dir: &Path) -> Vec<(PathBuf, TakeJournal)> {
+/// A take in a project's folder: its journal's path, and the journal.
+pub type LeftTake = (PathBuf, TakeJournal);
+
+/// What a project's `recovery/takes` holds ([`scan_left`]).
+#[derive(Clone, Debug, Default)]
+pub struct LeftTakes {
+    /// Oldest first.
+    pub takes: Vec<LeftTake>,
+    /// What could not be looked into, and why: a journal that cannot be read beside a file with
+    /// sound, or the folder itself. There may be a recording behind it.
+    pub unread: Vec<(PathBuf, String)>,
+}
+
+impl LeftTakes {
+    /// Whether it is certain that there is no recording: only then may the folder be deleted.
+    pub fn is_empty(&self) -> bool {
+        self.takes.is_empty() && self.unread.is_empty()
+    }
+}
+
+/// Everything in a project's `recovery/takes` that is a take, or may be one. `whole`: which takes
+/// count, by their journal and their WAV's length.
+fn scan(project_dir: &Path, whole: impl Fn(&TakeJournal, u64) -> bool) -> LeftTakes {
+    use std::io::ErrorKind::NotFound;
     let dir = takes_dir(project_dir);
-    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
-    let mut out = Vec::new();
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+    let mut left = LeftTakes::default();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == NotFound => return left,
+        Err(e) => {
+            left.unread.push((dir, e.to_string()));
+            return left;
+        }
+    };
+    // the length of a WAV, `None` where there is none
+    let length = |wav: &Path| match std::fs::metadata(wav) {
+        Ok(m) => Ok(m.is_file().then_some(m.len())),
+        Err(e) if e.kind() == NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    };
+    for entry in entries {
+        let journal = match entry {
+            Ok(e) => e.path(),
+            Err(e) => {
+                left.unread.push((dir.clone(), e.to_string()));
+                continue;
+            }
+        };
+        if journal.extension().and_then(|x| x.to_str()) != Some("json") {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&p) else { continue };
-        let Ok(j) = serde_json::from_slice::<TakeJournal>(&bytes) else { continue };
-        if dir.join(&j.wav).is_file() {
-            out.push((p, j));
-        }
+        let read = std::fs::read(&journal).map_err(|e| e.to_string()).and_then(|bytes| serde_json::from_slice::<TakeJournal>(&bytes).map_err(|e| e.to_string()));
+        let unread = match read {
+            Ok(j) => match length(&dir.join(&j.wav)) {
+                Ok(bytes) => {
+                    if bytes.is_some_and(|bytes| whole(&j, bytes)) {
+                        left.takes.push((journal, j));
+                    }
+                    continue;
+                }
+                Err(why) => why,
+            },
+            // (its file has its name)
+            Err(why) => match length(&journal.with_extension("wav")) {
+                Ok(bytes) if bytes.is_none_or(|bytes| bytes <= WAV_HEADER) => continue,
+                _ => why,
+            },
+        };
+        left.unread.push((journal, unread));
     }
-    out.sort_by_key(|(_, j)| j.started_unix_ms);
-    out
+    left.takes.sort_by_key(|(_, j)| j.started_unix_ms);
+    left.unread.sort();
+    left
 }
 
-/// The takes of [`scan_unplaced`] that hold sound: not one that a crash ended before its first
-/// samples were written, whose file is a header at most.
-pub fn scan_left(project_dir: &Path) -> Vec<(PathBuf, TakeJournal)> {
-    /// (a float WAV's header is shorter)
-    const HEADER: u64 = 128;
-    let mut takes = scan_unplaced(project_dir);
-    takes.retain(|(journal, t)| t.frames_written > 0 || std::fs::metadata(journal.with_file_name(&t.wav)).is_ok_and(|m| !t.finished && m.len() > HEADER));
-    takes
+/// More than the header of a WAV of ours, less than one with sound.
+const WAV_HEADER: u64 = 128;
+
+/// Takes that never went into a saved project, oldest first: journals whose WAV exists. The app
+/// deletes both once a project with the take is saved, so what is left was cut off by a crash
+/// (`finished == false`), could not be placed, or was placed in work that was not saved. A journal
+/// that cannot be read is not among them: whoever deletes something asks [`scan_left`].
+pub fn scan_unplaced(project_dir: &Path) -> Vec<LeftTake> {
+    scan(project_dir, |_, _| true).takes
 }
 
-/// Copy left takes (as [`scan_unplaced`] finds them) into another project's folder, where an open of
-/// that project finds them: all of them, or none when one cannot be copied.
-pub fn copy_takes(takes: &[(PathBuf, TakeJournal)], to_project: &Path) -> Result<(), String> {
+/// The takes of [`scan_unplaced`] that hold sound (not one that a crash ended before its first
+/// samples were written, whose file is a header at most), and what could not be looked into.
+pub fn scan_left(project_dir: &Path) -> LeftTakes {
+    scan(project_dir, |t, bytes| t.frames_written > 0 || (!t.finished && bytes > WAV_HEADER))
+}
+
+/// Copy left takes into another project's folder, where an open of that project finds them: all of
+/// them, or none when one cannot be copied, or when there may be one that cannot be read.
+pub fn copy_takes(left: &LeftTakes, to_project: &Path) -> Result<(), String> {
+    if let Some((path, why)) = left.unread.first() {
+        return Err(format!("{} could not be read: {why}", path.display()));
+    }
     let dir = takes_dir(to_project);
     let mut made: Vec<PathBuf> = Vec::new();
     let mut copy = |from: &Path, name: &std::ffi::OsStr| -> std::io::Result<()> {
@@ -218,7 +281,7 @@ pub fn copy_takes(takes: &[(PathBuf, TakeJournal)], to_project: &Path) -> Result
         std::fs::OpenOptions::new().write(true).open(&to)?.sync_all()
     };
     let all = std::fs::create_dir_all(&dir).and_then(|()| {
-        takes.iter().try_for_each(|(journal, take)| {
+        left.takes.iter().try_for_each(|(journal, take)| {
             // the journal last: a take is one only while it has it
             copy(&journal.with_file_name(&take.wav), take.wav.as_ref())?;
             copy(journal, journal.file_name().unwrap_or_default())
