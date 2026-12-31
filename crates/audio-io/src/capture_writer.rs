@@ -194,6 +194,44 @@ pub fn scan_unplaced(project_dir: &Path) -> Vec<(PathBuf, TakeJournal)> {
     out
 }
 
+/// The takes of [`scan_unplaced`] that hold sound: not one that a crash ended before its first
+/// samples were written, whose file is a header at most.
+pub fn scan_left(project_dir: &Path) -> Vec<(PathBuf, TakeJournal)> {
+    /// (a float WAV's header is shorter)
+    const HEADER: u64 = 128;
+    let mut takes = scan_unplaced(project_dir);
+    takes.retain(|(journal, t)| t.frames_written > 0 || std::fs::metadata(journal.with_file_name(&t.wav)).is_ok_and(|m| !t.finished && m.len() > HEADER));
+    takes
+}
+
+/// Copy left takes (as [`scan_unplaced`] finds them) into another project's folder, where an open of
+/// that project finds them: all of them, or none when one cannot be copied.
+pub fn copy_takes(takes: &[(PathBuf, TakeJournal)], to_project: &Path) -> Result<(), String> {
+    let dir = takes_dir(to_project);
+    let mut made: Vec<PathBuf> = Vec::new();
+    let mut copy = |from: &Path, name: &std::ffi::OsStr| -> std::io::Result<()> {
+        let to = dir.join(name);
+        // (never over a file that is there)
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
+        made.push(to.clone());
+        std::fs::copy(from, &to)?;
+        std::fs::OpenOptions::new().write(true).open(&to)?.sync_all()
+    };
+    let all = std::fs::create_dir_all(&dir).and_then(|()| {
+        takes.iter().try_for_each(|(journal, take)| {
+            // the journal last: a take is one only while it has it
+            copy(&journal.with_file_name(&take.wav), take.wav.as_ref())?;
+            copy(journal, journal.file_name().unwrap_or_default())
+        })
+    });
+    all.map_err(|e| {
+        for f in made.iter().rev() {
+            let _ = std::fs::remove_file(f);
+        }
+        e.to_string()
+    })
+}
+
 /// Rebuild the RIFF/data sizes of a WAV whose writer never finalized (crash), from the
 /// file size. Returns the number of frames in the data chunk.
 pub fn finalize_from_data(path: &Path) -> Result<u64, String> {

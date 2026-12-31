@@ -123,6 +123,9 @@ pub(crate) struct ProjectFilesState {
     pub recovery_selected: usize,
     /// A never-saved recovery offer's line per candidate (name and what it holds).
     pub recovery_labels: Vec<String>,
+    /// The folders among them that were not left by a crash: what brings them up is a recording that
+    /// could not be placed.
+    pub recovery_for_takes: Vec<PathBuf>,
     /// Recover was clicked while the project has unsaved changes: ask before replacing them.
     pub recover_confirm: bool,
     /// Offer never-saved projects of earlier sessions once the current offer is answered.
@@ -194,7 +197,7 @@ impl Default for TrashHandle {
 
 /// A Save As running on a worker thread, and what the app does once it is done.
 pub(crate) struct SaveJob {
-    rx: std::sync::mpsc::Receiver<SaveOutcome>,
+    rx: std::sync::mpsc::Receiver<(SaveOutcome, Result<(), String>)>,
     plan: SavePlan,
     /// The worker thread (dropping it lets the thread run on; tests wait for it to end).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -224,7 +227,12 @@ pub(crate) struct SavePlan {
     old_name: String,
     /// The folder's name for a project still called "Untitled" (or after its old folder).
     new_name: Option<String>,
+    /// The recordings that are not in the project: the copy gets them too ([`copy_takes`]).
+    takes: Vec<LeftTake>,
 }
+
+/// A recording that could not be placed: its journal, in a project's `recovery/takes`.
+type LeftTake = (PathBuf, rawdawg_audio_io::capture_writer::TakeJournal);
 
 /// A finished Save As: the new project's lock and what became of the project it replaced, and
 /// what an interrupted Save As left in that folder (to tell the user).
@@ -247,6 +255,18 @@ pub(crate) fn run_save(src: Option<PathBuf>, dst: PathBuf, snapshot: Project, re
     let leftovers = dst.parent().map(rawdawg_project::replace::leftovers).unwrap_or_default();
     SaveOutcome { result, leftovers }
 }
+
+/// The rest of a Save As, on the same thread (recordings are large): the recordings that are not in
+/// the project go into the copy's folder, whose lock the outcome holds. Whether they did.
+fn copy_takes(takes: &[LeftTake], outcome: &SaveOutcome, dst: &Path) -> Result<(), String> {
+    if takes.is_empty() || outcome.result.is_err() {
+        return Ok(());
+    }
+    rawdawg_audio_io::capture_writer::copy_takes(takes, dst)
+}
+
+/// What the status line says of a recording that a never-saved project leaves behind.
+const TAKE_KEPT: &str = "A recording that could not be placed is kept: rawDAWg offers it at the next start";
 
 /// What became of a request to open a project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,15 +412,40 @@ impl App {
         }
     }
 
-    /// This session is done with a never-saved project's folder: it is deleted, unless it holds the
-    /// only copy of a recording that could not be placed (the status line said where it stays).
-    /// Returns that recording's folder then.
-    fn leave_unsaved_folder(&self, dir: &Path) -> Option<PathBuf> {
-        if rawdawg_audio_io::capture_writer::scan_unplaced(dir).is_empty() {
-            self.remove_unsaved_folder(dir);
-            return None;
+    /// This session is done with `project`, never saved, and its folder `dir`: whether the folder has
+    /// to stay, as it holds the only copy of a recording that could not be placed. The project then
+    /// stays with it as it is now, so that the next start can offer both
+    /// ([`Self::offer_unsaved_recovery`]) and the recording has a tempo and a playlist to go into.
+    /// Call it while the folder is still locked, once the files of the placed takes are gone, and
+    /// before `autosaves`, this session's, are deleted: where the project cannot be written (the
+    /// disk is full), the newest of them is taken off that list and stays.
+    fn stays_for_a_take(dir: &Path, project: &Project, autosaves: &mut Vec<PathBuf>) -> bool {
+        if rawdawg_audio_io::capture_writer::scan_left(dir).is_empty() {
+            return false;
         }
-        Some(rawdawg_audio_io::capture_writer::takes_dir(dir))
+        if let Err(e) = rawdawg_project::autosave(dir, project) {
+            log::warn!("{}: the project could not be written beside its recording: {e}", dir.display());
+            // (their names start with their time)
+            autosaves.sort();
+            autosaves.pop();
+        }
+        true
+    }
+
+    /// The project as an autosave has it: committed (`History::committed`), and with its revision.
+    fn project_to_leave(&self) -> Project {
+        let mut p = self.history.committed(&self.project);
+        p.revision = self.history.revision();
+        p
+    }
+
+    /// The recordings in the open project's folder that are not in the project, if the folder is ours
+    /// (in one that another window holds, a recording may be on its way).
+    fn unplaced_takes(&self) -> Vec<LeftTake> {
+        let Some(dir) = self.project_path.as_ref().filter(|_| self.files.lock.is_some() && self.files.read_only.is_none()) else { return Vec::new() };
+        let mut takes = rawdawg_audio_io::capture_writer::scan_left(dir);
+        takes.retain(|(journal, _)| self.files.placed_takes.iter().all(|t| t.journal != *journal));
+        takes
     }
 
     /// Delete the autosaves this session wrote: the work they protect was saved or given up.
@@ -424,33 +469,56 @@ impl App {
 
     /// The work since the last save is given up (discarded, or the window closed with nothing
     /// unsaved): this session's autosaves go, and a never-saved project's folder with them, so
-    /// the next start or open offers nothing as a crash.
-    pub(crate) fn give_up_session_work(&mut self) {
-        self.forget_session_autosaves();
+    /// the next start or open offers nothing as a crash. Not a recording that could not be placed,
+    /// which nobody gave up: whether there is one, kept with its project for the next start.
+    pub(crate) fn give_up_session_work(&mut self) -> bool {
         Self::forget_placed_takes(std::mem::take(&mut self.files.placed_takes), !self.is_never_saved());
-        if let Some(dir) = self.unsaved_folder() {
+        let left = self.unsaved_folder();
+        let stays = left.as_ref().is_some_and(|dir| Self::stays_for_a_take(dir, &self.project_to_leave(), &mut self.files.session_autosaves));
+        self.forget_session_autosaves();
+        if let Some(dir) = left {
             self.files.lock = None;
-            let _ = self.leave_unsaved_folder(&dir);
+            if !stays {
+                self.remove_unsaved_folder(&dir);
+            }
         }
+        stays
     }
 
-    /// Never-saved projects of earlier sessions that ended without closing (their folder still
-    /// holds the lock of a process that is gone) are offered for recovery, one line each.
+    /// Never-saved projects of earlier sessions are offered for recovery, one line each: those that
+    /// ended without closing (their folder still holds the lock of a process that is gone), and those
+    /// whose folder has a recording that could not be placed ([`Self::stays_for_a_take`]).
     pub(crate) fn offer_unsaved_recovery(&mut self) {
         let Some(root) = self.unsaved_root.clone() else { return };
         let own = self.unsaved_dir();
         let mut found = Vec::new();
+        self.files.recovery_for_takes.clear();
         for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
             let dir = e.path();
             if !dir.is_dir() || Some(&dir) == own.as_ref() {
                 continue;
             }
-            // a clean exit removes the folder (or at least its lock); a running rawDAWg holds it
-            if ProjectLock::read(&dir).is_none_or(|l| rawdawg_project::lock::is_live(&l)) {
+            // a clean exit removes the folder, or at least its lock; a running rawDAWg holds it
+            let lock = ProjectLock::read(&dir);
+            if lock.as_ref().is_some_and(rawdawg_project::lock::is_live) {
+                continue;
+            }
+            let takes = rawdawg_audio_io::capture_writer::scan_left(&dir);
+            if lock.is_none() && takes.is_empty() {
                 continue;
             }
             if let Some(c) = rawdawg_project::persist::latest_snapshot(&dir) {
-                let label = rawdawg_project::persist::load_candidate(&c).map_or_else(|_| "A project".to_owned(), |p| summary(&p));
+                let project = rawdawg_project::persist::load_candidate(&c).ok();
+                let has = |t: &LeftTake| project.as_ref().is_some_and(|p| p.clips.iter().any(|c| Some(c.id) == t.1.clip_id));
+                let mut label = project.as_ref().map_or_else(|| "A project".to_owned(), summary);
+                match takes.iter().filter(|t| !has(t)).count() {
+                    0 => {}
+                    1 => label.push_str(", and a recording that is not in it yet"),
+                    n => label.push_str(&format!(", and {n} recordings that are not in it yet")),
+                }
+                if lock.is_none() {
+                    self.files.recovery_for_takes.push(dir);
+                }
                 found.push((c, label));
             }
         }
@@ -495,10 +563,10 @@ impl App {
         let reopen = self.project_path.as_ref() == Some(&dir) && self.files.lock.as_ref().is_some_and(|l| ProjectLock::read(&dir).as_ref() == Some(&l.info));
         let acquired = (!reopen).then(|| ProjectLock::acquire(&dir, false));
         // what this session leaves behind once the other project is open
-        let left_autosaves = std::mem::take(&mut self.files.session_autosaves);
+        let mut left_autosaves = std::mem::take(&mut self.files.session_autosaves);
         let left_takes = std::mem::take(&mut self.files.placed_takes);
         let left_saved = !self.is_never_saved();
-        let left_unsaved = self.unsaved_folder().filter(|d| *d != dir);
+        let left_unsaved = self.unsaved_folder().filter(|d| *d != dir).map(|d| (d, self.project_to_leave()));
         // the engine must play the opened project, not an autosave being compared
         let compare = self.files.compare.take();
         // (the other project's lock is held from here: what is checked is what is opened)
@@ -510,18 +578,20 @@ impl App {
             self.files.error = Some(self.status_line.clone());
             return false;
         }
-        // the work left behind was saved, or the user chose to discard it
+        // the work left behind was saved, or the user chose to discard it (but not a recording that
+        // could not be placed)
+        Self::forget_placed_takes(left_takes, left_saved);
+        let take_stays = left_unsaved.as_ref().is_some_and(|(old, project)| Self::stays_for_a_take(old, project, &mut left_autosaves));
         for p in left_autosaves {
             let _ = std::fs::remove_file(p);
         }
-        Self::forget_placed_takes(left_takes, left_saved);
         match acquired {
             Some(Ok(l)) => (self.files.lock, self.files.read_only) = (Some(l), None),
             Some(Err(e)) => (self.files.lock, self.files.read_only) = (None, Some(e.to_string())),
             None => {}
         }
-        if let Some(old) = left_unsaved {
-            let _ = self.leave_unsaved_folder(&old);
+        if let Some((old, _)) = left_unsaved.filter(|_| !take_stays) {
+            self.remove_unsaved_folder(&old);
         }
         // a copy open read-only beside a running one: that one's autosaves are not a crash
         self.files.recovery = if self.files.read_only.is_some() { Vec::new() } else { rawdawg_project::recovery_candidates(&dir) };
@@ -542,6 +612,9 @@ impl App {
         // project the user goes on with
         self.files.takes_owed = self.files.lock.is_some() && self.files.read_only.is_none();
         self.settle_takes();
+        if take_stays {
+            self.status_line = format!("{}. {TAKE_KEPT}", self.status_line);
+        }
         true
     }
 
@@ -627,12 +700,13 @@ impl App {
             None
         };
         self.end_compare();
+        let mut take_stays = false;
         match self.load_candidate(candidate) {
             Ok(p) => {
                 self.send(EngineCommand::Panic { source: None });
                 if unsaved {
                     // the project it replaces is given up (the user confirmed when it had changes)
-                    self.give_up_session_work();
+                    take_stays = self.give_up_session_work();
                     self.files.lock = lock;
                     self.files.read_only = None;
                     self.files.rename = None;
@@ -672,6 +746,9 @@ impl App {
                     format!("Recovered the autosave from {}; save to keep it", ago(candidate.saved_unix_ms))
                 };
                 self.status_line = if self.status_line.is_empty() { recovered } else { format!("{recovered}. {}", self.status_line) };
+                if take_stays {
+                    self.status_line = format!("{}. {TAKE_KEPT}", self.status_line);
+                }
             }
             Err(e) => self.status_line = format!("Could not recover: {e}"),
         }
@@ -726,7 +803,7 @@ impl App {
         self.send(EngineCommand::Panic { source: None });
         self.end_compare();
         // the user chose to lose the unsaved work: no crash offer for it later
-        self.give_up_session_work();
+        let take_stays = self.give_up_session_work();
         self.files.lock = None;
         self.files.read_only = None;
         self.files.rename = None;
@@ -745,6 +822,9 @@ impl App {
         self.recompile();
         self.seek(0);
         self.status_line = "New project (unsaved — File › Save As… to choose a folder)".into();
+        if take_stays {
+            self.status_line = format!("{}. {TAKE_KEPT}", self.status_line);
+        }
     }
 
     /// Save to the current folder (revision stamped; autosaves cleared on success).
@@ -799,7 +879,8 @@ impl App {
     pub(crate) fn save_project_as(&mut self, dst: PathBuf) {
         let (plan, snapshot) = self.plan_save(dst);
         let outcome = run_save(plan.src.clone(), plan.dst.clone(), snapshot, None, self.files.trash.clone());
-        let _ = self.finish_save(plan, outcome);
+        let takes = copy_takes(&plan.takes, &outcome, &plan.dst);
+        let _ = self.finish_save(plan, outcome, takes);
     }
 
     /// Save As (onto a new folder, or over a project the user agreed to replace) on a worker
@@ -830,10 +911,12 @@ impl App {
         }
         let (plan, snapshot) = self.plan_save(replacing.as_ref().map_or(dst, |c| c.target.clone()));
         let (tx, rx) = std::sync::mpsc::channel();
-        let (src, target) = (plan.src.clone(), plan.dst.clone());
+        let (src, target, takes) = (plan.src.clone(), plan.dst.clone(), plan.takes.clone());
         let (runner, trash) = (self.files.save_runner.clone(), self.files.trash.clone());
         let started = std::thread::Builder::new().name("rawdawg-save-as".into()).spawn(move || {
-            let _ = tx.send((runner.0)(src, target, snapshot, replacing, trash));
+            let outcome = (runner.0)(src, target.clone(), snapshot, replacing, trash);
+            let copied = copy_takes(&takes, &outcome, &target);
+            let _ = tx.send((outcome, copied));
         });
         match started {
             Ok(worker) => self.files.save_job = Some(SaveJob { rx, plan, worker }),
@@ -865,14 +948,16 @@ impl App {
         if let Some(n) = &new_name {
             snapshot.name = n.clone();
         }
-        let plan = SavePlan { dst, revision, src, unsaved_before: self.unsaved_folder(), session: self.session, old_name, new_name };
+        let plan = SavePlan { dst, revision, src, unsaved_before: self.unsaved_folder(), session: self.session, old_name, new_name, takes: self.unplaced_takes() };
         (plan, snapshot)
     }
 
     /// The app's side of a finished Save As: whether the project it replaced had to be kept
     /// (the user is told where, and nothing that waited for the save leaves before they saw it).
-    fn finish_save(&mut self, plan: SavePlan, outcome: SaveOutcome) -> Result<bool, rawdawg_project::PersistError> {
-        let SavePlan { dst, revision, unsaved_before, session, old_name, new_name, .. } = plan;
+    /// `copied`: whether the recordings that are not in the project are in the copy's folder
+    /// ([`copy_takes`]).
+    fn finish_save(&mut self, plan: SavePlan, outcome: SaveOutcome, copied: Result<(), String>) -> Result<bool, rawdawg_project::PersistError> {
+        let SavePlan { dst, revision, unsaved_before, session, old_name, new_name, takes, .. } = plan;
         if let Some(folder) = dst.parent() {
             self.show_leftovers(folder, outcome.leftovers);
         }
@@ -914,16 +999,20 @@ impl App {
                 }
                 // saved for real now: this session's autosaves (in the old folder) are not a crash,
                 // and its recordings are in the copy
-                self.forget_session_autosaves();
                 Self::forget_placed_takes(std::mem::take(&mut self.files.placed_takes), false);
+                // a never-saved project's per-user folder is done with (its media were copied; the
+                // project was held while they were), and with it a recording that could not be placed,
+                // unless that did not get into the copy
+                let stays = copied.is_err() && unsaved_before.as_ref().is_some_and(|old| Self::stays_for_a_take(old, &self.project_to_leave(), &mut self.files.session_autosaves));
+                self.forget_session_autosaves();
                 // the new folder was ours from before its manifest existed (no other rawDAWg could
                 // open it first); the old folder's lock is let go here
                 self.files.lock = Some(lock);
                 self.files.read_only = None;
                 self.files.last_autosave_note = None;
-                // a never-saved project's per-user folder is done with (its media were copied; the
-                // project was held while they were)
-                let kept_takes = unsaved_before.and_then(|old| self.leave_unsaved_folder(&old));
+                if let Some(old) = unsaved_before.as_ref().filter(|_| !stays) {
+                    self.remove_unsaved_folder(old);
+                }
                 self.project_path = Some(dst.clone());
                 self.history.mark_saved_at(revision);
                 self.prefs.remember_project(dst.clone());
@@ -934,8 +1023,16 @@ impl App {
                 self.files.dialog = None;
                 let (said, kept) = disposal(&old);
                 self.status_line = format!("Saved as {}{said}", dst.display());
-                if let Some(takes) = kept_takes {
-                    self.status_line.push_str(&format!("; a recording that could not be placed is still in {}", takes.display()));
+                match (copied, takes.first()) {
+                    (_, None) => {}
+                    (Ok(()), Some(_)) => self.status_line.push_str("; a recording that could not be placed went along: it comes in when you open the project again"),
+                    (Err(why), Some((journal, _))) => {
+                        let at = journal.parent().unwrap_or(journal).display();
+                        self.status_line.push_str(&format!("; a recording that could not be placed did not go along ({why}): it is still in {at}"));
+                        if stays {
+                            self.status_line.push_str(", and rawDAWg offers it at the next start");
+                        }
+                    }
                 }
                 Ok(kept)
             }
@@ -954,7 +1051,7 @@ impl App {
     /// this frame's close decision holds that back.
     fn poll_save(&mut self, ctx: &egui::Context) -> bool {
         let Some(job) = &self.files.save_job else { return false };
-        let outcome = match job.rx.try_recv() {
+        let (outcome, takes) = match job.rx.try_recv() {
             Ok(o) => o,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 ctx.request_repaint_after(Duration::from_millis(30));
@@ -965,7 +1062,7 @@ impl App {
                 // that could not be undone, and said before anything leaves the project
                 let leftovers = job.plan.dst.parent().map(rawdawg_project::replace::leftovers).unwrap_or_default();
                 let why = "the save stopped unexpectedly; nothing was deleted, and any folders it left are listed";
-                SaveOutcome { result: Err(rawdawg_project::PersistError::BothKept(why.into())), leftovers }
+                (SaveOutcome { result: Err(rawdawg_project::PersistError::BothKept(why.into())), leftovers }, Ok(()))
             }
         };
         let Some(job) = self.files.save_job.take() else { return false };
@@ -975,7 +1072,7 @@ impl App {
         // revision after the one just written, so the project stays unsaved and a close waiting
         // for this save asks about it
         super::presets::settle_saved_presets(self);
-        let finished = self.finish_save(job.plan, outcome);
+        let finished = self.finish_save(job.plan, outcome, takes);
         // a copy kept for the user to decide about (the replaced project the trash refused, or
         // both projects after a replace that could not be undone): said before anything leaves
         let kept = matches!(finished, Ok(true) | Err(rawdawg_project::PersistError::BothKept(_)));
@@ -1674,7 +1771,13 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         let mut pick: Option<usize> = None;
         let mut listen: Option<bool> = None;
         let unsaved = app.files.recovery_unsaved;
-        let title = if unsaved { "Recover a project that was never saved?" } else { "Recover unsaved changes?" };
+        let title = if unsaved && app.files.recovery.iter().all(|c| app.files.recovery_for_takes.contains(&c.dir)) {
+            "Recover a recording?"
+        } else if unsaved {
+            "Recover a project that was never saved?"
+        } else {
+            "Recover unsaved changes?"
+        };
         egui::Window::new(title).collapsible(false).resizable(false).show(ctx, |ui| {
             let selected = app.files.recovery_selected.min(app.files.recovery.len() - 1);
             let c = app.files.recovery[selected].clone();
@@ -1682,7 +1785,13 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                 Some(l) => format!("{l} · {}", ago(r.saved_unix_ms)),
                 None => format!("{} (revision {})", ago(r.saved_unix_ms), r.revision),
             };
-            ui.label(if unsaved {
+            let for_takes = unsaved && app.files.recovery_for_takes.contains(&c.dir);
+            ui.label(if for_takes {
+                format!(
+                    "A recording could not be placed in its project, which was never saved ({}). Recover both (then Save As to keep them), leave them for the next start, or discard them.",
+                    ago(c.saved_unix_ms)
+                )
+            } else if unsaved {
                 format!(
                     "rawDAWg did not close normally: {} never saved, last autosaved {}. Recover one (then Save As to keep it), leave them for the next start, or discard the chosen one.",
                     if app.files.recovery.len() == 1 { "a project was".to_owned() } else { format!("{} projects were", app.files.recovery.len()) },
@@ -1765,7 +1874,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                 if ui.button(if unsaved { "Not now (ask at the next start)" } else { "Keep saved version (keep autosaves)" }).clicked() {
                     keep_saved = true;
                 }
-                if ui.button(if unsaved { "Discard this project" } else { "Discard autosaves" }).clicked() {
+                if ui.button(if for_takes { "Discard this recording and its project" } else if unsaved { "Discard this project" } else { "Discard autosaves" }).clicked() {
                     discard = true;
                 }
             });

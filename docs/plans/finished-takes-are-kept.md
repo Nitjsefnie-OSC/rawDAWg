@@ -40,7 +40,18 @@ engine, the recorder, the recorded files, the alignment of takes, the project fo
      session left is kept, and offered again: nobody has chosen to lose it.
    - A project opened with the app (`rawdawg <project>`) gets its takes back like one opened later.
 5. A never-saved project's working folder is not deleted while such a take is in it, and recovering
-   that project after a crash recovers its take too.
+   that project after a crash recovers its take too. Nobody opens that folder by hand, so a take left in
+   it is offered (review 6569786979):
+   - When the session is done with the project (New, Open, a close, the recovery of another one), the
+     project as it is goes into the folder as an autosave: with its tempo and its tracks, the take has a
+     place. Where that cannot be written, the newest autosave there is stays instead. The lock goes.
+   - The next start offers every never-saved project whose folder holds such a take, lock or not, with
+     what the project has and that a recording is not in it yet. **Recover** opens both, **Not now**
+     asks again at the next start, and only **Discard** deletes them.
+   - Save As copies such takes into the new project's `recovery/takes`, on the save's own thread, and
+     the next open of it brings them in. All go or none; when they do not, the never-saved project's
+     folder stays and is offered as above. A saved project's folder keeps its own, as Save As leaves it
+     as it was. Not from a folder that another window holds: it may be recording there.
 6. A track that is gone is no longer armed.
 7. A MIDI take the project refuses (its channel was deleted, and the mixer has no room for a new
    one's strip) is kept with the reason (`RecordState::refused`), and a window says so. The user makes
@@ -57,6 +68,8 @@ engine, the recorder, the recorded files, the alignment of takes, the project fo
 - A take is in the project at most once, and a take that is not in it adds nothing to it.
 - Save, Save As, Open, New and Close wait while a finished take is not in the project yet.
 - A take goes in where it was played, whatever number of attempts it took.
+- An audio take that is not in a project is offered, or comes in, in the app: by the next start for a
+  never-saved project, by the next open for a saved one. Until then its files stay.
 - A MIDI take leaves the app's memory only when the project has it, or the user discarded it.
 - A take goes in as one undo step, and never among the notes of a pattern or channel it was not
   recorded on.
@@ -67,7 +80,7 @@ The track, channel or pattern deleted, or the pattern shortened, while recording
 opened with a track armed; a drag or the quantize preview open when the take ends; the take's file
 cannot be imported into the project's folder; the project refuses a take's edit (it is full); a crash after the take ended and before it was placed;
 a never-saved project saved, closed or replaced while its working folder holds a take that could not
-be placed; a crash while recording into a never-saved project; a crash after the take was placed and
+be placed (that disk full as well); a Save As that cannot copy the take; a crash while recording into a never-saved project; a crash after the take was placed and
 before the project was saved, with autosaves from before or after it, whichever way their offer is
 answered; an open that fails while such a take is in the open project.
 
@@ -93,8 +106,9 @@ capture writer, fed by a mock input.
 | `an_audio_take_whose_track_was_deleted_goes_on_a_new_track` | design 3 and 6 |
 | `takes_that_end_during_a_drag_go_in_when_it_ends` | the wait, New refused meanwhile, a refused take kept |
 | `an_audio_take_that_cannot_be_imported_is_kept_and_offered_on_the_next_open` | design 4 |
-| `save_as_leaves_a_never_saved_projects_folder_that_still_holds_a_recording` | the only copy is not deleted |
-| `a_never_saved_projects_recording_outlives_new_and_comes_back_with_its_recovery` | the same for New; a recovered never-saved project brings its recording back |
+| `a_recording_left_by_new_open_or_a_close_is_offered_at_the_next_start` | design 5: a second start of the app for each way to leave the project, one with no room for the project; what the offer says; Not now, Recover (at the tempo it was recorded at), Save As, and nothing left to offer; Discard |
+| `save_as_takes_a_recording_that_could_not_be_placed_along` | design 5: from a never-saved and a saved project; the next start with the copy; a placed take, and a folder another window holds |
+| `a_recording_that_does_not_get_into_the_copy_is_offered_at_the_next_start` | design 5: the copy of the take fails |
 | `a_recording_that_was_never_saved_comes_back_whatever_is_done_with_an_older_autosave` | a placed take, a crash, an autosave from before it: all three answers, a second crash, then Save |
 | `a_recording_that_the_recovered_autosave_has_is_not_brought_back_twice` | an autosave from after it, recovered or not |
 | `of_two_recordings_with_the_same_samples_the_one_that_was_not_saved_comes_back` | which clip is the take's; journals from before; crash after crash, then Save |
@@ -127,5 +141,7 @@ After the review of 2026-12-27 (a take is known by its clip), 4 mutations, all c
 After the review of 2026-12-28 (a refused MIDI take is kept), 8 mutations, all caught, one of them only after a case was added (the deletion undone).
 
 After review 6526477501 (a refused Song take keeps its times), 4 mutations, all caught.
+
+After review 6569786979 (a take a never-saved project leaves is offered), 14 mutations, all caught.
 
 Not run: a recording from a real input device or MIDI keyboard (HW-01, MIDI-01, E2E-03).

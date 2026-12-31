@@ -3683,59 +3683,188 @@ fn an_unfinished_recording_without_audio_adds_no_track_on_open() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn save_as_leaves_a_never_saved_projects_folder_that_still_holds_a_recording() {
-    let root = std::env::temp_dir().join(format!("rawdawg-ui-kept-unsaved-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    let mut h = Harness::new(None);
-    let tid = add_track(&mut h, "Vocals");
-    let working = h.app.working_dir().unwrap();
-    let _ = std::fs::remove_dir_all(working.join("assets"));
-    std::fs::write(working.join("assets"), b"in the way").unwrap();
-    let (wav, _) = record_audio(&mut h, tid);
-    assert!(wav.exists());
-    std::fs::remove_file(working.join("assets")).unwrap();
-    h.app.save_project_as(root.join("Saved.rawdawg"));
-    assert_eq!(h.app.project_path, Some(root.join("Saved.rawdawg")), "{}", h.app.status_line);
-    assert!(wav.exists(), "the only copy of the recording");
-    assert!(h.app.status_line.contains("a recording that could not be placed is still in"), "{}", h.app.status_line);
-    let _ = std::fs::remove_dir_all(&root);
-    let _ = std::fs::remove_dir_all(&working);
-}
-
-#[test]
-fn a_never_saved_projects_recording_outlives_new_and_comes_back_with_its_recovery() {
-    let mut h = Harness::new(None);
+/// A never-saved project with one track, "Vocals", in a rawDAWg whose never-saved projects live in
+/// `recovery`, and a recording that could not be imported: something was in the way, and is not any
+/// more. The app, the project's folder, and the recording's files.
+fn never_saved_with_a_left_take(recovery: &std::path::Path) -> (Harness, PathBuf, PathBuf, PathBuf) {
+    let mut h = Harness::with_recovery_dir(None, None, recovery.to_path_buf());
     let tid = add_track(&mut h, "Vocals");
     let working = h.app.working_dir().unwrap();
     let _ = std::fs::remove_dir_all(working.join("assets"));
     std::fs::write(working.join("assets"), b"in the way").unwrap();
     let (wav, journal) = record_audio(&mut h, tid);
-    let snapshot = h.app.project.clone();
-    // New gives the project up; the recording it could not take stays where the user was told
-    h.app.new_project();
-    assert_ne!(h.app.project.project_id, snapshot.project_id, "{}", h.app.status_line);
-    assert!(wav.exists() && journal.exists(), "the only copy of the recording");
-    // the same folder as a crash leaves it: its recovery brings the recording back
+    assert!(h.app.project.clips.is_empty() && wav.exists() && journal.exists());
     std::fs::remove_file(working.join("assets")).unwrap();
-    rawdawg_project::save_project_dir(&working, &snapshot).unwrap();
-    let candidate = rawdawg_project::persist::latest_snapshot(&working).expect("offered");
-    h.app.files.recovery_unsaved = true;
-    h.app.recover_from(&candidate);
-    assert_eq!(h.app.project.project_id, snapshot.project_id, "{}", h.app.status_line);
-    assert_eq!(h.app.project.clips.len(), 1);
-    assert!(wav.exists() && journal.exists(), "kept until the clip is saved");
-    let root = working.with_extension("saved");
+    (h, working, wav, journal)
+}
+
+#[test]
+fn save_as_takes_a_recording_that_could_not_be_placed_along() {
+    // review of 2026-12-31 (6569786979): it stayed in the never-saved project's folder, where nothing
+    // looked for it again
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-take-along-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    h.app.save_project_as(root.join("Kept.rawdawg"));
-    assert_eq!(h.app.project_path, Some(root.join("Kept.rawdawg")), "{}", h.app.status_line);
-    assert!(!wav.exists() && !working.exists(), "the clip is in the saved project");
-    let saved = rawdawg_project::load_project_dir(&root.join("Kept.rawdawg")).unwrap();
-    assert_eq!(saved.clips.len(), 1);
+    let unsaved = root.join("unsaved");
+    let takes = |dir: &std::path::Path| rawdawg_audio_io::capture_writer::scan_unplaced(dir).len();
+    // through the window's worker thread
+    let (mut h, working, ..) = never_saved_with_a_left_take(&unsaved);
+    let saved = root.join("Saved.rawdawg");
+    h.app.start_save(saved.clone(), None);
+    h.settle_workers();
+    assert_eq!(h.app.project_path, Some(saved.clone()), "{}", h.app.status_line);
+    assert!(h.app.status_line.contains("a recording that could not be placed went along"), "{}", h.app.status_line);
+    assert_eq!((takes(&saved), working.exists()), (1, false));
+    assert!(h.app.project.clips.is_empty() && !h.app.history.is_dirty());
+    // from a saved project: both folders have it, and one is as it was
+    let second = root.join("Second.rawdawg");
+    h.app.save_project_as(second.clone());
+    assert_eq!((takes(&saved), takes(&second)), (1, 1), "{}", h.app.status_line);
+    drop(h);
+    // the next start, with the project
+    let mut h = Harness::with_recovery_dir(Some(second.to_str().unwrap()), None, unsaved.clone());
+    assert!(h.app.files.recovery.is_empty());
+    assert_eq!((track_names(&h), h.app.project.clips.len()), (vec!["Vocals", "Recovered"], 1), "{}", h.app.status_line);
+    h.app.save_project_checked();
+    assert_eq!(takes(&second), 0);
+    // one that is in the project does not go along: its clip does
+    let tid = h.app.project.tracks[0].id;
+    record_audio(&mut h, tid);
+    let third = root.join("Third.rawdawg");
+    h.app.save_project_as(third.clone());
+    assert_eq!((h.app.project.clips.len(), takes(&second), takes(&third)), (2, 0, 0), "{}", h.app.status_line);
+    // nor does one in a folder that another window holds: it may be recording it
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let live = rawdawg_project::lock::LockInfo { pid: 1, host: "elsewhere".into(), acquired_unix_ms: now };
+    std::fs::write(lock_file(&saved), serde_json::to_vec(&live).unwrap()).unwrap();
+    assert!(h.app.open_project_checked(saved.clone()));
+    assert!(h.app.files.read_only.is_some() && takes(&saved) == 1, "{}", h.app.status_line);
+    let fourth = root.join("Fourth.rawdawg");
+    h.app.save_project_as(fourth.clone());
+    assert_eq!(takes(&fourth), 0, "{}", h.app.status_line);
     let _ = std::fs::remove_dir_all(&root);
-    let _ = std::fs::remove_dir_all(&working);
+}
+
+#[test]
+fn a_recording_that_does_not_get_into_the_copy_is_offered_at_the_next_start() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-take-not-along-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let unsaved = root.join("unsaved");
+    let (mut h, working, wav, _) = never_saved_with_a_left_take(&unsaved);
+    // its folder is made in the way of the copy
+    h.app.files.save_runner = super::project_files::SaveRunner(std::sync::Arc::new(|src, dst, snapshot, check, trash| {
+        let outcome = super::project_files::run_save(src, dst.clone(), snapshot, check, trash);
+        std::fs::write(dst.join("recovery/takes"), b"in the way").unwrap();
+        outcome
+    }));
+    let saved = root.join("Saved.rawdawg");
+    h.app.start_save(saved.clone(), None);
+    h.settle_workers();
+    assert_eq!(h.app.project_path, Some(saved.clone()), "{}", h.app.status_line);
+    assert!(h.app.status_line.contains("did not go along") && h.app.status_line.contains("offers it at the next start"), "{}", h.app.status_line);
+    assert!(wav.exists() && working.exists());
+    drop(h);
+    let h = Harness::with_recovery_dir(None, None, unsaved.clone());
+    assert_eq!(h.app.files.recovery.iter().map(|c| c.dir.clone()).collect::<Vec<_>>(), [working]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_recording_left_by_new_open_or_a_close_is_offered_at_the_next_start() {
+    // review of 2026-12-31 (6569786979): it was kept, and no start looked for it
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-take-offered-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let other = root.join("Other.rawdawg");
+    rawdawg_project::save_project_dir(&other, &Harness::new(None).app.project).unwrap();
+    for how in ["new", "open", "close", "discard and close", "new, the disk full"] {
+        let unsaved = root.join("unsaved").join(how);
+        let (mut h, working, wav, journal) = never_saved_with_a_left_take(&unsaved);
+        // the tempo it was recorded at is only in the open project, and in its autosave
+        assert!(h.app.try_apply(rawdawg_project::Command::SetTempo { index: 0, us_per_quarter: rawdawg_types::units::UsPerQuarter(666_667) }));
+        let own = h.app.unsaved_dir().unwrap();
+        assert_eq!(own, working);
+        let autosaves = || std::fs::read_dir(working.join("recovery/autosave")).map_or(0, |d| d.count());
+        match how {
+            "open" => {
+                assert!(h.app.open_project_checked(other.clone()));
+                assert!(h.app.status_line.contains("offers it at the next start"), "{}", h.app.status_line);
+            }
+            "close" => {
+                h.app.history.mark_saved();
+                eframe::App::on_exit(&mut h.app);
+            }
+            "discard and close" => _ = h.app.give_up_session_work(),
+            _ => {
+                if how.ends_with("full") {
+                    h.app.autosave_now(&working);
+                    // (what stands for the full disk: a project that is not written, as it is invalid)
+                    let twice = h.app.project.tracks[0].clone();
+                    h.app.project.tracks.push(twice);
+                    assert!(rawdawg_project::autosave(&working, &h.app.project).is_err());
+                }
+                h.app.new_project();
+                assert!(h.app.status_line.contains("offers it at the next start"), "{}", h.app.status_line);
+            }
+        }
+        assert!(wav.exists() && journal.exists() && !locked(&working), "{how}");
+        assert_eq!(autosaves(), 1, "{how}");
+        drop(h);
+        // the next start says so, and Recover brings both back
+        let mut h = Harness::with_recovery_dir(None, None, unsaved.clone());
+        h.frame(vec![]);
+        let texts = h.drawn_texts();
+        assert!(texts.iter().any(|t| t.starts_with("A recording could not be placed in its project")), "{how}: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("and a recording that is not in it yet")), "{how}: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("did not close normally")), "{how}: {texts:?}");
+        // left for the next start, and offered there again
+        let later = h.node("Not now (ask at the next start)").unwrap();
+        h.click_at(later.center(), egui::PointerButton::Primary);
+        assert!(h.app.files.recovery.is_empty());
+        eframe::App::on_exit(&mut h.app);
+        drop(h);
+        let mut h = Harness::with_recovery_dir(None, None, unsaved.clone());
+        h.frame(vec![]);
+        let recover = h.node("Recover").unwrap();
+        h.click_at(recover.center(), egui::PointerButton::Primary);
+        assert_eq!((track_names(&h), h.app.project.clips.len()), (vec!["Vocals", "Recovered"], 1), "{how}: {}", h.app.status_line);
+        assert_eq!(h.app.project.tempo_map().unwrap().tempo_at(Tick(0)).0, 666_667, "{how}");
+        assert!(wav.exists() && journal.exists(), "kept until the clip is saved");
+        // saved: nothing is left to offer
+        let kept = root.join(format!("Kept {how}.rawdawg"));
+        h.app.save_project_as(kept.clone());
+        assert_eq!(h.app.project_path, Some(kept.clone()), "{}", h.app.status_line);
+        assert!(!working.exists());
+        assert_eq!(rawdawg_project::load_project_dir(&kept).unwrap().clips.len(), 1);
+        drop(h);
+        assert!(Harness::with_recovery_dir(None, None, unsaved).app.files.recovery.is_empty(), "{how}");
+    }
+    // discarded, it is gone for good
+    let unsaved = root.join("unsaved").join("discarded");
+    let (mut h, working, ..) = never_saved_with_a_left_take(&unsaved);
+    h.app.new_project();
+    drop(h);
+    let mut h = Harness::with_recovery_dir(None, None, unsaved.clone());
+    h.frame(vec![]);
+    let discard = h.node("Discard this recording and its project").unwrap();
+    h.click_at(discard.center(), egui::PointerButton::Primary);
+    assert!(!working.exists() && h.app.files.recovery.is_empty());
+    drop(h);
+    // one that a crash ended before it held any sound keeps nothing: only its header was written,
+    // or the first samples too
+    for frames in [0usize, 64] {
+        let unsaved = root.join("unsaved").join(format!("{frames} frames"));
+        let (mut h, working, wav, journal) = never_saved_with_a_left_take(&unsaved);
+        let mut j: rawdawg_audio_io::capture_writer::TakeJournal = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+        (j.frames_written, j.finished) = (0, false);
+        std::fs::write(&journal, serde_json::to_vec(&j).unwrap()).unwrap();
+        let whole = std::fs::metadata(&wav).unwrap().len() as usize;
+        let header = whole - 24_000 * 2 * 4;
+        std::fs::write(&wav, &std::fs::read(&wav).unwrap()[..header + frames * 8]).unwrap();
+        h.app.new_project();
+        assert_eq!((working.exists(), h.app.status_line.contains("next start")), (frames > 0, frames > 0), "{}", h.app.status_line);
+        drop(h);
+        assert_eq!(Harness::with_recovery_dir(None, None, unsaved).app.files.recovery.len(), usize::from(frames > 0));
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
