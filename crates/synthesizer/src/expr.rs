@@ -11,6 +11,11 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_INSTRUCTIONS: usize = 256;
 pub const MAX_STACK: usize = 64;
+/// Levels of parentheses, calls and signs inside each other: the parser recurses for each, on
+/// a stack that may be 1 MB in all (Windows' main thread); this many levels take about 150 KB of
+/// it in a release build. Each call and `-` is an instruction, so only
+/// needless parentheses and `+` signs can reach it in a program of [`MAX_INSTRUCTIONS`].
+pub const MAX_NESTING: usize = MAX_INSTRUCTIONS;
 pub const MAX_SOURCE_BYTES: usize = 4096;
 /// Bytecode format version stored with presets.
 pub const BYTECODE_VERSION: u32 = 1;
@@ -74,6 +79,8 @@ pub enum ExprError {
     TooManyInstructions,
     #[error("program exceeds the stack limit of {MAX_STACK}")]
     StackTooDeep,
+    #[error("nested too deeply (max {MAX_NESTING} levels)")]
+    TooNested,
     #[error("number literal is not finite")]
     BadNumber,
 }
@@ -159,6 +166,7 @@ struct Parser {
     toks: Vec<(Tok, usize)>,
     pos: usize,
     ops: Vec<Op>,
+    nesting: usize,
 }
 
 impl Parser {
@@ -218,17 +226,26 @@ impl Parser {
         }
         Ok(())
     }
+    // every recursion comes through here, so this bounds the parser's own stack
     fn unary(&mut self) -> Result<(), ExprError> {
-        if let Some(Tok::Op('-')) = self.peek() {
-            self.pos += 1;
-            self.unary()?;
-            return self.emit(Op::Neg);
+        if self.nesting == MAX_NESTING {
+            return Err(ExprError::TooNested);
         }
-        if let Some(Tok::Op('+')) = self.peek() {
-            self.pos += 1;
-            return self.unary();
+        self.nesting += 1;
+        match self.peek() {
+            Some(Tok::Op('-')) => {
+                self.pos += 1;
+                self.unary()?;
+                self.emit(Op::Neg)?;
+            }
+            Some(Tok::Op('+')) => {
+                self.pos += 1;
+                self.unary()?;
+            }
+            _ => self.primary()?,
         }
-        self.primary()
+        self.nesting -= 1;
+        Ok(())
     }
     fn primary(&mut self) -> Result<(), ExprError> {
         let Some((tok, at)) = self.next() else { return Err(ExprError::UnexpectedEnd) };
@@ -308,7 +325,7 @@ pub fn compile(source: &str) -> Result<Program, ExprError> {
     if toks.is_empty() {
         return Err(ExprError::UnexpectedEnd);
     }
-    let mut p = Parser { toks, pos: 0, ops: Vec::new() };
+    let mut p = Parser { toks, pos: 0, ops: Vec::new(), nesting: 0 };
     p.comparison()?;
     if let Some((t, at)) = p.next() {
         return Err(ExprError::UnexpectedToken(format!("{t:?}"), at));
@@ -526,6 +543,17 @@ mod tests {
         let shallow = "min(".repeat(70) + "x" + &", 1)".repeat(70);
         assert_eq!(compile(&shallow).unwrap().max_depth, 2);
         assert!(matches!(compile(&"x+".repeat(3000)), Err(ExprError::TooLong(_))));
+        // as deep as the instructions of the deepest program, and no deeper (issue #136)
+        let nested = |open: &str, close: &str, n: usize| compile(&(open.repeat(n) + "x" + &close.repeat(n)));
+        assert_eq!(nested("(", ")", MAX_NESTING - 1).unwrap().ops, [Op::Load(0)]);
+        assert_eq!(nested("+", "", MAX_NESTING - 1).unwrap().ops, [Op::Load(0)]);
+        assert_eq!(nested("abs(", ")", MAX_INSTRUCTIONS - 1).unwrap().ops.len(), MAX_INSTRUCTIONS);
+        assert_eq!(nested("-", "", MAX_INSTRUCTIONS - 1).unwrap().ops.len(), MAX_INSTRUCTIONS);
+        for (open, close) in [("(", ")"), ("+", ""), ("-", ""), ("abs(", ")"), ("-(", ")")] {
+            assert_eq!(nested(open, close, MAX_NESTING), Err(ExprError::TooNested), "{open}");
+        }
+        // side by side is not nested
+        assert_eq!(compile(&("((x))*".repeat(100) + "-x")).unwrap().ops.len(), 202);
         for (_, src) in EXAMPLES {
             compile(src).unwrap();
         }
