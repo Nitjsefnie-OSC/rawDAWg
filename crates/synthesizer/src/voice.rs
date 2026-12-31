@@ -810,6 +810,9 @@ impl Voice {
         let vel_gain = (1.0 - patch.velocity_sensitivity * (1.0 - self.velocity)) * (1.0 + self.mods.get(ModTarget::Amp)).max(0.0);
         let use_filter = patch.filter.enabled;
         let pan_mod = self.mods.get(ModTarget::Pan);
+        // the generators without unison have one place to be (√2: the centre leaves the layer's own pan as it is)
+        let (one_l, one_r) = rawdawg_types::units::Pan(f64::from(pan_mod.clamp(-1.0, 1.0))).equal_power_gains();
+        let (one_l, one_r) = (one_l * std::f32::consts::SQRT_2, one_r * std::f32::consts::SQRT_2);
         let wt_mod = self.mods.get(ModTarget::WavePosition);
         let fm_scale = (1.0 + self.mods.get(ModTarget::FmIndex)).max(0.0);
         let grain_mod = self.mods.get(ModTarget::GrainPosition);
@@ -876,22 +879,22 @@ impl Voice {
                             lv.osc[0].advance();
                             v
                         } * gain;
-                        l += s * le.pan_l;
-                        r += s * le.pan_r;
+                        l += s * le.pan_l * one_l;
+                        r += s * le.pan_r * one_r;
                     }
                     LayerKind::Granular { settings, source } => {
                         let hz = lv.osc[0].increment() * self.sample_rate;
                         let pos = (grain_mod + 0.5).clamp(0.0, 1.0);
                         let s = lv.granular.next(settings, source, hz, pos) * gain;
-                        l += s * le.pan_l;
-                        r += s * le.pan_r;
+                        l += s * le.pan_l * one_l;
+                        r += s * le.pan_r * one_r;
                     }
                     LayerKind::Pluck(s) => {
                         let hz = lv.osc[0].increment() * self.sample_rate;
                         // gain-matched to the other generators (a noise-excited loop sits ~4 dB lower)
                         let v = lv.pluck.next(s, hz) * gain * 1.6;
-                        l += v * le.pan_l;
-                        r += v * le.pan_r;
+                        l += v * le.pan_l * one_l;
+                        r += v * le.pan_r * one_r;
                     }
                 }
             }
