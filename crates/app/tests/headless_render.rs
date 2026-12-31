@@ -121,3 +121,35 @@ fn a_mix_and_a_stem_that_are_one_file_through_a_bind_mount_are_refused() {
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("two files of this export"), "{out:?}");
     assert_eq!(std::fs::read_dir(folder.join("new")).unwrap().count(), 0);
 }
+
+/// Review of 2026-12-31 (6575195531): a stem that is a link to another one of the folder, by the folder's
+/// other name. The second was taken for a leftover of the export before and deleted, and the stem led to
+/// no file. (By the engine's own call: the app names the earlier stems, the command line does not.)
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a bind mount of RAWDAWG_TEST_BIND/folder on RAWDAWG_TEST_BIND/alias; see xtask verify, HL-14"]
+fn a_stem_that_is_a_link_through_a_bind_mount_stays() {
+    use rawdawg_audio_engine::offline::{ExportFormat, OfflineOptions, WavFormat, export_with_stems};
+    use std::os::unix::fs::symlink;
+    let root = std::path::PathBuf::from(std::env::var_os("RAWDAWG_TEST_BIND").expect("RAWDAWG_TEST_BIND"));
+    let (stems, alias, disk) = (root.join("folder/stems"), root.join("alias/stems"), root.join("disk"));
+    [&stems, &disk].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
+    assert!(alias.is_dir() && std::fs::canonicalize(&stems).unwrap() != std::fs::canonicalize(&alias).unwrap(), "paths do not tell them apart");
+    let project = rawdawg_project::Project::new_default("mounted", serde_json::json!({}));
+    let opts = OfflineOptions { tail_seconds: 0.1, ..Default::default() };
+    let export = |old: &[std::path::PathBuf]| export_with_stems(&project, &opts, ExportFormat::Wav(WavFormat::Pcm16), &root.join("mix.wav"), &stems, old, &mut |_| true).unwrap();
+    let stem = export(&[]).0[0].path.clone();
+    std::fs::remove_file(&stem).unwrap();
+    symlink(alias.join("66-Way.wav"), &stem).unwrap();
+    symlink(disk.join("kick.wav"), stems.join("66-Way.wav")).unwrap();
+    for old in [&stems, &alias] {
+        std::fs::write(disk.join("kick.wav"), b"earlier").unwrap();
+        std::fs::write(stems.join("77-Gone.wav"), b"earlier").unwrap();
+        let old: Vec<_> = std::fs::read_dir(old).unwrap().map(|e| e.unwrap().path()).collect();
+        assert!(export(&old).1.still_there.is_empty());
+        assert!(stem.is_symlink() && stems.join("66-Way.wav").is_symlink(), "both links stay");
+        assert!(std::fs::read(&stem).unwrap().starts_with(b"RIFF") && !disk.join("kick.wav").is_symlink());
+        assert!(!stems.join("77-Gone.wav").exists(), "a leftover goes");
+    }
+    [&stems, &disk].iter().for_each(|d| std::fs::remove_dir_all(d).unwrap());
+}

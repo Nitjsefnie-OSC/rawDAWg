@@ -17,7 +17,7 @@ formats, MIDI export, and `render_project_to_wav`, the bare renderer that `xtask
 2. Where each file goes is worked out once (`Destination`): a link is followed to the file it names,
    whether that is there or not, as another export may just have it set aside (review 6574113011). The
    file is written there, put back there, and the link stays. So an earlier stem that is a link on the way
-   to a new one is no leftover to set aside (review 6574466776). A link into a folder that is not there, or
+   to a new one is no leftover to set aside (review 6574466776), by whichever path it is reached. A link into a folder that is not there, or
    in a circle, is an error, and nothing is changed.
    For that last step it holds every folder in which a file changes, and those of the links that
    lead there (`publish_lock::HeldFolders`), from the check of the destinations to the end of the commit or the rollback. Another export that
@@ -29,7 +29,8 @@ formats, MIDI export, and `render_project_to_wav`, the bare renderer that `xtask
    (review 6571584095). The system lets go when a process ends.
    Two outputs that would be one file are refused, before the render and again under that lock. Their
    folders are told apart like the lock does, by their identity in the file system
-   (`rawdawg_project::place`, which the preset library uses too), as a bind mount shows a folder under a
+   (`rawdawg_project::place`, which the preset library uses too; so is a link on the way to an output,
+   review 6575195531), as a bind mount shows a folder under a
    second path that no link explains (review 6572903255). A folder still to be made is known by the
    nearest one that is there and the names below it.
 3. What is left out is worked out from the plan the render plays (`left_out`): the notes and audio
@@ -83,6 +84,7 @@ the user's with the name of the Windows lock.
 | `a_folder_is_held_by_one_at_a_time_and_nothing_is_left_in_it` | all folders or none; one folder under two names |
 | `an_export_whose_files_would_be_one_is_refused_before_it_starts`, `offline.rs`: `two_paths_to_one_folder_that_no_link_explains_are_one_folder` | the mix named like a stem: in a folder that is there or not, by case, `..`, a link to the folder or the file; a second path without a link (simulated) |
 | `a_mix_and_a_stem_that_are_one_file_through_a_bind_mount_are_refused` | the program with a real bind mount, both ways round, also in a folder to be made (`cargo xtask verify --suite headless`, HL-14) |
+| `a_stem_that_is_a_link_through_a_bind_mount_stays` | a stem that is a link to a link in the same folder by its other name, exported again, the earlier stems by either name (HL-14; the comparison alone also in `two_paths_to_one_folder_that_no_link_explains_are_one_folder`) |
 | `a_file_that_has_the_name_of_the_lock_is_used_as_it_is_and_stays`, `a_file_with_the_name_of_the_folders_lock_outlives_every_export` | a file of the user's with that name, also read-only: one export at a time all the same, and its bytes after an export that went through and one that was cancelled |
 | `a_render_names_only_what_it_was_to_play` | pattern and song, ranges at the edges of a note and a clip, mute, solo, bypass, sends, stems; a sidechain with nothing that listens, a compressor or gate that does or does not, bypassed, automated, on the master, under solo, with nothing to duck |
 | `a_render_names_the_plugins_and_files_it_had_to_leave_out`, `a_render_that_left_sounds_out_says_which_and_exits_3` | what is needed and not there is named; the exit code |
@@ -96,6 +98,9 @@ For review 6574113011 (a link whose file is set aside), 9 mutations, all caught.
 
 For reviews 6574466776 and 6574531689 (a stem that is a link, exported again), 9 mutations, all caught, two of them
 only after cases were added (a link by another stem, the folder by a second path).
+
+For review 6575195531 (a link reached by the folder's other name), 7 mutations, all caught (one of
+them, the export itself without the identity, by HL-14 only).
 
 Not run: exports to a network folder; the Windows lock outside CI. HL-14 passes on the development machine; it is
 `BLOCKED` in CI, where Ubuntu 24.04 lets no ordinary user mount a folder.

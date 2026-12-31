@@ -409,12 +409,6 @@ impl Destination {
         }
         Err(not_written(path, &"the link there leads to no file"))
     }
-
-    /// Whether `old`, a file there now, is a link on the way to the file that is written.
-    fn goes_through(&self, old: &Path) -> bool {
-        let old = old.file_name().map_or_else(|| old.to_path_buf(), |name| folder_of(old).join(name));
-        self.links.contains(&old)
-    }
 }
 
 /// `file`, which is in `folder`, by the name the folder lists it with: that can differ in case on a file
@@ -438,7 +432,7 @@ struct Spot {
 }
 
 impl Spot {
-    /// Of a [`Destination::file`].
+    /// Of a [`Destination::file`], or of a file by the name its folder lists.
     fn of(file: &Path, place_of: &dyn Fn(&Path) -> Option<Place>) -> Self {
         let folder = folder_of(file);
         Self { place: place_of(&folder), folder, name: file.file_name().unwrap_or_default().to_owned() }
@@ -446,6 +440,10 @@ impl Spot {
 
     fn same_folder(&self, other: &Self) -> bool {
         self.folder == other.folder || (self.place.is_some() && self.place == other.place)
+    }
+
+    fn same_file(&self, other: &Self) -> bool {
+        self.name == other.name && self.same_folder(other)
     }
 }
 
@@ -517,10 +515,7 @@ fn write_together(
         }
         let mut publication = Publication::default();
         let files = parts.iter().zip(outputs).zip(&destinations).map(|((part, (path, ..)), to)| (part.as_path(), *path, to.file.as_path()));
-        // a link that is written through is no leftover: it stays, and the file it leads to is set aside
-        // (review 6574466776: the link was, and went with the leftovers)
-        let leftovers: Vec<PathBuf> = superseded.iter().filter(|old| !destinations.iter().any(|to| to.goes_through(old))).cloned().collect();
-        match publication.publish(files, &leftovers) {
+        match publication.publish(files, &leftovers(superseded, &destinations, &place_of)) {
             Ok(()) => Ok(publication.finish()),
             Err(e) => Err(publication.undo(e)),
         }
@@ -541,6 +536,18 @@ fn write_together(
 /// Where each of `outputs` goes.
 fn destinations_of(outputs: &[Output<'_>]) -> Result<Vec<Destination>, RenderError> {
     outputs.iter().map(|(path, ..)| Destination::of(path)).collect()
+}
+
+/// Those of `superseded` that no new file is written through. A link on the way to one stays, and the
+/// file it leads to is set aside (review 6574466776: the link was, and went with the leftovers). Which
+/// file is that link is told as everywhere here, by the identity of its folder (review 6575195531).
+fn leftovers(superseded: &[PathBuf], destinations: &[Destination], place_of: &dyn Fn(&Path) -> Option<Place>) -> Vec<PathBuf> {
+    let links: Vec<Spot> = destinations.iter().flat_map(|to| &to.links).map(|link| Spot::of(link, place_of)).collect();
+    let written_through = |old: &Path| {
+        let old = Spot::of(old, place_of);
+        links.iter().any(|link| link.same_file(&old))
+    };
+    superseded.iter().filter(|old| !written_through(old)).cloned().collect()
 }
 
 /// The folders to hold while an export is published, each once: those in which files change, and those
@@ -651,7 +658,7 @@ impl Publication {
         let new: Vec<Spot> = if self.stuck.is_empty() { Vec::new() } else { self.placed.iter().map(|p| Spot::of(p, &place_of)).collect() };
         let stuck = self.stuck.into_iter().filter(|old| {
             let old = Spot::of(&std::fs::canonicalize(old).unwrap_or_else(|_| old.clone()), &place_of);
-            !new.iter().any(|new| new.name == old.name && new.same_folder(&old))
+            !new.iter().any(|new| new.same_file(&old))
         });
         let aside = self.aside.into_iter().map(|(_, aside)| aside).filter(|aside| std::fs::remove_file(aside).is_err());
         stuck.chain(aside).filter(|left| std::fs::symlink_metadata(left).is_ok()).collect()
@@ -795,6 +802,19 @@ mod tests {
         // where the place cannot be told, the paths still count
         let paths_only = |a: PathBuf, b: PathBuf| each_its_own_file([a.as_path(), b.as_path()].into_iter(), &|_| None).is_ok();
         assert!(!paths_only(there.join("a.wav"), there.join("a.wav")) && paths_only(there.join("a.wav"), other.join("a.wav")));
+        // a link on the way to a new stem that goes by the other path is that link, and no leftover
+        // (review 6575195531: it went, and the stem led to no file)
+        let olds = ["there", "mounted", "other"].map(|folder| root.join(folder).join("66-Way.wav"));
+        let left = |link: &Path, place_of: &dyn Fn(&Path) -> Option<Place>| {
+            let to = Destination { file: other.join("kick.wav"), links: vec![there.join("01-Kick.wav"), link.to_path_buf()] };
+            leftovers(&olds, &[to], place_of).iter().map(|old| olds.iter().position(|o| o == old).unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(left(&olds[0], &as_mounted), [2]);
+        assert_eq!(left(&olds[1], &as_mounted), [2]);
+        assert_eq!(left(&olds[2], &as_mounted), [0, 1]);
+        assert_eq!(left(&there.join("66-Gone.wav"), &as_mounted), [0, 1, 2]);
+        assert_eq!(left(&olds[1], &|_| None), [0, 2], "by the paths, where the place cannot be told");
+        assert_eq!(leftovers(&olds, &[], &as_mounted), olds);
         let _ = std::fs::remove_dir_all(root);
     }
 

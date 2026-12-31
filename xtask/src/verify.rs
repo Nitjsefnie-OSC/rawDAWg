@@ -1056,7 +1056,7 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
     ));
     #[cfg(target_os = "linux")]
     {
-        const HL14: &str = "HL-14 a mix and a stem that are one file through a bind mount are refused";
+        const HL14: &str = "HL-14 exports through a bind mount: a mix and a stem that are one file are refused, a stem that is a link stays";
         // (in user and mount namespaces of its own: no root, and nothing is left mounted)
         let bind = |then: &str, dir: &Path| {
             let script = format!("mount --bind \"$RAWDAWG_TEST_BIND/folder\" \"$RAWDAWG_TEST_BIND/alias\" && {then}");
@@ -1066,13 +1066,13 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
         let made = std::fs::create_dir_all(dir.join("folder")).and_then(|()| std::fs::create_dir_all(dir.join("alias")));
         if made.is_ok() && bind("true", &dir).is_ok_and(|o| o.status.success()) {
             checks.push(check(HL14, &["IO-06"], || {
-                let o = bind("cargo test --locked -q -p rawdawg --test headless_render a_mix_and_a_stem -- --ignored", &dir)?;
+                let o = bind("cargo test --locked -q -p rawdawg --test headless_render bind_mount -- --ignored --test-threads=1", &dir)?;
                 let text = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
-                if !o.status.success() || !text.contains("1 passed") {
+                if !o.status.success() || !text.contains("2 passed") {
                     let tail: Vec<&str> = text.lines().filter(|l| ["panicked", "FAILED", "error", "assertion"].iter().any(|w| l.contains(w))).take(8).collect();
-                    bail!("the bind mount test failed: {}", tail.join(" | "));
+                    bail!("the bind mount tests failed: {}", tail.join(" | "));
                 }
-                Ok(("1 test, the program with a folder mounted a second time".into(), None))
+                Ok(("2 tests, the program and the engine with a folder mounted a second time".into(), None))
             }));
         } else {
             checks.push(blocked(HL14, &["IO-06"], "no bind mounts here (unshare -rm): needs unprivileged user namespaces"));
