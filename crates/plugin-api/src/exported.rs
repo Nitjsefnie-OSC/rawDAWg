@@ -203,4 +203,27 @@ mod tests {
         }
         assert_eq!(vst3_class_ids(1).0, (0x7A57_D4A6, 0x1000_0001, 0xB0A5_3E11, 0x9F2C_0002));
     }
+
+    #[test]
+    fn typing_the_text_a_parameter_shows_gives_that_value_back() {
+        // issue #115: every parameter of every exported plugin, over its whole range
+        let mut wrong = Vec::new();
+        let mut checked = 0;
+        for plugin in exported_plugins() {
+            let processor = plugin.make().unwrap();
+            for d in processor.descriptors().iter().chain(crate::wrap::wrapper_descriptors(plugin.is_synth(), plugin.has_mix)) {
+                for n in (0..=1000).map(|i| i as f32 / 1000.0) {
+                    let shown = d.format(n);
+                    let back = d.parse(&shown).map(|n| d.format(n));
+                    if back.as_ref() != Some(&shown) {
+                        wrong.push(format!("{} / {}: shows {shown:?}, typing it gives {back:?}", plugin.name, d.name));
+                        break;
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {checked}:\n{}", wrong.len(), wrong.join("\n"));
+        assert!(checked > 300, "{checked}");
+    }
 }

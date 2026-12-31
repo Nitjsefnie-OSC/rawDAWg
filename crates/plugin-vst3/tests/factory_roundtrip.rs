@@ -627,6 +627,46 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
 }
 
 #[test]
+fn typing_the_text_a_parameter_shows_gives_that_value_back() {
+    // issue #115: 35 parameters took a typed percentage for a hundredth of it
+    // SAFETY: `create_factory` returns a new factory with one reference, which this pointer owns.
+    let factory = unsafe { ComPtr::from_raw(rawdawg_vst3::create_factory()) }.unwrap();
+    let mut checked = 0;
+    for plugin in rawdawg_vst3::exported_plugins() {
+        let (_, ccid) = rawdawg_vst3::class_ids(plugin);
+        // SAFETY: the controller is used on this thread only, between `initialize` and
+        // `terminate`; every string handed over is NUL-terminated or a whole `String128`, and
+        // every other pointer is to a live local of the type the call writes.
+        unsafe {
+            let controller: ComPtr<IEditController> = create(&factory, &ccid);
+            assert_eq!(controller.initialize(std::ptr::null_mut()), kResultOk);
+            let shown = |id: u32, value: f64| {
+                let mut text: String128 = [0; 128];
+                assert_eq!(controller.getParamStringByValue(id, value, &mut text), kResultOk);
+                String::from_utf16_lossy(&text[..text.iter().position(|&c| c == 0).unwrap_or(0)])
+            };
+            let typed = |id: u32, text: &str| {
+                let utf16: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                let mut value = f64::NAN;
+                assert_eq!(controller.getParamValueByString(id, utf16.as_ptr() as *mut TChar, &mut value), kResultOk, "{text}");
+                value
+            };
+            for i in 0..controller.getParameterCount() {
+                let mut info: ParameterInfo = std::mem::zeroed();
+                assert_eq!(controller.getParameterInfo(i, &mut info), kResultOk);
+                for value in [0.0, 0.13, 0.25, 0.5, 0.77, 1.0] {
+                    let text = shown(info.id, value);
+                    assert_eq!(shown(info.id, typed(info.id, &text)), text, "{} parameter {} at {value}", plugin.name, info.id);
+                    checked += 1;
+                }
+            }
+            controller.terminate();
+        }
+    }
+    assert!(checked > 2000, "{checked}");
+}
+
+#[test]
 fn a_block_of_thousands_of_events_is_sorted_and_played_without_allocating() {
     // parameter queues come per parameter, so their points reach the plugin out of time order
     // and are merged with the notes by a sort on the audio thread (`run` fails on an allocation)

@@ -266,10 +266,12 @@ impl ParamDescriptor {
             && !self.name.is_empty()
     }
 
-    fn percent_range_is_unity(&self) -> bool {
+    /// How many percent one physical unit of a [`ParamUnit::Percent`] parameter is: 100 for a
+    /// range of about one (0 to 1), 1 for a wider range, which is in percent already (0 to 100).
+    fn percent_per_unit(&self) -> f64 {
         match self.mapping {
-            ParamMapping::Linear { min, max } | ParamMapping::Log { min, max } | ParamMapping::LogWithZero { min, max } => (max - min).abs() <= 1.5,
-            _ => true,
+            ParamMapping::Linear { min, max } | ParamMapping::Log { min, max } | ParamMapping::LogWithZero { min, max } if (max - min).abs() > 1.5 => 1.0,
+            _ => 100.0,
         }
     }
 
@@ -288,43 +290,34 @@ impl ParamDescriptor {
                 }
             }),
             (ParamMapping::LogWithZero { .. }, _) if p <= 0.0 => "Off".to_owned(),
-            (_, ParamUnit::Percent) => {
-                // physical ranges wider than unity are already expressed in percent
-                let scale = if self.percent_range_is_unity() { 100.0 } else { 1.0 };
-                format!("{:.0} %", p * scale)
-            }
+            (_, ParamUnit::Percent) => format!("{:.0} %", unsigned_zero(p * self.percent_per_unit(), 0.5)),
             (_, ParamUnit::Decibel) => {
                 if p <= -144.0 {
                     "-inf dB".to_owned()
                 } else {
-                    format!("{p:.1} dB")
+                    format!("{:.1} dB", unsigned_zero(p, 0.05))
                 }
             }
             (_, ParamUnit::Hertz) => {
-                if p >= 1000.0 {
-                    format!("{:.2} kHz", p / 1000.0)
-                } else {
-                    format!("{p:.1} Hz")
-                }
+                // (from what one decimal shows as 1000.0 Hz)
+                if p >= 999.95 { format!("{:.2} kHz", p / 1000.0) } else { format!("{p:.1} Hz") }
             }
             (_, ParamUnit::Seconds) => {
-                if p < 1.0 {
-                    format!("{:.0} ms", p * 1000.0)
-                } else {
-                    format!("{p:.2} s")
-                }
+                // (up to what would show as 1000 ms)
+                if p < 0.9995 { format!("{:.0} ms", p * 1000.0) } else { format!("{p:.2} s") }
             }
             (_, ParamUnit::Milliseconds) => format!("{p:.1} ms"),
-            (_, ParamUnit::Semitones) => format!("{p:+.0} st"),
-            (_, ParamUnit::Cents) => format!("{p:+.0} ct"),
-            (_, ParamUnit::Degrees) => format!("{p:.0}°"),
+            (_, ParamUnit::Semitones) => format!("{:+.0} st", unsigned_zero(p, 0.5)),
+            (_, ParamUnit::Cents) => format!("{:+.0} ct", unsigned_zero(p, 0.5)),
+            (_, ParamUnit::Degrees) => format!("{:.0}°", unsigned_zero(p, 0.5)),
             (_, ParamUnit::Ratio) => format!("{p:.2}:1"),
             (_, ParamUnit::Bpm) => format!("{p:.1} BPM"),
-            (_, ParamUnit::None) => format!("{p:.3}"),
+            (_, ParamUnit::None) => format!("{:.3}", unsigned_zero(p, 0.0005)),
         }
     }
 
-    /// Parse user text in physical units into a normalized value.
+    /// Parse user text into a normalized value, in the units [`Self::format`] shows: the text a
+    /// parameter shows gives that value back.
     pub fn parse(&self, text: &str) -> Option<f32> {
         // a typographic minus (−12 st) reads as a minus
         let t = text.trim().replace('\u{2212}', "-").to_lowercase();
@@ -382,7 +375,7 @@ impl ParamDescriptor {
         }
         let mut v: f64 = num.parse().ok()?;
         match (self.unit, suffix.as_str()) {
-            (ParamUnit::Percent, _) => v /= 100.0,
+            (ParamUnit::Percent, _) => v /= self.percent_per_unit(),
             (ParamUnit::Hertz, "khz" | "k") => v *= 1000.0,
             (ParamUnit::Seconds, "ms") => v /= 1000.0,
             (ParamUnit::Milliseconds, "s") => v *= 1000.0,
@@ -391,8 +384,22 @@ impl ParamDescriptor {
         if !v.is_finite() {
             return None;
         }
-        Some(self.to_normalized(v))
+        let n = self.to_normalized(v);
+        // the range's smallest value is next to Off on the scale: typing it must not switch the
+        // parameter off (a value nearer to nothing than to the smallest still does)
+        if let ParamMapping::LogWithZero { min, .. } = self.mapping
+            && v >= min / 2.0
+        {
+            return Some(n.max(1e-6));
+        }
+        Some(n)
     }
+}
+
+/// `v`, or 0 when it is so near (up to `half` the last digit shown) that it shows as zero, which
+/// would otherwise carry the sign of a value just below ("-0 %").
+fn unsigned_zero(v: f64, half: f64) -> f64 {
+    if v.abs() <= half { 0.0 } else { v }
 }
 
 #[cfg(test)]
@@ -425,10 +432,26 @@ mod tests {
         let mix = ParamDescriptor::continuous(2, "mix", "Mix", ParamUnit::Percent, ParamMapping::Linear { min: 0.0, max: 1.0 }, 0.5, ParamCategory::Mix);
         assert_eq!(mix.format(0.25), "25 %");
         assert!((mix.parse("40%").unwrap() - 0.4).abs() < 1e-6);
+        // a range that is in percent already (issue #115), also above 100
+        let size = ParamDescriptor::continuous(2, "size", "Size", ParamUnit::Percent, ParamMapping::Linear { min: 50.0, max: 200.0 }, 0.5, ParamCategory::Mix);
+        for typed in ["125 %", "125%", "125"] {
+            assert_eq!(size.parse(typed), Some(0.5), "{typed}");
+        }
+        assert_eq!(size.format(0.5), "125 %");
         let gain = ParamDescriptor::continuous(3, "gain", "Gain", ParamUnit::Decibel, ParamMapping::Linear { min: -60.0, max: 12.0 }, 0.8333333, ParamCategory::Mix);
         assert_eq!(gain.format(1.0), "12.0 dB");
         assert!((gain.parse("-6 dB").unwrap() - gain.to_normalized(-6.0)).abs() < 1e-6);
         assert!(gain.parse("garbage").is_none());
+    }
+
+    #[test]
+    fn a_value_rounded_up_to_the_next_unit_shows_that_unit() {
+        // typing "1000 ms" or "1000.0 Hz" would show "1.00 s" and "1.00 kHz"
+        let time = ParamDescriptor::continuous(1, "t", "Time", ParamUnit::Seconds, ParamMapping::Linear { min: 0.0, max: 2.0 }, 0.5, ParamCategory::Effects);
+        let freq = freq();
+        for (d, below, value) in [(&time, 0.9994, "999 ms"), (&time, 0.9996, "1.00 s"), (&freq, 999.9, "999.9 Hz"), (&freq, 999.97, "1.00 kHz")] {
+            assert_eq!(d.format(d.to_normalized(below)), value);
+        }
     }
 
     #[test]
@@ -438,6 +461,10 @@ mod tests {
         assert_eq!(d.format(0.0), "Off");
         assert!((d.to_physical(1.0) - 50.0).abs() < 1e-9);
         assert_eq!(d.parse("off"), Some(0.0));
+        // the smallest value is not Off; nothing, or nearly nothing, is
+        for (typed, shown) in [("0.01 Hz", "0.0 Hz"), ("0.006 Hz", "0.0 Hz"), ("0.004 Hz", "Off"), ("0", "Off")] {
+            assert_eq!(d.format(d.parse(typed).unwrap()), shown, "{typed}");
+        }
     }
 
     #[test]
