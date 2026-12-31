@@ -728,8 +728,10 @@ mod tests {
         [&there, &mounted, &other].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
         // `mounted` shows the folder `there`
         let real = |folder: &Path| std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-        let (from, to) = (real(&mounted), real(&there));
-        let as_mounted = move |folder: &Path| place_of(&folder.strip_prefix(&from).map_or_else(|_| folder.to_path_buf(), |rest| to.join(rest)));
+        // (a folder that is still to be made comes with the path it was given, one that is there with
+        // its resolved path, which on Windows is written in another way)
+        let (from, to) = ([mounted.clone(), real(&mounted)], real(&there));
+        let as_mounted = move |folder: &Path| place_of(&from.iter().find_map(|from| folder.strip_prefix(from).ok()).map_or_else(|| folder.to_path_buf(), |rest| to.join(rest)));
         let one_each = |a: PathBuf, b: PathBuf| each_its_own_file([a.as_path(), b.as_path()].into_iter(), &as_mounted).is_ok();
         assert!(!one_each(there.join("01-Kick.wav"), mounted.join("01-Kick.wav")));
         assert!(!one_each(mounted.join("01-kick.wav"), there.join("01-Kick.wav")), "names by case");
