@@ -21,7 +21,8 @@ channel selected by then, and the note on the first channel sounded until **Pani
 
 ## Scope
 
-Changes: the last three rows. Untouched: the engine, the note stage, the project format, takes, how
+Changes: the last three rows. Untouched: the engine (but for late
+controllers, design 9), the note stage, the project format, takes, how
 `IN` is chosen, and what a key press does (it plays the selected channel).
 
 ## Design
@@ -54,15 +55,29 @@ Changes: the last three rows. Untouched: the engine, the note stage, the project
    the order holds between them too (review 6526475273). What the route sends straight to an
    instrument outdates what the UI still has of that controller, or of those a reset puts back, for the
    same rack channel and MIDI channel, whichever device it is from; other rack and MIDI channels keep
-   theirs. It is also rendered after what came back from the UI before it (`RouteState::kept_frames`).
+   theirs. It is also rendered after the last message of that controller there, whichever device sent
+   that (each device is placed with a delay of its own), and after what came back from the UI before it
+   (`RouteState::sent_frames`).
    A message goes to the rack channel that was selected when it was played, also when it comes back
-   later (`WithUi::rack`). A pedal-up lifts the presses before it (`Pedal::arrival_us`), and an outdated one
+   later (`WithUi::rack`). A pedal-up lifts the presses before it (`Pedal::order`), and an outdated one
    still lifts its device's pedal wherever nothing newer moved it.
 7. A pedal can be down on several rack channels, and each has its own newest message (review
    6569786971). A pedal-up or a reset lifts it on all of them, so it outdates the presses the UI still
    has for any; a press goes down on one, and outdates what the UI has for that one only. Each held
-   pedal remembers when another device moved it there (`Pedal::moved_us`): a pedal-up from before that
+   pedal remembers when another device moved it there (`Pedal::moved`): a pedal-up from before that
    leaves it to that device.
+8. What is older and newer is told by one number (review 6571584108). Each device has a queue to the UI
+   of its own, so what two devices left to the UI can come back in either order. The route numbers
+   every message under its lock, and a message keeps its number on its way through the UI
+   (`WithUi::orders`). When one comes back and plays, it outdates what the UI still has from before it,
+   of other devices too; the ones from after it stay. The UI also gets the events of all devices in the
+   order they arrived (`MidiInputManager::poll`), so MIDI learn takes the first control moved and a
+   mapped parameter ends on the last one. A device can send while the queues are drained, so only the
+   number is relied on for what is played.
+9. When messages come to the engine after their frames have passed (its thread was held up), they all go
+   to the start of the block. There the engine keeps the late controllers of an instrument's MIDI
+   channel in the order they came in, where the sort of a frame's events would go by device
+   (`Engine::after_late_controls`). Events in time go by their frames, as before.
 
 ## Invariants
 
@@ -75,6 +90,8 @@ Changes: the last three rows. Untouched: the engine, the note stage, the project
   whichever way each went, or the older one is left out.
 - Nothing that came through the UI undoes what any device sent the same instrument, on the same MIDI
   channel, after it.
+- However the messages of several devices for one instrument's pedal or controller reach the engine, the
+  last one played is the one that stands.
 - A Reset All Controllers that plays reaches the engine in its place among everything its device
   sends straight there, and nothing it resets is played after it from before it.
 - The last message of a controller that plays always reaches the engine, or its device is cancelled
@@ -97,6 +114,9 @@ the messages of a pedal.
   while MIDI learn waits holds the notes let go after the UI has sent it on.
 - A parameter message sent as several controllers (CC 98 to 101, then 6, 38, 96 or 97) keeps the
   order of each controller, not of the group, while MIDI learn has a part of it with the UI.
+- A parameter mapped to the same controller of two devices ends on the older value when both move it
+  within one drain of their queues (microseconds) and the older one is read later.
+- Pitch bend and pressure of two devices on one MIDI channel go by their frames alone.
 - MIDI learn takes the next controller, whatever it is (but no reset): a pedal lifted while learn waits is learned,
   not played, so the pedal stays down where it was (as before).
 
@@ -115,9 +135,13 @@ of 0.08 to 0.09, more than 8 s after its key or pedal was up).
 | `live_route.rs`: `a_pedal_up_never_overtakes_the_pedal_down_that_the_ui_still_has` | the same on the route; what does not wait |
 | `live_route.rs`: `a_reset_of_all_controllers_never_waits_and_only_what_it_resets_is_outdated` | the reviewer's order (bend, reset, pedal without room), with and without room for the reset; what the UI has when a reset comes; steps; a mapped reset |
 | `live_route.rs`: `what_one_device_sends_an_instrument_outdates_what_the_ui_has_for_it_of_another` | the reviewer's order with two devices, for a reset and a pedal-up; another MIDI channel, another rack channel and a later press keep their pedal; a pedal-up on a channel selected before |
-| `live_route.rs`: `what_another_device_sends_is_rendered_after_what_came_back_from_the_ui_before_it` | the press comes back first, and is placed later than the reset |
+| `live_route.rs`: `what_another_device_sends_is_rendered_after_what_came_back_from_the_ui_before_it` | the press comes back first, and is placed later than the reset; a press sent straight there by a device with a longer delay, then another's pedal-up or reset |
 | `live_route.rs`: `a_pedal_message_the_ui_kept_goes_where_it_was_played` | another channel selected between press and lift, with the UI, without room, and with another device's press |
 | `live_route.rs`: `a_pedal_on_one_rack_channel_says_nothing_about_another` | the reviewer's order: a pedal-up for one rack channel with the UI, the next press on another without room; a press with the UI instead; another device's pedal on the first one, before the pedal-up and after it |
+| `live_route.rs`: `what_two_devices_left_to_the_ui_counts_in_the_order_it_was_played` | the reviewer's order: three pedal messages of two devices, all with the UI, back in every order the queues allow, with times that say nothing or the opposite; the pedal held before or not, on another rack channel too |
+| `the_pedals_of_two_keyboards_count_in_the_order_they_were_played_whichever_the_window_hears_first` | the same through the app's own drain, between MIDI learn's knob and the next frame, with either device first |
+| `midi/input.rs`: `the_events_of_several_devices_come_in_the_order_they_were_played` | three devices with clocks of their own; the end of an unplugged one after its last event |
+| `engine.rs`: `late_controllers_of_several_devices_keep_the_order_they_came_in` | design 9; a message in time after a late one; messages in time go by their frames; another MIDI channel |
 | `midi_learn_waits_for_a_control_and_a_reset_of_all_controllers_is_played` | a connected device, MIDI learn on |
 | `a_pedal_that_comes_up_with_the_way_to_the_ui_full_is_lifted` | a connected device, the real queue filled to its last place by a mapped fader |
 | `live_route.rs`: `a_controller_the_ui_has_no_room_for_is_sent_at_once_and_outdates_what_the_ui_has` | the same on the route, with MIDI learn on or over; a mapped controller |
@@ -145,5 +169,9 @@ a case was added (a press after a pedal-up that comes back late).
 
 For review 6569786971 (a pedal on another rack channel), 6 mutations, all caught, two of them only after
 cases were added.
+
+For review 6571584108 (messages of two devices that come back in another order), 18 mutations, all caught,
+three of them only after cases were added (what a newer message outdated stays so, late controllers on
+another MIDI channel and in the block before).
 
 Not run: a real keyboard and pedal (MIDI-01), a desktop (GUI-01).

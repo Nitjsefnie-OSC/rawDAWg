@@ -948,6 +948,12 @@ const LIVE_PARAM_SOURCE: EventSource = EventSource::Mouse;
 /// Sources whose live events are ordered separately within a block.
 const LIVE_ORDER_SOURCES: usize = 32;
 
+/// Instruments and MIDI channels whose late controllers are ordered within a block.
+const LATE_CONTROLS: usize = 32;
+
+/// The last late controller of a block for an instrument's MIDI channel: its source and offset.
+type LateControl = ((rawdawg_types::ChannelId, u8), EventSource, u32);
+
 /// Sources an engine keeps a release owed for at once (their release did not fit in a full
 /// block). While that many are owed the engine takes no more input in the block: each input
 /// owes at most one release, so the list never overflows and every owed release keeps its
@@ -1107,6 +1113,11 @@ pub struct Engine {
     live_order_len: usize,
     /// Last offset of the sources that did not fit in `live_order` (treated as one source).
     live_order_rest: Option<u32>,
+    /// Per instrument and MIDI channel, the last controller of this block whose frame had passed.
+    /// The devices that play there share its pedals and wheels. Frames keep their messages in order;
+    /// late ones all go to the block's start, where the sort would put them by source
+    /// ([`Self::after_late_controls`]). Reset each block; preallocated ([`LATE_CONTROLS`]).
+    late_controls: Vec<LateControl>,
     /// Held events due in this block, in arrival order (preallocated, for the FIFO drain).
     due_live: Vec<HeldLive>,
     plans: HandoffConsumer<Plan>,
@@ -1411,6 +1422,7 @@ impl Engine {
             live_order: [(EventSource::Transport, 0); LIVE_ORDER_SOURCES],
             live_order_len: 0,
             live_order_rest: None,
+            late_controls: Vec::with_capacity(LATE_CONTROLS),
             due_live: Vec::with_capacity(MAX_PENDING_LIVE),
             sample_rate: rate,
             max_frames,
@@ -2220,6 +2232,33 @@ impl Engine {
         Some(offset)
     }
 
+    /// The offset for a controller asked for at `requested`: where it is rendered after the late ones
+    /// that came in before it for the same MIDI channel of its instrument, from any source. (Events of
+    /// one offset are sorted by source: one more only where that would put it before them.) A block
+    /// with no room for that keeps it as asked for: nothing is held back or dropped for the order.
+    fn after_late_controls(&self, channel: rawdawg_types::ChannelId, event: &TimedEvent, requested: u32) -> u32 {
+        if !matches!(event.kind, EventKind::Control { .. }) {
+            return requested;
+        }
+        let Some(&(_, source, last)) = self.late_controls.iter().find(|(place, ..)| *place == (channel, event.channel)) else { return requested };
+        let offset = requested.max(last + u32::from(event.source < source));
+        if (offset as usize) < self.block_frames { offset } else { requested }
+    }
+
+    /// The controller `event`, late, was staged for `channel` (at its source's last offset).
+    fn note_late_control(&mut self, channel: rawdawg_types::ChannelId, event: &TimedEvent) {
+        if !matches!(event.kind, EventKind::Control { .. }) {
+            return;
+        }
+        let Some(&(_, offset)) = self.live_order[..self.live_order_len].iter().find(|(s, _)| *s == event.source) else { return };
+        let place = (channel, event.channel);
+        if let Some(late) = self.late_controls.iter_mut().find(|(p, ..)| *p == place) {
+            *late = (place, event.source, offset);
+        } else if self.late_controls.len() < LATE_CONTROLS {
+            self.late_controls.push((place, event.source, offset));
+        }
+    }
+
     /// Recording stops here (Rec off, Stop, Pause; handled at the start of a block, so the
     /// clock is the end of the last block recorded): when a recording is open on the record
     /// queue, its `End` follows every event already sent. When the queue is full it waits
@@ -2427,9 +2466,12 @@ impl Engine {
         if stream_frame < start {
             // already past: as soon as possible, and counted
             self.status.late_events.incr();
-            self.place_live(channel, event, 0, seq, sent);
+            let offset = self.after_late_controls(channel, &event, 0);
+            self.place_live(channel, event, offset, seq, sent);
+            self.note_late_control(channel, &event);
         } else if stream_frame < start + self.block_frames as u64 {
-            self.place_live(channel, event, (stream_frame - start) as u32, seq, sent);
+            let offset = self.after_late_controls(channel, &event, (stream_frame - start) as u32);
+            self.place_live(channel, event, offset, seq, sent);
         } else {
             // held with its place in the command stream: checked against the processor, and
             // reported, when it plays
@@ -3578,6 +3620,7 @@ impl Engine {
         let block_end = self.rendered + frames as u64;
         self.live_order_len = 0;
         self.live_order_rest = None;
+        self.late_controls.clear();
         // held events due now, in the order they arrived (a source's order is its timing)
         let mut keep = 0;
         for i in 0..self.pending_live.len() {

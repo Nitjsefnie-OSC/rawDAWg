@@ -21721,6 +21721,49 @@ fn a_pedal_that_comes_up_with_the_way_to_the_ui_full_is_lifted() {
 }
 
 #[test]
+fn the_pedals_of_two_keyboards_count_in_the_order_they_were_played_whichever_the_window_hears_first() {
+    // review of 2026-12-31 (6571584108): MIDI learn had taken a knob, both keyboards moved the pedal
+    // before the next frame, and the frame got one keyboard's events before the other's
+    let (mut h, ..) = two_synths();
+    let mut keyboards = [("20:0", "One"), ("24:0", "Two")].map(|(id, name)| h.app.midi.add_test_device(id, name));
+    let instance_id = h.app.project.channels[0].instrument.id;
+    let mut stamp = 1_000;
+    let mut send = |keyboard: &mut rawdawg_midi::TestDevice, bytes: &[u8]| {
+        // (moments apart, also on a fast machine)
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        stamp += 1_000;
+        keyboard.send(stamp, bytes);
+    };
+    for swapped in [false, true] {
+        for down_last in [false, true] {
+            let [one, two] = &mut keyboards;
+            let (first, then) = if swapped { (two, one) } else { (one, two) };
+            if down_last {
+                send(first, &[0xB0, 64, 127]);
+            }
+            h.app.poll_midi();
+            h.app.midi_learn = Some(rawdawg_project::AutomationTarget { instance_id, param_id: rawdawg_synthesizer::params::VELOCITY_SENS });
+            h.app.sync_live_route();
+            send(first, &[0xB0, 74, 64]);
+            send(first, &[0xB0, 64, if down_last { 0 } else { 127 }]);
+            send(then, &[0xB0, 64, if down_last { 127 } else { 0 }]);
+            // one frame: learn takes the knob, and the pedals go on to the instrument
+            h.app.poll_midi();
+            assert!(h.app.midi_learn.is_none());
+            assert_eq!(h.app.project.midi_mappings.iter().map(|m| m.cc).collect::<Vec<_>>(), [74], "the knob, not a pedal");
+            h.app.sync_live_route();
+            send(first, &[0x90, 60, 110]);
+            h.play_blocks(40);
+            send(first, &[0x80, 60, 0]);
+            let left = loudness_later(&mut h);
+            assert_eq!(left > 0.01, down_last, "swapped: {swapped}: {left} {:?}", h.app.project.midi_mappings);
+            send(then, &[0xB0, 64, 0]);
+            assert!(loudness_later(&mut h) < 1e-3);
+        }
+    }
+}
+
+#[test]
 fn midi_learn_waits_for_a_control_and_a_reset_of_all_controllers_is_played() {
     // review of 2026-12-28: a reset left to the UI for MIDI learn could be lost, and what was
     // played before it stayed. It goes to the engine at once, and learn waits on

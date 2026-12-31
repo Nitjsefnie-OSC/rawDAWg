@@ -34,12 +34,19 @@
 //! A pedal can be down on several rack channels, and each has its own newest message: a press on one
 //! says nothing about another, so a pedal-up that comes back still lifts the pedal wherever nothing
 //! newer moved it.
+//!
+//! **One order.** Each device has a queue to the UI of its own, so what two of them left to it can
+//! come back in either order, and the times their threads took can be out of step with the order in
+//! which they got here. So every message gets a number under the route's lock, the order it was played
+//! in, and keeps it on its way through the UI. What is older and newer is told by that number alone:
+//! the newest message of a controller stands, whichever way and however late each one came.
 
 use rawdawg_audio_engine::LiveInputSender;
 use rawdawg_audio_engine::timing::{JitterBuffer, place_event};
 use rawdawg_midi::{LiveTap, MidiClock, MidiTime, TapFactory};
 use rawdawg_types::ChannelId;
 use rawdawg_types::events::{EventKind, EventSource, TimedEvent};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Notes the route remembers the channel of at once.
@@ -125,9 +132,11 @@ struct WithUi {
     controller: u8,
     /// The rack channel they play: the one selected when they arrived.
     rack: Option<ChannelId>,
-    count: usize,
+    /// Their numbers ([`RouteState::last`]).
+    orders: VecDeque<u64>,
     /// How many of them, the first ones, are older than one the route has sent since that replaces
-    /// them (this device's or another's): they are not played any more.
+    /// them (this device's or another's, or one of another's that came back from the UI first): they
+    /// are not played any more.
     outdated: usize,
     /// When the last of them arrived.
     arrival_us: u64,
@@ -161,20 +170,29 @@ struct Pedal {
     source: EventSource,
     midi_channel: u8,
     rack: ChannelId,
-    /// When it went down: a pedal-up lifts the presses before it.
-    arrival_us: u64,
-    /// When another device last moved the instrument's pedal there (0: not since): it is that
-    /// device's now, and a pedal-up from before lifts nothing.
-    moved_us: u64,
+    /// The number of the message that put it down: a pedal-up lifts the presses before it.
+    order: u64,
+    /// The number of another device's last message that moved the instrument's pedal there (0: none
+    /// since): it is that device's now, and a pedal-up from before lifts nothing.
+    moved: u64,
 }
 
-/// The stream frame of the last controller that came back from the UI, for a MIDI channel of a rack
-/// channel. The UI's messages are placed later than a device's own, so without this the engine could
-/// render one behind what another device sent after it.
-struct KeptFrame {
+/// The stream frame of the last message of a controller sent to a MIDI channel of a rack channel. Each
+/// device has a delay of its own, and the UI's messages are placed later than a device's own, so
+/// without this the engine could render one behind what another device sent after it.
+struct SentFrame {
     rack: ChannelId,
     midi_channel: u8,
+    /// `None`: whichever controller came back from the UI last. Every controller waits for it.
+    cc: Option<u8>,
     frame: u64,
+}
+
+impl SentFrame {
+    /// Whether a message of `cc` sent after it, to the same place, has to be rendered after it.
+    fn holds_back(&self, cc: u8) -> bool {
+        self.cc.is_none_or(|sent| sent == cc || (sent == RESET_ALL_CONTROLLERS && is_reset(cc)) || (cc == RESET_ALL_CONTROLLERS && is_reset(sent)))
+    }
 }
 
 /// The channel mode message that puts a MIDI channel's controllers back ([`is_reset`]).
@@ -216,10 +234,13 @@ struct RouteState {
     /// the pedal holds there would sound on. Bounded ([`MAX_PEDALS`]); a pedal beyond it lifts on the
     /// selected channel only.
     pedals: Vec<Pedal>,
-    /// Where controllers that came back from the UI are placed ahead of the engine.
-    kept_frames: Vec<KeptFrame>,
+    /// Where the last controllers are placed ahead of the engine.
+    sent_frames: Vec<SentFrame>,
     /// Controllers on their way through the UI.
     with_ui: Vec<WithUi>,
+    /// The number of the last message that came in, of all devices: they count up in the order they
+    /// were played.
+    last: u64,
     /// The stream frame of each source's last event, whichever thread placed it.
     last_frames: Vec<(EventSource, LastFrame)>,
     /// Sources that lost an event to a full queue and were cancelled for it: until one of
@@ -272,6 +293,14 @@ impl LastFrame {
     }
 }
 
+impl RouteState {
+    /// The number of a message that comes in now.
+    fn number(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+}
+
 #[derive(Default)]
 pub struct LiveRoute {
     state: Mutex<RouteState>,
@@ -298,7 +327,7 @@ impl LiveRoute {
         st.owed.clear();
         st.sounding.clear();
         st.pedals.clear();
-        st.kept_frames.clear();
+        st.sent_frames.clear();
         st.last_frames.clear();
     }
 
@@ -413,12 +442,13 @@ impl LiveRoute {
             return false;
         }
         let mut st = self.lock();
+        let order = st.number();
         if let EventKind::Control { cc, .. } = event.kind {
             let maps = st.ui_controls.maps(timing.device.as_deref(), event.channel, cc);
             let takes = st.ui_controls.takes(timing.device.as_deref(), event.channel, cc);
             if cc == RESET_ALL_CONTROLLERS && !takes {
                 Self::outdate_own(&mut st, event, cc);
-                Self::place(&mut st, timing, event, time, Way::Direct);
+                Self::place(&mut st, timing, event, time, order, Way::Direct);
                 return true;
             }
             if !ui_has_room {
@@ -430,16 +460,20 @@ impl LiveRoute {
                 if keeps_order(cc) {
                     let rack = st.channel;
                     match st.with_ui.iter_mut().rfind(|w| w.is(event, cc)).filter(|w| w.rack == rack) {
-                        Some(w) => (w.count, w.arrival_us) = (w.count + 1, time.arrival_us),
+                        Some(w) => {
+                            w.orders.push_back(order);
+                            w.arrival_us = time.arrival_us;
+                        }
                         None => {
-                            st.with_ui.push(WithUi { source: event.source, midi_channel: event.channel, controller: cc, rack, count: 1, outdated: 0, arrival_us: time.arrival_us })
+                            let orders = VecDeque::from([order]);
+                            st.with_ui.push(WithUi { source: event.source, midi_channel: event.channel, controller: cc, rack, orders, outdated: 0, arrival_us: time.arrival_us });
                         }
                     }
                 }
                 return false;
             }
         }
-        Self::place(&mut st, timing, event, time, Way::Direct);
+        Self::place(&mut st, timing, event, time, order, Way::Direct);
         true
     }
 
@@ -456,15 +490,17 @@ impl LiveRoute {
             .iter_mut()
             .filter(|w| w.source == event.source && w.midi_channel == event.channel && w.is_replaced_by(cc) && (w.rack == rack || (w.controller == 64 && lifts)))
         {
-            w.outdated = w.count;
+            w.outdated = w.orders.len();
         }
     }
 
-    /// A message of `cc` of `source` went to `rack` on `midi_channel` from the device's thread: what
-    /// the UI still has for that instrument of other devices is older.
-    fn outdate_others(with_ui: &mut [WithUi], source: EventSource, midi_channel: u8, rack: ChannelId, cc: u8) {
+    /// Message `order`, of `cc` of `source`, went to `rack` on `midi_channel`: what the UI still has for
+    /// that instrument of other devices from before it is not played any more. (All of it when the
+    /// message came straight from the device's thread; one that came back from the UI itself may have
+    /// come before an older one of another device, or before a newer one.)
+    fn outdate_others(with_ui: &mut [WithUi], source: EventSource, midi_channel: u8, rack: ChannelId, cc: u8, order: u64) {
         for w in with_ui.iter_mut().filter(|w| w.source != source && w.midi_channel == midi_channel && w.rack == Some(rack) && w.is_replaced_by(cc)) {
-            w.outdated = w.count;
+            w.outdated = w.outdated.max(w.orders.partition_point(|o| *o < order));
         }
     }
 
@@ -475,15 +511,16 @@ impl LiveRoute {
     pub fn deliver_kept(&self, timing: &mut SourceTiming, event: &TimedEvent, time: MidiTime) {
         let mut st = self.lock();
         if let EventKind::Control { cc, value } = event.kind {
-            // (its own rack channel, and whether something newer went there; one the route does not
-            // know of plays the selected one)
-            let (rack, outdated) = st.with_ui.iter().find(|w| w.is(event, cc)).map_or((st.channel, false), |w| (w.rack, w.outdated > 0));
+            // (its own rack channel and number, and whether something newer went there; one the route does
+            // not know of plays the selected one, as the newest)
+            let known = st.with_ui.iter().find(|w| w.is(event, cc)).and_then(|w| Some((w.rack, *w.orders.front()?, w.outdated > 0)));
+            let (rack, order, outdated) = known.unwrap_or_else(|| (st.channel, st.number(), false));
             // (a reset comes this way only when a mapping had it and is gone: it was a knob's, and as
             // a reset it would come after what was played since)
             let plays = cc != RESET_ALL_CONTROLLERS && !outdated;
             // (an outdated pedal-up still lifts the device's pedal wherever nothing newer moved it)
             if plays || (cc == 64 && value < 0.5) {
-                Self::place(&mut st, timing, event, time, Way::Kept { rack, outdated });
+                Self::place(&mut st, timing, event, time, order, Way::Kept { rack, outdated });
             }
         }
         // (under the same lock: the device's thread sends its next one itself only behind this)
@@ -514,22 +551,22 @@ impl LiveRoute {
                 return true;
             }
             if this {
-                w.count = w.count.saturating_sub(1);
+                w.orders.pop_front();
                 w.outdated = w.outdated.saturating_sub(1);
             }
-            w.count > 0 && w.arrival_us >= time.arrival_us
+            !w.orders.is_empty() && w.arrival_us >= time.arrival_us
         });
     }
 
-    /// Place `event` on the audio stream and queue it, on the selected channel (or the one it comes
-    /// back for) or where its note or pedal went down. Nothing without an engine or a channel.
-    fn place(st: &mut RouteState, timing: &mut SourceTiming, event: &TimedEvent, time: MidiTime, way: Way) {
+    /// Place `event`, message `order`, on the audio stream and queue it, on the selected channel (or the
+    /// one it comes back for) or where its note or pedal went down. Nothing without an engine or a channel.
+    fn place(st: &mut RouteState, timing: &mut SourceTiming, event: &TimedEvent, time: MidiTime, order: u64, way: Way) {
         let (rack, outdated) = match way {
             Way::Direct => (st.channel, false),
             Way::Kept { rack, outdated } => (rack, outdated),
         };
         let Some(selected) = rack else { return };
-        let RouteState { target, overflowed, owed, generation, sounding, pedals, last_frames, with_ui, kept_frames, .. } = st;
+        let RouteState { target, overflowed, owed, generation, sounding, pedals, last_frames, with_ui, sent_frames, .. } = st;
         let Some((sender, sample_rate)) = target.as_mut() else { return };
         let source = event.source;
         // a cancellation owed to this source comes first; until it is queued its events wait
@@ -586,24 +623,21 @@ impl LiveRoute {
                 }
             }
         }
-        // a controller is rendered after those that came back from the UI for its instrument, and is
-        // newer than what the UI still has for it
-        let after_kept = |kept: &[KeptFrame], rack| match event.kind {
-            EventKind::Control { .. } => kept.iter().find(|k| (k.rack, k.midi_channel) == (rack, event.channel)).map_or(0, |k| k.frame + 1),
-            _ => 0,
+        // a controller is rendered after its last message for that instrument, whichever device sent
+        // that, and after those that came back from the UI; and it is newer than what the UI still
+        // has for it from before
+        let after_sent = |sent: &[SentFrame], rack, cc: u8| {
+            sent.iter().filter(|k| (k.rack, k.midi_channel) == (rack, event.channel) && k.holds_back(cc)).map(|k| k.frame + 1).max().unwrap_or(0)
         };
-        let sent_control = |with_ui: &mut [WithUi], kept: &mut Vec<KeptFrame>, pedals: &mut [Pedal], rack: ChannelId, cc: u8, frame: u64| {
-            match way {
-                Way::Direct => Self::outdate_others(with_ui, source, event.channel, rack, cc),
-                Way::Kept { .. } => {
-                    // (those the engine has rendered hold nothing back)
-                    kept.retain(|k| (k.rack, k.midi_channel) != (rack, event.channel) && stamp.as_ref().is_some_and(|s| k.frame > s.start_frame));
-                    kept.push(KeptFrame { rack, midi_channel: event.channel, frame });
-                }
-            }
+        let sent_control = |with_ui: &mut [WithUi], sent: &mut Vec<SentFrame>, pedals: &mut [Pedal], rack: ChannelId, cc: u8, frame: u64| {
+            Self::outdate_others(with_ui, source, event.channel, rack, cc, order);
+            let key = if let Way::Kept { .. } = way { None } else { Some(cc) };
+            // (those the engine has rendered hold nothing back)
+            sent.retain(|k| (k.rack, k.midi_channel, k.cc) != (rack, event.channel, key) && stamp.as_ref().is_none_or(|s| k.frame > s.start_frame));
+            sent.push(SentFrame { rack, midi_channel: event.channel, cc: key, frame });
             if matches!(cc, 64 | RESET_ALL_CONTROLLERS) {
                 for p in pedals.iter_mut().filter(|p| (p.rack, p.midi_channel) == (rack, event.channel) && p.source != source) {
-                    p.moved_us = p.moved_us.max(time.arrival_us);
+                    p.moved = p.moved.max(order);
                 }
             }
         };
@@ -612,7 +646,7 @@ impl LiveRoute {
         // notes sounded on)
         match event.kind {
             EventKind::Control { cc: 64, value } if value >= 0.5 => {
-                let pedal = Pedal { source, midi_channel: event.channel, rack: selected, arrival_us: time.arrival_us, moved_us: 0 };
+                let pedal = Pedal { source, midi_channel: event.channel, rack: selected, order, moved: 0 };
                 if let Some(p) = pedals.iter_mut().find(|p| (p.source, p.midi_channel, p.rack) == (source, event.channel, selected)) {
                     *p = pedal;
                 } else if pedals.len() < MAX_PEDALS {
@@ -622,8 +656,8 @@ impl LiveRoute {
             EventKind::Control { cc: 64 | 121, .. } => {
                 let mut i = 0;
                 while i < pedals.len() {
-                    let Pedal { source: s, midi_channel, rack, arrival_us, moved_us } = pedals[i];
-                    if s != source || midi_channel != event.channel || arrival_us > time.arrival_us {
+                    let Pedal { source: s, midi_channel, rack, order: pressed, moved } = pedals[i];
+                    if s != source || midi_channel != event.channel || pressed > order {
                         i += 1;
                         continue;
                     }
@@ -632,15 +666,15 @@ impl LiveRoute {
                     // pressure of everything that channel plays on that MIDI channel
                     let up = TimedEvent { kind: EventKind::Control { cc: 64, value: 0.0 }, ..*event };
                     // (on its own rack channel the message itself follows, unless it is outdated there)
-                    if (rack == selected && !outdated) || moved_us > time.arrival_us {
+                    if (rack == selected && !outdated) || moved > order {
                         continue;
                     }
-                    let frame = last.after_last(placed.max(after_kept(kept_frames, rack)));
+                    let frame = last.after_last(placed.max(after_sent(sent_frames, rack, 64)));
                     if !sender.send_event(rack, up, frame) {
                         Self::overflow(sender, overflowed, owed, sounding, source);
                         return;
                     }
-                    sent_control(with_ui, kept_frames, pedals, rack, 64, frame);
+                    sent_control(with_ui, sent_frames, pedals, rack, 64, frame);
                 }
                 if outdated {
                     return;
@@ -648,11 +682,12 @@ impl LiveRoute {
             }
             _ => {}
         }
-        let stream_frame = last.after_last(placed.max(after_kept(kept_frames, channel)));
+        let after = if let EventKind::Control { cc, .. } = event.kind { after_sent(sent_frames, channel, cc) } else { 0 };
+        let stream_frame = last.after_last(placed.max(after));
         if sender.send_event(channel, *event, stream_frame) {
             overflowed.retain(|s| *s != source);
             if let EventKind::Control { cc, .. } = event.kind {
-                sent_control(with_ui, kept_frames, pedals, channel, cc, stream_frame);
+                sent_control(with_ui, sent_frames, pedals, channel, cc, stream_frame);
             }
             if let EventKind::NoteOn { note_id, pitch, .. } = event.kind {
                 take_sounding(sounding, source, note_id);
@@ -1336,10 +1371,28 @@ mod tests {
         route.deliver_kept(&mut ui, &control(a, 7, 0.5), ago(60));
         route.deliver_kept(&mut ui, &control(a, 64, 1.0), ago(0));
         assert!(tap_b(&control(b, 121, 0.0), ago(0), true));
-        assert_eq!(route.lock().kept_frames.len(), 1);
+        assert_eq!(route.lock().sent_frames.iter().filter(|k| k.cc.is_none()).count(), 1);
         render(&mut engine, 1000);
         assert_eq!(played_controls(&mut handle), [(7, 64), (64, 127), (121, 0)]);
         assert!(!pedal_is_down(&mut engine, &route, channel, 0));
+        // A's own thread is held up, so its events are placed later than B's: B's pedal-up, after A's
+        // pedal-down, waits for it. Another controller of B does not
+        for up in [control(b, 64, 0.0), control(b, 121, 0.0)] {
+            let (mut engine, mut handle, route, channel) = rig();
+            handle.send(EngineCommand::SetRecording(true)).unwrap();
+            handle.send(EngineCommand::Play).unwrap();
+            render(&mut engine, 1);
+            route.set_destination(Some(channel), &UiControls::default());
+            let (mut tap_a, mut tap_b) = (route.tap("A"), route.tap("B"));
+            assert!(tap_a(&control(a, 7, 0.5), ago(60), true));
+            assert!(tap_a(&control(a, 64, 1.0), ago(0), true));
+            assert!(tap_b(&control(b, 11, 0.5), ago(0), true));
+            assert!(tap_b(&up, ago(0), true));
+            render(&mut engine, 1000);
+            let EventKind::Control { cc, .. } = up.kind else { unreachable!() };
+            assert_eq!(played_controls(&mut handle), [(7, 64), (11, 64), (64, 127), (cc, 0)]);
+            assert!(!pedal_is_down(&mut engine, &route, channel, 0));
+        }
     }
 
     #[test]
@@ -1496,6 +1549,84 @@ mod tests {
             render(&mut engine, 100);
             assert!(!pedal_is_down(&mut engine, &route, x, 0));
         }
+    }
+
+    #[test]
+    fn what_two_devices_left_to_the_ui_counts_in_the_order_it_was_played() {
+        // review of 2026-12-31 (6571584108): A's pedal-down and B's pedal-up after it were both with the
+        // UI, which had them back the other way round, and the pedal stayed down
+        let (a, b) = (EventSource::MidiDevice(0), EventSource::MidiDevice(1));
+        let pedal = |source, value| TimedEvent::new(0, source, 0, EventKind::Control { cc: 64, value });
+        let learning = UiControls { learn: true, mapped: Vec::new() };
+        let none = UiControls::default();
+        // the times say nothing: both arrived in the same moment, or the first one's thread was late
+        for (first_us, then_us) in [(5, 5), (9, 5), (5, 9)] {
+            let at = |us| MidiTime { device_us: us, arrival_us: us };
+            for back in [[0, 1, 2], [0, 2, 1], [2, 0, 1]] {
+                // A (which held it before, or not) and B move the pedal; A does it twice
+                for (held, moves, down) in [(false, [0.0, 1.0, 0.0], false), (true, [1.0, 0.0, 1.0], true), (true, [1.0, 1.0, 0.0], false), (false, [1.0, 0.0, 1.0], true)] {
+                    let (mut engine, _handle, route, x, y) = rig2();
+                    render(&mut engine, 1);
+                    let (mut tap_a, mut tap_b) = (route.tap("A"), route.tap("B"));
+                    let (mut ui_a, mut ui_b) = (SourceTiming::default(), SourceTiming::default());
+                    if held {
+                        // on another rack channel too, where nobody else plays
+                        for rack in [y, x] {
+                            route.set_destination(Some(rack), &none);
+                            assert!(tap_a(&pedal(a, 1.0), at(1), true));
+                        }
+                    }
+                    route.set_destination(Some(x), &learning);
+                    let played = [(pedal(a, moves[0]), at(first_us)), (pedal(a, moves[1]), at(first_us)), (pedal(b, moves[2]), at(then_us))];
+                    for (event, time) in &played {
+                        let tap = if event.source == a { &mut tap_a } else { &mut tap_b };
+                        assert!(!tap(event, *time, true));
+                    }
+                    route.set_destination(Some(x), &none);
+                    for i in back {
+                        let (event, time) = &played[i];
+                        route.deliver_kept(if event.source == a { &mut ui_a } else { &mut ui_b }, event, *time);
+                        render(&mut engine, 100);
+                    }
+                    let case = format!("{first_us}, {then_us} back {back:?}: {held} {moves:?}");
+                    assert_eq!(pedal_is_down(&mut engine, &route, x, 0), down, "{case}");
+                    // A's pedal-ups lift it where only A had it
+                    assert_eq!(pedal_is_down(&mut engine, &route, y, 0), held && moves[..2] == [1.0, 1.0], "{case}");
+                    assert!(route.lock().with_ui.is_empty(), "{case}");
+                }
+            }
+        }
+        // A's own pedal-up, played directly on another rack channel (the UI has no room), replaced all it had left with the UI
+        // for this one: B's, older than A's second, does not bring that one back to life
+        let (mut engine, _handle, route, x, y) = rig2();
+        render(&mut engine, 1);
+        let (mut tap_a, mut tap_b) = (route.tap("A"), route.tap("B"));
+        let (mut ui_a, mut ui_b) = (SourceTiming::default(), SourceTiming::default());
+        let t = now();
+        route.set_destination(Some(x), &learning);
+        assert!(!tap_a(&pedal(a, 0.0), t, true) && !tap_b(&pedal(b, 0.0), t, true) && !tap_a(&pedal(a, 1.0), t, true));
+        route.set_destination(Some(y), &none);
+        assert!(tap_a(&pedal(a, 0.0), t, false));
+        route.deliver_kept(&mut ui_b, &pedal(b, 0.0), t);
+        route.deliver_kept(&mut ui_a, &pedal(a, 0.0), t);
+        route.deliver_kept(&mut ui_a, &pedal(a, 1.0), t);
+        render(&mut engine, 100);
+        assert!(!pedal_is_down(&mut engine, &route, x, 0) && route.lock().with_ui.is_empty());
+        // what B played on another rack channel, or another controller, replaces nothing of A's
+        let (mut engine, _handle, route, x, y) = rig2();
+        render(&mut engine, 1);
+        let (mut tap_a, mut tap_b, mut ui) = (route.tap("A"), route.tap("B"), SourceTiming::default());
+        let wheel = TimedEvent::new(0, b, 0, EventKind::Control { cc: 1, value: 0.5 });
+        let t = now();
+        route.set_destination(Some(x), &learning);
+        assert!(!tap_a(&pedal(a, 1.0), t, true) && !tap_b(&wheel, t, true));
+        route.set_destination(Some(y), &learning);
+        assert!(!tap_b(&pedal(b, 0.0), t, true));
+        for (event, ui) in [(&wheel, &mut SourceTiming::default()), (&pedal(b, 0.0), &mut SourceTiming::default()), (&pedal(a, 1.0), &mut ui)] {
+            route.deliver_kept(ui, event, t);
+        }
+        render(&mut engine, 100);
+        assert!(pedal_is_down(&mut engine, &route, x, 0) && !pedal_is_down(&mut engine, &route, y, 0));
     }
 
     #[test]
