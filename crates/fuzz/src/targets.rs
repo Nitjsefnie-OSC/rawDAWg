@@ -209,7 +209,13 @@ fn run_smf(bytes: &[u8]) {
             assert!(n.tick.0 >= 0 && n.duration_ticks.0 > 0 && n.pitch <= 127, "imported note out of range: {n:?}");
         }
     }
-    assert!(imp.tempo.iter().all(|t| t.us_per_quarter.0 > 0), "imported tempo not positive");
+    // a project takes the maps as they are
+    let mut p = rawdawg_project::Project::new_default("fuzz", serde_json::Value::Null);
+    let maps = [rawdawg_project::Command::SetTempoMap { tempo: imp.tempo }, rawdawg_project::Command::SetMeterMap { meter: imp.meter }];
+    for map in maps {
+        let r = map.clone().apply(&mut p);
+        assert!(r.is_ok(), "imported map refused: {:?} for {map:?}", r.err());
+    }
 }
 
 fn run_sf2(bytes: &[u8]) {

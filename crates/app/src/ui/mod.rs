@@ -1366,8 +1366,10 @@ impl App {
         } else if imp.tempo.len() > 1 || imp.meter.len() > 1 {
             msg.push_str("; the file's tempo/meter changes were not applied (project already has notes)");
         }
-        if !imp.warnings.is_empty() {
-            msg.push_str(&format!(" — {}", imp.warnings.join("; ")));
+        // (what became of the file's maps is of interest only where they are used)
+        let warnings: Vec<String> = imp.warnings.into_iter().chain(imp.map_warnings.into_iter().filter(|_| took_maps)).collect();
+        if !warnings.is_empty() {
+            msg.push_str(&format!(" — {}", warnings.join("; ")));
         }
         self.status_line = msg;
     }
