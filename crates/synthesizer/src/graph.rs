@@ -1609,7 +1609,7 @@ fn exec_step(g: &CompiledGraph, step: &Step, state: &mut GraphState, ws: &mut Wo
             // read: at least FEEDBACK_QUANTUM samples behind the head
             let NodeState::Delay { buf, head, time_mod, .. } = &state.nodes[step.node] else { return };
             if let Some(o) = out_audio!(0) {
-                read_delay(buf, *head, node.param(0), *time_mod, g.scope, sr, &mut ws.audio[o][..n]);
+                read_delay(buf, *head, node.param_in(g.scope, 0), *time_mod, g.scope, sr, &mut ws.audio[o][..n]);
             }
         }
         (NodeKind::Delay, StepKind::DelayWrite) => {
@@ -1619,7 +1619,7 @@ fn exec_step(g: &CompiledGraph, step: &Step, state: &mut GraphState, ws: &mut Wo
             let NodeState::Delay { buf, head, last, time_mod } = &mut state.nodes[step.node] else { return };
             let mask = buf.len() - 1;
             let fb = (node.param(1) + fb_mod * 0.5).clamp(0.0, MAX_FEEDBACK);
-            let (time_ms, depth_ms) = (node.param(0), node.param(2));
+            let (time_ms, depth_ms) = (node.param_in(g.scope, 0), node.param_in(g.scope, 2));
             let modulated = depth_ms > 0.0 && matches!(step.inputs[1], Src::Ctrl(_));
             // internal feedback repeats what the output produced (all of it older than this
             // sub-block); without modulation at whole samples, as interpolating dulls each repeat

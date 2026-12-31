@@ -349,6 +349,7 @@ fn the_delay_nodes_time_mod_moves_its_time_up_to_what_its_control_shows() {
     assert_eq!(echoes(Scope::Global, 1950.0, 100.0, constant(1.0)), ms(2000));
     // a file may hold a longer voice delay: played, and shown, as the longest
     assert_eq!(echoes(Scope::Voice, 1500.0, 0.0, None), ms(500));
+    assert_eq!(echoes(Scope::Voice, 1500.0, 100.0, constant(-1.0)), ms(400), "moved from the longest, as shown");
     let g = delay_graph(Scope::Voice, [1500.0, 0.5, 0.0], None);
     assert_eq!((g.nodes[2].param_in(Scope::Voice, 0), g.nodes[2].param_in(Scope::Global, 0)), (500.0, 1500.0));
     // the same through the synth: the held note is first heard after 150 ms
