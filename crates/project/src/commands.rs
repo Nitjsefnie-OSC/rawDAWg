@@ -112,6 +112,11 @@ pub enum Command {
     AddPattern {
         pattern: Pattern,
     },
+    /// Put a deleted pattern back at its place in the list, as it was.
+    InsertPattern {
+        pattern: Pattern,
+        index: usize,
+    },
     RemovePattern {
         id: PatternId,
     },
@@ -281,6 +286,11 @@ pub enum Command {
     AddAutomationCurve {
         curve: AutomationCurve,
     },
+    /// Put a deleted curve back at its place in the list.
+    InsertAutomationCurve {
+        curve: AutomationCurve,
+        index: usize,
+    },
     RemoveAutomationCurve {
         id: CurveId,
     },
@@ -430,7 +440,14 @@ impl Command {
                 // Lanes with data are preserved in the inverse through a batch.
                 let mut restores = Vec::new();
                 for pat in &mut p.patterns {
-                    if let Some(li) = pat.lanes.iter().position(|l| l.channel_id == id) {
+                    let at = pat.lanes.iter().position(|l| l.channel_id == id);
+                    // the channel comes back with a last, empty lane in every pattern: it goes where
+                    // the pattern had one, or goes again
+                    if at != Some(pat.lanes.len().wrapping_sub(1)) {
+                        restores.push(Command::RemoveLane { pattern_id: pat.id, channel_id: id });
+                        restores.extend(at.map(|index| Command::InsertLane { pattern_id: pat.id, lane: Lane { channel_id: id, notes: vec![], controllers: vec![] }, index }));
+                    }
+                    if let Some(li) = at {
                         let lane = pat.lanes.remove(li);
                         if !lane.notes.is_empty() {
                             restores.push(Command::AddNotes { pattern_id: pat.id, channel_id: id, notes: lane.notes });
@@ -520,6 +537,14 @@ impl Command {
                 Ok(Command::SetInstanceMix { instance_id, mix: old })
             }
             Command::AddPattern { mut pattern } => {
+                for c in &p.channels {
+                    if !pattern.lanes.iter().any(|l| l.channel_id == c.id) {
+                        pattern.lanes.push(Lane { channel_id: c.id, notes: vec![], controllers: vec![] });
+                    }
+                }
+                Command::InsertPattern { pattern, index: p.patterns.len() }.apply(p)
+            }
+            Command::InsertPattern { pattern, index } => {
                 if p.pattern(pattern.id).is_some() {
                     return Err(CommandError::Invalid("pattern id already exists".into()));
                 }
@@ -529,13 +554,8 @@ impl Command {
                 if let Some(n) = pattern.lanes.iter().flat_map(|l| &l.notes).find(|n| n.end_tick() > pattern.length_ticks) {
                     return Err(CommandError::Invalid(format!("note {} extends past pattern end", n.id)));
                 }
-                for c in &p.channels {
-                    if !pattern.lanes.iter().any(|l| l.channel_id == c.id) {
-                        pattern.lanes.push(Lane { channel_id: c.id, notes: vec![], controllers: vec![] });
-                    }
-                }
                 let id = pattern.id;
-                p.patterns.push(pattern);
+                p.patterns.insert(index.min(p.patterns.len()), pattern);
                 Ok(Command::RemovePattern { id })
             }
             Command::RemovePattern { id } => {
@@ -544,11 +564,12 @@ impl Command {
                     return Err(CommandError::Invalid("pattern is used by clips; remove them first".into()));
                 }
                 let pattern = p.patterns.remove(idx);
-                let mut cmds = vec![Command::AddPattern { pattern }];
-                // its pattern automation goes with it (and comes back on undo)
-                let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut p.automation).into_iter().partition(|c| c.pattern_id == Some(id));
-                p.automation = kept;
-                cmds.extend(gone.into_iter().map(|curve| Command::AddAutomationCurve { curve }));
+                let mut cmds = vec![Command::InsertPattern { pattern, index: idx }];
+                // its pattern automation goes with it (and comes back on undo, each curve at its
+                // place: in ascending order, those before it are back already)
+                let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut p.automation).into_iter().enumerate().partition(|(_, c)| c.pattern_id == Some(id));
+                p.automation = kept.into_iter().map(|(_, c)| c).collect();
+                cmds.extend(gone.into_iter().map(|(index, curve)| Command::InsertAutomationCurve { curve, index }));
                 if p.selected_pattern == Some(id) {
                     let new_sel = p.patterns.first().map(|x| x.id);
                     p.selected_pattern = new_sel;
@@ -989,13 +1010,14 @@ impl Command {
                 let old = std::mem::replace(&mut p.r#loop, range);
                 Ok(Command::SetLoop { range: old })
             }
-            Command::AddAutomationCurve { curve } => {
+            Command::AddAutomationCurve { curve } => Command::InsertAutomationCurve { curve, index: p.automation.len() }.apply(p),
+            Command::InsertAutomationCurve { curve, index } => {
                 if p.automation.iter().any(|c| c.id == curve.id) {
                     return Err(CommandError::Invalid("curve id already exists".into()));
                 }
                 check_curve(&curve)?;
                 let id = curve.id;
-                p.automation.push(curve);
+                p.automation.insert(index.min(p.automation.len()), curve);
                 Ok(Command::RemoveAutomationCurve { id })
             }
             Command::RemoveAutomationCurve { id } => {
@@ -1004,7 +1026,7 @@ impl Command {
                 }
                 let idx = p.automation.iter().position(|c| c.id == id).ok_or_else(|| unknown("automation curve", id))?;
                 let curve = p.automation.remove(idx);
-                Ok(Command::AddAutomationCurve { curve })
+                Ok(Command::InsertAutomationCurve { curve, index: idx })
             }
             Command::UpdateAutomationCurve { curve } => {
                 check_curve(&curve)?;
@@ -1131,7 +1153,7 @@ impl Command {
             Command::SetInstanceBypass { .. } => "Bypass",
             Command::RenameMixerChannel { .. } => "Rename mixer channel",
             Command::SetInstanceMix { .. } => "Mix",
-            Command::AddPattern { .. } => "Add pattern",
+            Command::AddPattern { .. } | Command::InsertPattern { .. } => "Add pattern",
             Command::RemovePattern { .. } => "Delete pattern",
             Command::RenamePattern { .. } => "Rename pattern",
             Command::SetPatternLength { .. } => "Pattern length",
@@ -1164,7 +1186,7 @@ impl Command {
             Command::MoveInsert { .. } => "Move effect",
             Command::SetMasterProtection { .. } => "Master protection",
             Command::SetLoop { .. } => "Loop range",
-            Command::AddAutomationCurve { .. } => "Add automation",
+            Command::AddAutomationCurve { .. } | Command::InsertAutomationCurve { .. } => "Add automation",
             Command::RemoveAutomationCurve { .. } => "Delete automation",
             Command::UpdateAutomationCurve { .. } => "Edit automation",
             Command::AddAsset { .. } => "Import asset",
@@ -1931,6 +1953,81 @@ mod tests {
         assert!(p.patterns[0].lanes.is_empty());
         h.undo(&mut p).unwrap();
         assert_eq!(p, before);
+    }
+
+    /// Issues #120 and #62: undone, a deleted pattern, its curves and a deleted channel's lanes
+    /// came back last in their lists.
+    #[test]
+    fn undoing_any_delete_puts_everything_back_where_it_was() {
+        let mut p = proj();
+        let (strip, master, first) = (p.channels[0].mixer_id, p.mixer.master_id, p.channels[0].id);
+        let add = |p: &mut Project, c: Command| c.apply(p).unwrap();
+        for name in ["B", "C"] {
+            let channel = Channel { id: ChannelId::new(), name: name.into(), instrument: Instance::native("native.synth", serde_json::json!({})), ..p.channels[0].clone() };
+            add(&mut p, Command::AddChannel { channel, index: None });
+            let track = Track { id: TrackId::new(), name: name.into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+            add(&mut p, Command::AddTrack { track, index: None });
+            let bus = MixerChannel { id: MixerChannelId::new(), name: name.into(), inserts: vec![Instance::native("native.fx.gain", Value::Null)], ..p.mixer.channels[0].clone() };
+            add(&mut p, Command::AddMixerChannel { channel: MixerChannel { output_id: Some(master), sends: vec![], ..bus }, index: None });
+            add(&mut p, Command::AddInsert { mixer_id: strip, instance: Instance::native("native.fx.gain", Value::Null), index: None });
+        }
+        for name in ["Verse", "Chorus", "Bridge"] {
+            let pattern = Pattern { id: PatternId::new(), name: name.into(), ..p.patterns[0].clone() };
+            add(&mut p, Command::AddPattern { pattern });
+        }
+        // curves of the patterns and of the song, mixed; every other one of a channel's parameter
+        let instance_id = p.channels[1].instrument.id;
+        let patterns: Vec<PatternId> = p.patterns.iter().map(|x| x.id).collect();
+        for of in [Some(1), None, Some(2), Some(1), Some(3), None, Some(1)] {
+            let curve = AutomationCurve {
+                id: CurveId::new(),
+                name: format!("curve {}", p.automation.len()),
+                target: AutomationTarget { instance_id, param_id: 0 },
+                points: vec![],
+                mode: AutomationMode::Read,
+                disabled: false,
+                pattern_id: of.map(|i: usize| patterns[i]),
+            };
+            add(&mut p, Command::AddAutomationCurve { curve });
+        }
+        for (pattern, tick) in patterns.iter().zip([0, 240, 480, 960]) {
+            for c in p.channels.clone() {
+                add(&mut p, Command::AddNotes { pattern_id: *pattern, channel_id: c.id, notes: vec![note(tick, 60)] });
+            }
+            let event = ControllerEvent { id: ControllerEventId::new(), tick: Tick(tick), channel: 0, kind: ControllerKind::PitchBend { value: 0.5 } };
+            add(&mut p, Command::AddControllerEvents { pattern_id: *pattern, channel_id: first, events: vec![event] });
+        }
+        // a pattern without a lane for a channel (an older project) does not get one either
+        p.patterns[2].lanes.remove(1);
+        p.selected_pattern = Some(patterns[1]);
+        crate::validate::validate(&p).unwrap();
+
+        let mut deletes: Vec<Command> = p.patterns.iter().map(|x| Command::RemovePattern { id: x.id }).collect();
+        deletes.extend(p.automation.iter().map(|c| Command::RemoveAutomationCurve { id: c.id }));
+        deletes.extend(p.channels.iter().map(|c| Command::RemoveChannel { id: c.id }));
+        deletes.extend(p.tracks.iter().map(|t| Command::RemoveTrack { id: t.id }));
+        deletes.extend(p.mixer_channel(strip).unwrap().inserts.iter().map(|i| Command::RemoveInsert { mixer_id: strip, instance_id: i.id }));
+        deletes.extend(p.mixer.channels[2..].iter().map(|m| Command::RemoveMixerChannel { id: m.id }));
+        assert!(deletes.len() >= 4 + 7 + 3 + 2 + 2 + 2, "{}", deletes.len());
+        let before = p.clone();
+        let mut h = History::new();
+        for delete in deletes {
+            h.apply(&mut p, delete.clone()).unwrap();
+            let gone = p.clone();
+            assert_ne!(gone, before, "{delete:?}");
+            for _ in 0..2 {
+                h.undo(&mut p).unwrap();
+                assert_eq!(p, before, "undone: {delete:?}");
+                h.redo(&mut p).unwrap();
+                assert_eq!(p, gone, "redone: {delete:?}");
+            }
+            h.undo(&mut p).unwrap();
+        }
+        // a new pattern still goes last
+        let pattern = Pattern { id: PatternId::new(), name: "Outro".into(), lanes: vec![], ..p.patterns[0].clone() };
+        h.apply(&mut p, Command::AddPattern { pattern }).unwrap();
+        assert_eq!(p.patterns.iter().map(|x| x.name.as_str()).collect::<Vec<_>>()[1..], ["Verse", "Chorus", "Bridge", "Outro"]);
+        assert_eq!(p.patterns[4].lanes.len(), 3, "with a lane for every channel");
     }
 
     #[test]

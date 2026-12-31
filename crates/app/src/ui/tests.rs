@@ -8566,6 +8566,44 @@ fn drawing_past_the_end_grows_the_pattern_and_its_menu_opens_on_a_left_click() {
 }
 
 #[test]
+fn undoing_a_deleted_pattern_or_channel_leaves_the_pattern_list_as_it_was() {
+    // issues #120 and #62: patterns A, B and C, the middle one deleted from its … menu, then a
+    // channel from the rack; Undo puts the pattern back between the others, and the channel's
+    // notes back in their place
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Rack;
+    h.app.add_synth_channel();
+    h.frame(vec![]);
+    let cid = h.app.project.channels[0].id;
+    for name in ["B", "C"] {
+        let copy = h.app.project.patterns[0].duplicate(name.into());
+        h.app.apply(Command::AddPattern { pattern: copy });
+    }
+    let b = h.app.project.patterns[1].id;
+    h.app.apply(Command::SelectPattern { id: Some(b) });
+    h.frame(vec![]);
+    let step = h.rect(egui::Id::unique(("step", cid, 2usize)));
+    h.click_at(step.center(), egui::PointerButton::Primary);
+    let before = h.app.project.patterns.clone();
+    assert_eq!(before[1].lanes.iter().map(|l| l.notes.len()).sum::<usize>(), 1);
+    assert_eq!(before[1].lanes[0].channel_id, cid, "the first of two lanes");
+
+    let dots = h.drawn_nodes().into_iter().filter(|(t, _)| t == "…").map(|(_, r)| r).min_by(|a, b| a.top().total_cmp(&b.top())).expect("the pattern … button");
+    h.click_at(dots.center(), egui::PointerButton::Primary);
+    h.frame(vec![]);
+    let delete = h.node("Delete pattern (undoable)").expect("the menu's Delete");
+    h.click_at(delete.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.patterns.iter().map(|p| p.id).collect::<Vec<_>>(), [before[0].id, before[2].id]);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.app.project.patterns, before, "B is between A and C again");
+
+    rack_menu(&mut h, 0, "Delete channel (undoable)");
+    assert_eq!(h.app.project.channels.len(), 1);
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!(h.app.project.patterns, before, "the channel's lanes are first again");
+}
+
+#[test]
 fn midi_export_follows_the_scope_and_refuses_an_empty_file() {
     let root = std::env::temp_dir().join(format!("rawdawg-ui-midi-scope-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
