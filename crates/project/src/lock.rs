@@ -59,19 +59,21 @@ pub enum Ended {
 
 /// The guard of the never-saved projects' folders, held until dropped. `None` where the file system
 /// has no such locks, or the area cannot be written into: it goes on without, as before there was one.
-struct WorkingGuard(Option<std::fs::File>);
+struct WorkingGuard {
+    _held: Option<std::fs::File>,
+}
 
 impl WorkingGuard {
     fn hold(dir: &Path, wait: Duration) -> Result<Self, LockError> {
         let area = dir.parent().unwrap_or(Path::new("."));
-        let Ok(file) = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(area.join(WORKING_GUARD)) else { return Ok(Self(None)) };
+        let Ok(file) = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(area.join(WORKING_GUARD)) else { return Ok(Self { _held: None }) };
         let started = std::time::Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Self(Some(file))),
+                Ok(()) => return Ok(Self { _held: Some(file) }),
                 Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => std::thread::sleep(Duration::from_millis(5)),
                 Err(std::fs::TryLockError::WouldBlock) => return Err(LockError::Busy(area.to_path_buf())),
-                Err(std::fs::TryLockError::Error(_)) => return Ok(Self(None)),
+                Err(std::fs::TryLockError::Error(_)) => return Ok(Self { _held: None }),
             }
         }
     }
@@ -515,7 +517,7 @@ mod tests {
                 let discard = s.spawn(|| {
                     let before = first.then(|| ProjectLock::acquire_left_as(&dir, false, of(&windows[0])).unwrap());
                     start.wait();
-                    let Some(lock) = before.or_else(|| ProjectLock::acquire_left_as(&dir, false, of(&windows[0])).ok()) else { return None };
+                    let lock = before.or_else(|| ProjectLock::acquire_left_as(&dir, false, of(&windows[0])).ok())?;
                     Some(lock.end_working(|_| stays))
                 });
                 start.wait();
