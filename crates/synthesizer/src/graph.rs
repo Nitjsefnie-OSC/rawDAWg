@@ -1689,6 +1689,22 @@ pub fn mutate_params(g: &mut Graph, amount: f32, rng: &mut DeterministicRng, loc
     }
 }
 
+/// Set the node parameters whose category is `kept` to those of the same node of `from`, a graph
+/// with the same topology, or to their defaults without one.
+pub fn keep_params(g: &mut Graph, from: Option<&Graph>, kept: &dyn Fn(ParamCategory) -> bool) {
+    for (scope, sub) in [(Scope::Voice, &mut g.voice), (Scope::Global, &mut g.global)] {
+        for (ni, node) in sub.nodes.iter_mut().enumerate() {
+            let own = from.and_then(|f| f.sub(scope).nodes.get(ni));
+            let specs = node.kind.params();
+            // values the node does not store read as their defaults: keep it so
+            node.params.extend(specs.iter().skip(node.params.len()).map(|spec| spec.default));
+            for (pi, spec) in specs.iter().enumerate().filter(|(_, spec)| kept(spec.category)) {
+                node.params[pi] = own.map_or(spec.default, |n| n.param(pi));
+            }
+        }
+    }
+}
+
 fn spec_len(kind: NodeKind) -> usize {
     kind.params().len()
 }

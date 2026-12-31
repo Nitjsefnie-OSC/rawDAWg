@@ -172,10 +172,12 @@ pub const GRAINS_PER_VOICE: usize = 8;
 #[derive(Clone, Copy, Debug, Default)]
 struct Grain {
     active: bool,
-    /// Read position in source samples (fractional).
+    /// Read position in source cycles, 0..1.
     pos: f64,
     /// Position increment per output sample.
     inc: f64,
+    /// Mip level of the source without harmonics above Nyquist at this grain's own pitch.
+    level: usize,
     /// Age in samples and total length.
     age: u32,
     len: u32,
@@ -186,7 +188,8 @@ pub struct GranularState {
     grains: [Grain; GRAINS_PER_VOICE],
     /// Samples until the next grain spawns.
     next_spawn: f64,
-    /// Phase-coherent playhead through the source (so overlapping grains reinforce the note).
+    /// Phase-coherent playhead through the source, in cycles (so overlapping grains reinforce
+    /// the note).
     playhead: f64,
     rng: DeterministicRng,
     sample_rate: f64,
@@ -202,27 +205,28 @@ impl GranularState {
         self.playhead = 0.0;
         self.rng = DeterministicRng::new(seed, 0x6A);
     }
-    /// `source` is a cyclic table level 0 (4096 samples) treated as the grain material.
+    /// `source` is one cycle, treated as the grain material. Each grain reads the mip level
+    /// that fits its own pitch, because the pitch spread moves grains apart from the note.
     #[inline]
     pub fn next(&mut self, s: &GranularSettings, source: &MipTable, freq_hz: f64, position: f32) -> f32 {
-        let src = source.level_slice(0);
-        let n = src.len() as f64;
-        // the source cycle is one period: reading it at `freq * n / sample_rate`
-        // samples per sample reproduces the note; the playhead keeps grains phase-coherent
-        let base_inc = freq_hz * n / self.sample_rate;
+        // the source cycle is one period: reading it at `freq / sample_rate` cycles per
+        // sample reproduces the note; the playhead keeps grains phase-coherent
+        let base_inc = freq_hz / self.sample_rate;
         if self.next_spawn <= 0.0 {
             let interval = self.sample_rate / f64::from(s.density_hz.max(1.0));
             self.next_spawn += interval;
             if let Some(g) = self.grains.iter_mut().find(|g| !g.active) {
                 let len = (f64::from(s.size_ms) * 0.001 * self.sample_rate).clamp(32.0, self.sample_rate * 0.5) as u32;
-                let jitter = (self.rng.unit_f64() - 0.5) * f64::from(s.jitter) * n;
-                let start = (self.playhead + f64::from(position) * n + jitter).rem_euclid(n);
+                let jitter = (self.rng.unit_f64() - 0.5) * f64::from(s.jitter);
+                let start = (self.playhead + f64::from(position) + jitter).rem_euclid(1.0);
                 let spread = 2f64.powf((self.rng.unit_f64() - 0.5) * f64::from(s.pitch_spread_semitones) / 12.0);
-                *g = Grain { active: true, pos: start, inc: base_inc * spread, age: 0, len };
+                // the oscillators' limit: a fundamental spread past Nyquist would fold back
+                let inc = (base_inc * spread).min(0.49);
+                *g = Grain { active: true, pos: start, inc, level: MipTable::level_for_increment(inc), age: 0, len };
             }
         }
         self.next_spawn -= 1.0;
-        self.playhead = (self.playhead + base_inc).rem_euclid(n);
+        self.playhead = (self.playhead + base_inc).rem_euclid(1.0);
         let mut out = 0.0f32;
         let mut active = 0u32;
         for g in self.grains.iter_mut().filter(|g| g.active) {
@@ -232,12 +236,8 @@ impl GranularState {
                 crate::patch::GrainWindow::Triangle => 1.0 - (2.0 * t - 1.0).abs(),
                 crate::patch::GrainWindow::Rect => 1.0,
             };
-            let i = g.pos as usize % src.len();
-            let frac = (g.pos - g.pos.floor()) as f32;
-            let a = src[i];
-            let b = src[(i + 1) % src.len()];
-            out += (a + (b - a) * frac) * w;
-            g.pos = (g.pos + g.inc).rem_euclid(n);
+            out += source.read(g.level, g.pos) * w;
+            g.pos = (g.pos + g.inc).rem_euclid(1.0);
             g.age += 1;
             active += 1;
             if g.age >= g.len {
@@ -370,7 +370,7 @@ pub type Osc = BasicOscillator;
 mod tests {
     use super::*;
     use crate::patch::{AdditiveSettings, FmOperator, FmSettings, GrainWindow, GranularSettings, PluckSettings};
-    use rawdawg_dsp::analysis::{dominant_frequency, features, fundamental_frequency};
+    use rawdawg_dsp::analysis::{dominant_frequency, features, fundamental_frequency, harmonic_alias_ratio_db};
     use rawdawg_dsp::wavetable::{TableBuilder, cycles};
 
     const SR: f64 = 48_000.0;
@@ -439,6 +439,79 @@ mod tests {
         assert_eq!(buf, buf2);
         let f = dominant_frequency(&buf[8192..], SR);
         assert!((f - 220.0).abs() < 3.0, "grain pitch follows the note: {f}");
+    }
+
+    /// One grain with no window edges inside the measured part, so nothing but aliasing can
+    /// add inharmonic partials.
+    fn one_long_grain(source: &MipTable, hz: f64, pitch_spread_semitones: f32, seed: u64) -> Vec<f32> {
+        let s = GranularSettings { size_ms: 500.0, density_hz: 1.0, jitter: 0.0, pitch_spread_semitones, window: GrainWindow::Rect };
+        let mut st = GranularState::new(SR, seed);
+        (0..16_384).map(|_| st.next(&s, source, hz, 0.0)).collect()
+    }
+
+    #[test]
+    fn granular_keeps_aliasing_down_on_high_notes() {
+        let mut b = TableBuilder::new();
+        for (name, cycle) in [("saw", cycles::saw()), ("square", cycles::square())] {
+            let src = b.build(&cycle, true);
+            // C4, C6, C7, C8
+            for hz in [261.63, 1046.5, 2093.0, 4186.0] {
+                let ratio = harmonic_alias_ratio_db(&one_long_grain(&src, hz, 0.0, 1), hz, SR);
+                assert!(ratio >= 60.0, "{name} @ {hz} Hz: alias ratio {ratio:.1} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn every_granular_grain_is_bandlimited_at_its_own_pitch() {
+        let mut b = TableBuilder::new();
+        let src = b.build(&cycles::saw(), true);
+        let (mut lowest, mut highest) = (f64::MAX, 0.0f64);
+        for seed in 0..24 {
+            let buf = one_long_grain(&src, 2093.0, 24.0, seed);
+            let hz = dominant_frequency(&buf, SR);
+            (lowest, highest) = (lowest.min(hz), highest.max(hz));
+            let ratio = harmonic_alias_ratio_db(&buf, hz, SR);
+            assert!(ratio >= 60.0, "seed {seed}, grain at {hz:.1} Hz: alias ratio {ratio:.1} dB");
+        }
+        assert!(lowest < 1500.0 && highest > 2900.0, "the spread moved the grains: {lowest:.0} to {highest:.0} Hz");
+    }
+
+    #[test]
+    fn a_granular_grain_spread_past_nyquist_plays_at_the_limit() {
+        let mut b = TableBuilder::new();
+        let src = b.build(&cycles::saw(), true);
+        let limit = 0.49 * SR;
+        let (mut below, mut limited) = (0, 0);
+        for seed in 0..24 {
+            // the draws of a grain: its jitter, then its spread
+            let mut rng = DeterministicRng::new(seed, 0x6A);
+            let _jitter = rng.unit_f64();
+            let asked = 20_000.0 * 2f64.powf((rng.unit_f64() - 0.5) * 24.0 / 12.0);
+            if asked > limit {
+                limited += 1
+            } else {
+                below += 1
+            }
+            let expected = asked.min(limit);
+            let hz = dominant_frequency(&one_long_grain(&src, 20_000.0, 24.0, seed), SR);
+            assert!((hz - expected).abs() < 3.0, "seed {seed}: {hz:.0} Hz instead of {expected:.0} Hz (asked for {asked:.0} Hz)");
+        }
+        assert!(below >= 4 && limited >= 4, "both sides of the limit: {below} below, {limited} limited");
+    }
+
+    #[test]
+    fn granular_low_notes_keep_the_harmonics_of_their_source() {
+        // at A0 every stored harmonic is below Nyquist, so nothing may be taken away
+        let mut b = TableBuilder::new();
+        let src = b.build(&cycles::saw(), true);
+        let grain = one_long_grain(&src, 27.5, 0.0, 1);
+        let level = MipTable::level_for_increment(27.5 / SR);
+        assert_eq!(level, 0);
+        for (i, v) in grain.iter().enumerate() {
+            let expected = src.read(level, i as f64 * 27.5 / SR);
+            assert!((v - expected).abs() < 1e-3, "sample {i}: {v} against {expected}");
+        }
     }
 
     #[test]

@@ -7142,6 +7142,44 @@ fn evolve_previews_are_level_matched_for_listening_only() {
 }
 
 #[test]
+fn a_sound_panned_hard_right_randomizes_evolves_and_previews_at_its_own_level() {
+    let mut h = Harness::new(None);
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    // the same sound on one side is as loud, so matching it changes nothing
+    let mut right = h.app.synth_mirrors[&instance].patch().clone();
+    for l in &mut right.layers {
+        l.pan = 1.0;
+    }
+    super::evolve::preview(&mut h.app, instance, &right);
+    let trim = h.app.synth_panel.evolve.preview_trim_db.expect("level matched");
+    assert!(trim.abs() < 0.1, "panning is not a change of level: {trim:+.2} dB");
+    super::evolve::use_sound(&mut h.app, instance, &right);
+
+    // Randomize finds a variation every time
+    for click in 0..5 {
+        let depth = h.app.history.undo_len();
+        let button = h.scroll_into_view("Randomize sound", |h| h.node("Randomize sound"));
+        h.click_at(button.center(), egui::PointerButton::Primary);
+        assert!(h.app.status_line.starts_with("Randomized"), "click {click}: {}", h.app.status_line);
+        assert_eq!(h.app.history.undo_len(), depth + 1, "click {click}");
+        h.key(egui::Key::Z, egui::Modifiers::CTRL);
+        assert_eq!(h.app.synth_mirrors[&instance].patch().layers[0].pan, 1.0, "undone to the sound panned right");
+    }
+
+    // and the nine cards are nine other sounds, each with its waveform drawn
+    let button = h.scroll_into_view("New generation from current", |h| h.node("New generation from current"));
+    h.click_at(button.center(), egui::PointerButton::Primary);
+    let parent = h.app.synth_mirrors[&instance].patch().clone();
+    let cards = &h.app.synth_panel.evolve.history.last().expect("a generation").cards;
+    assert_eq!(cards.len(), 9);
+    for (i, c) in cards.iter().enumerate() {
+        assert_ne!(c.patch, parent, "card {i} is the unchanged parent");
+        assert!(rawdawg_dsp::math::peak(&c.thumb) > 0.01, "card {i} draws a flat line");
+    }
+}
+
+#[test]
 fn incompatible_corners_become_a_morph_rack_whose_pad_and_xy_automation_work() {
     use rawdawg_audio_engine::offline::{OfflineOptions, render_project};
     use rawdawg_synthesizer::morph_rack::{MorphRackState, PARAM_X};
