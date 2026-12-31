@@ -936,10 +936,12 @@ fn rack_tools(app: &mut App, ui: &mut egui::Ui, m: &MixerChannel, cmds: &mut Vec
             ui.label(egui::RichText::new("Save this channel's insert chain as a .rawdawgpreset, or load one (adds the inserts)").small().color(theme::TEXT_SECONDARY));
             ui.add(egui::TextEdit::singleline(&mut app.mixer.rack_preset_path).hint_text("/path/to/rack.rawdawgpreset").desired_width(320.0));
             ui.horizontal(|ui| {
-                if ui.button("Save").clicked() && !app.mixer.rack_preset_path.trim().is_empty() {
+                // (not while an open edit keeps a change to these effects out of the project: the
+                // status line says what to finish first)
+                if ui.button("Save").clicked() && !app.mixer.rack_preset_path.trim().is_empty() && !app.work_waits_for_an_edit() {
                     let path = std::path::PathBuf::from(app.mixer.rack_preset_path.trim()).with_extension("rawdawgpreset");
                     let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "rack".into());
-                    // a change just made in a plugin's own window is part of what is saved
+                    // a change just made in a plugin's own window or by a controller is saved too
                     app.commit_deferred_edits();
                     let inserts = app.project.mixer_channel(id).map_or(&m.inserts, |now| &now.inserts);
                     let saved = rawdawg_project::preset::PresetManifest::new_rack(&name, inserts)

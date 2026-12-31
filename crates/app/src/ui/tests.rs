@@ -3551,6 +3551,72 @@ fn a_rack_preset_with_a_hosted_plugin_loads_as_that_plugin_and_the_project_still
 }
 
 #[test]
+fn a_rack_preset_is_not_saved_without_a_plugin_edit_that_waits_for_a_quantize_preview() {
+    use rawdawg_project::{Command, Note};
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-rack-waits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let rack = root.join("Chain.rawdawgpreset");
+    let mut h = Harness::new(None);
+    let lib = hosted_catalog();
+    let module = lib.path.clone();
+    h.app.plugin_host.catalog.insert_library(lib);
+    let master = h.app.project.mixer.master_id;
+    let reverb = h.app.plugin_host.catalog.find(rawdawg_plugin_host::Format::Clap, "rawdawg.fx.reverb", None).map(|(_, p)| p.clone()).unwrap();
+    h.app.add_catalog_plugin(&reverb, &module, master);
+    h.app.rebuild_mirrors();
+    let plugin = h.app.project.mixer_channel(master).unwrap().inserts[0].id;
+    // an off-grid note, and a quantize preview of it left open
+    let (pattern_id, channel_id) = (h.app.project.selected_pattern.unwrap(), h.app.selected_channel.unwrap());
+    let note = Note {
+        unlatch_keeps: false,
+        unlatch_spares_steps: false,
+        unlatch: None,
+        order: None,
+        choke: None,
+        id: rawdawg_types::NoteId::new(),
+        tick: Tick(130),
+        duration_ticks: Tick(200),
+        pitch: 60,
+        velocity: 0.8,
+        channel: 0,
+    };
+    h.app.apply(Command::AddNotes { pattern_id, channel_id, notes: vec![note] });
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    click(&mut h, "Quantize…");
+    click(&mut h, "Preview (hear it before applying)");
+    h.frame(vec![]);
+    assert!(super::piano_roll::quantize_previewing(&h.app), "previewing");
+    // meanwhile, in the mixer, a parameter is changed in the plugin's own window
+    h.app.editor_view = EditorView::Mixer;
+    h.app.mixer.selected = Some(master);
+    h.frame(vec![]);
+    let mirror = h.app.other_mirrors.get_mut(&plugin).expect("hosted");
+    let param = *mirror.descriptors().iter().find(|d| !d.flags.is_bypass && !d.flags.stepped).expect("a continuous parameter");
+    assert!(mirror.set_param(param.id, 0.33));
+    let edited: serde_json::Value = serde_json::from_slice(&mirror.save_state()).unwrap();
+    h.app.plugin_editor_edits.insert(plugin, std::time::Instant::now());
+    h.app.mixer.rack_preset_path = rack.display().to_string();
+    click_menu_item(&mut h, "Rack preset…", "Save");
+    assert!(h.app.status_line.starts_with("Apply or cancel the quantize preview first"), "{}", h.app.status_line);
+    assert!(!rack.exists(), "nothing written");
+    assert!(super::piano_roll::quantize_previewing(&h.app), "the preview is still there to answer");
+    // the preview cancelled in the piano roll: saved, with the edit
+    h.app.editor_view = EditorView::PianoRoll;
+    h.frame(vec![]);
+    click(&mut h, "Cancel");
+    assert!(!h.app.history.gesture_active());
+    h.app.editor_view = EditorView::Mixer;
+    h.frame(vec![]);
+    click_menu_item(&mut h, "Rack preset…", "Save");
+    assert!(h.app.status_line.starts_with("Saved rack preset"), "{}", h.app.status_line);
+    let saved = rawdawg_project::preset::read_preset(&rack).unwrap().rack_inserts().unwrap();
+    assert_eq!(saved[0].state, edited);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn projects_save_as_autosave_recover_lock_and_relink() {
     use rawdawg_project::{Command, Note};
     use rawdawg_types::NoteId;
