@@ -605,9 +605,10 @@ impl Publication {
         // the superseded go before the new ones get their names: on a file system that ignores
         // case, one of them may be the same file under another spelling. One that cannot be moved
         // stays (another program has it open) and is named ([`Self::finish`]), unless a new file
-        // needs its name
+        // needs its name. A folder is no earlier file, whatever its name, and neither is a link to one,
+        // which a new file's own link may lead through (review 6577347888)
         for old in superseded {
-            if std::fs::symlink_metadata(old).is_ok_and(|m| !m.is_dir()) {
+            if std::fs::symlink_metadata(old).is_ok() && !old.is_dir() {
                 let moved = new_file_beside(old, "old").and_then(|to| {
                     std::fs::rename(old, &to).inspect_err(|_| {
                         let _ = std::fs::remove_file(&to);

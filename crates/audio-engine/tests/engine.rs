@@ -7164,7 +7164,7 @@ fn a_stem_that_is_a_link_is_written_through_and_stays_when_it_is_exported_again(
     let (dir, disk, mix) = (root.join("mix-stems"), root.join("disk"), root.join("mix.wav"));
     [&dir, &disk].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
     let mut p = project_with_notes(&[(0, 960, 69)]);
-    while p.mixer.channels.len() < 4 {
+    while p.mixer.channels.len() < 5 {
         let mut more = p.mixer.channels.last().unwrap().clone();
         (more.id, more.name) = (rawdawg_types::MixerChannelId::new(), format!("More {}", p.mixer.channels.len()));
         p.mixer.channels.push(more);
@@ -7187,12 +7187,21 @@ fn a_stem_that_is_a_link_is_written_through_and_stays_when_it_is_exported_again(
     relink(&files[1].path, "../disk/to two.wav".as_ref());
     std::fs::write(dir.join("77-Gone.wav"), b"earlier").unwrap();
     relink(&files[2].path, "77-Gone.wav".as_ref());
+    // and one into a folder, by links to it that are called like stems (review 6577347888: they went,
+    // and the stem led to no file). So is a link to a folder that no stem leads through
+    std::fs::create_dir(disk.join("storage")).unwrap();
+    std::fs::write(disk.join("storage/kick.wav"), b"earlier").unwrap();
+    symlink("56-Storage.wav", dir.join("55-Storage.wav")).unwrap();
+    symlink(disk.join("storage"), dir.join("56-Storage.wav")).unwrap();
+    symlink(disk.join("storage"), dir.join("57-Storage.wav")).unwrap();
+    relink(&files[3].path, "55-Storage.wav/kick.wav".as_ref());
     // a stem that is left over goes; of one that is a link, the link
     std::fs::write(dir.join("88-Gone.wav"), b"earlier").unwrap();
     symlink(disk.join("theirs.wav"), dir.join("99-Gone.wav")).unwrap();
+    symlink("nowhere.wav", dir.join("98-Gone.wav")).unwrap();
     let listing = || {
-        let all = [&root, &dir, &disk].into_iter().flat_map(|d| std::fs::read_dir(d).unwrap()).map(|e| e.unwrap().path());
-        all.filter(|p| !p.is_dir()).map(|p| (p.clone(), std::fs::read_link(&p).ok(), std::fs::read(&p).unwrap())).collect::<std::collections::BTreeSet<_>>()
+        let all = [root.clone(), dir.clone(), disk.clone(), disk.join("storage")].into_iter().flat_map(|d| std::fs::read_dir(d).unwrap()).map(|e| e.unwrap().path());
+        all.filter(|p| !p.is_dir()).map(|p| (p.clone(), std::fs::read_link(&p).ok(), std::fs::read(&p).ok())).collect::<std::collections::BTreeSet<_>>()
     };
     let old: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
     // one that fails at the last stem gives everything back
@@ -7214,12 +7223,13 @@ fn a_stem_that_is_a_link_is_written_through_and_stays_when_it_is_exported_again(
         for f in &files {
             assert!(std::fs::read(&f.path).unwrap().starts_with(b"RIFF"), "{}", f.path.display());
         }
-        assert!(files[..3].iter().all(|f| f.path.is_symlink()) && !last.is_symlink(), "the links stay");
-        assert!(["one.wav", "two.wav"].iter().all(|f| std::fs::read(disk.join(f)).unwrap().starts_with(b"RIFF")));
+        assert!(files[..4].iter().all(|f| f.path.is_symlink()) && !last.is_symlink(), "the links stay");
+        assert!(["one.wav", "two.wav", "storage/kick.wav"].iter().all(|f| std::fs::read(disk.join(f)).unwrap().starts_with(b"RIFF")));
         assert_eq!(std::fs::read(disk.join("theirs.wav")).unwrap(), b"earlier");
         let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
         names.sort();
-        assert_eq!(names, files.iter().map(|f| f.path.clone()).chain(["66-Way.wav", "77-Gone.wav"].map(|f| dir.join(f))).collect::<Vec<_>>());
+        let stay = ["55-Storage.wav", "56-Storage.wav", "57-Storage.wav", "66-Way.wav", "77-Gone.wav"];
+        assert_eq!(names, files.iter().map(|f| f.path.clone()).chain(stay.map(|f| dir.join(f))).collect::<Vec<_>>());
     }
     let _ = std::fs::remove_dir_all(root);
 }

@@ -21901,6 +21901,48 @@ fn cancelling_a_replace_keeps_the_stems_and_an_incomplete_export_says_what_it_la
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_stem_kept_in_another_folder_by_links_is_exported_there_again_and_again() {
+    use std::os::unix::fs::symlink;
+    // review of 2026-12-31 (6577347888): the dialog names what is called like a stem as one of the earlier
+    // export. The link to a folder among them went, and the stem that is a link into it led to no file
+    let (root, dir) = song_copy("export-linked-folder");
+    let mut h = Harness::new(Some(dir.to_str().unwrap()));
+    h.app.export.open = true;
+    h.app.export.stems = true;
+    h.app.export.tail_seconds = 0.0;
+    h.app.export.path = root.join("mix.wav").display().to_string();
+    h.app.export.path_custom_for_tests();
+    let export = |h: &mut Harness| {
+        super::export::start(&mut h.app);
+        let started = std::time::Instant::now();
+        while h.app.export.running() && started.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frame(vec![]);
+        }
+        assert!(h.app.export.last_result.as_ref().is_some_and(|r| r.starts_with("Exported")), "{:?}", h.app.export.last_result);
+    };
+    export(&mut h);
+    let stems = root.join("mix-stems");
+    let mut names: Vec<_> = std::fs::read_dir(&stems).unwrap().map(|e| e.unwrap().path()).collect();
+    names.sort();
+    let (kick, storage, disk) = (names[0].clone(), stems.join("66-Storage.wav"), root.join("disk"));
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::rename(&kick, disk.join("kick.wav")).unwrap();
+    symlink(&disk, &storage).unwrap();
+    symlink("66-Storage.wav/kick.wav", &kick).unwrap();
+    for _ in 0..2 {
+        std::fs::write(disk.join("kick.wav"), b"earlier").unwrap();
+        std::fs::write(stems.join("97-Deleted.wav"), b"earlier").unwrap();
+        export(&mut h);
+        assert!(kick.is_symlink() && storage.is_symlink() && h.app.export.still_there.is_empty());
+        assert!(std::fs::read(&kick).unwrap().starts_with(b"RIFF") && std::fs::read(disk.join("kick.wav")).unwrap().starts_with(b"RIFF"));
+        assert!(!stems.join("97-Deleted.wav").exists(), "an earlier stem goes");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn the_export_dialog_names_the_earlier_stems_it_could_not_remove() {
     // review of 2026-12-28 (6526474417)
