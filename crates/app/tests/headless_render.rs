@@ -28,6 +28,62 @@ fn a_render_that_left_sounds_out_says_which_and_exits_3() {
         assert_eq!(code, Some(3), "{err}");
         assert!(err.contains("warning: sample sine_440_48k.wav is missing from the project folder"), "{err}");
     }
+    // the pattern has no audio clips: its file lacks nothing (review 6569786974)
+    let out = Command::new(env!("CARGO_BIN_EXE_rawdawg"))
+        .arg("--headless-render")
+        .arg(&project)
+        .args(["--mode", "pattern", "--tail", "0", "--output"])
+        .arg(root.join("pattern.wav"))
+        .output()
+        .unwrap();
+    assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).contains("warning:")), (Some(0), false), "{out:?}");
     assert!(root.join("out.wav").is_file() && std::fs::read_dir(root.join("stems")).unwrap().count() > 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Review of 2026-12-31 (6569786974): two renders to the same files left the mix of one with the
+/// stems of the other. Here one is this process and the other the program.
+#[test]
+fn a_render_waits_while_another_process_puts_its_files_in_the_same_folders() {
+    use rawdawg_audio_engine::TransportMode;
+    use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, OfflineOptions, WavFormat, export_with_stems};
+    use std::time::{Duration, Instant};
+    let root = std::env::temp_dir().join(format!("rawdawg-cli-two-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (mix, dir) = (root.join("out.wav"), root.join("stems"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo.rawdawg");
+    let project = rawdawg_project::load_project_dir(&fixture).unwrap();
+    let count = 1 + project.mixer.channels.len();
+    let opts = OfflineOptions { mode: TransportMode::Pattern, tail_seconds: 0.0, project_dir: Some(fixture.clone()), ..Default::default() };
+    let mut other = None;
+    let (files, _) = export_with_stems(&project, &opts, ExportFormat::Wav(WavFormat::Float32), &mix, &dir, &[], &mut |step| {
+        if step != ExportStep::Publishing {
+            return true;
+        }
+        // the other one's files are a second longer
+        let mut c = Command::new(env!("CARGO_BIN_EXE_rawdawg"));
+        c.arg("--headless-render").arg(&fixture).args(["--mode", "pattern", "--tail", "1", "--output"]).arg(&mix).arg("--stems").arg(&dir);
+        let mut child = c.stdout(std::process::Stdio::null()).spawn().unwrap();
+        let written = || {
+            let in_dir = |d: &Path| std::fs::read_dir(d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&format!("rawdawg-{}-", child.id()))).count();
+            in_dir(&root) + in_dir(&dir)
+        };
+        let started = Instant::now();
+        while written() < count {
+            assert!(started.elapsed() < Duration::from_secs(60), "it never wrote its files");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(child.try_wait().unwrap().is_none(), "it waits");
+        assert!(!mix.exists());
+        other = Some(child);
+        true
+    })
+    .unwrap();
+    assert!(other.unwrap().wait().unwrap().success());
+    let sizes: std::collections::BTreeSet<u64> = files.iter().map(|f| &f.path).chain([&mix]).map(|f| std::fs::metadata(f).unwrap().len()).collect();
+    assert_eq!(sizes.len(), 1, "the mix and the stems of one render");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files.len(), "nothing else is left");
     let _ = std::fs::remove_dir_all(&root);
 }

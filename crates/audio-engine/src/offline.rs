@@ -4,6 +4,7 @@
 use crate::commands::{EngineCommand, TransportMode};
 use crate::engine::Engine;
 use crate::plan::{CompileError, compile};
+use crate::publish_lock::HeldFolders;
 use rawdawg_project::Project;
 use rawdawg_types::limits::EngineLimits;
 use rawdawg_types::units::{SampleRate, Tick};
@@ -54,7 +55,8 @@ pub struct RenderStats {
     /// Streamed-clip frames that were still missing after waiting (should be 0 offline).
     pub stream_dropouts: u64,
     /// What the file lacks, a line each: plugins the render had to do without, media files
-    /// that could not be loaded.
+    /// that could not be loaded. Only of what it was to play: what no note or clip of the chosen
+    /// pattern, song or range reaches, or mute and solo keep out, is not missing from it.
     pub left_out: Vec<String>,
     /// Files of an earlier export that this one was to replace and that could not be removed
     /// (another program has them open): what was exported is complete, but they lie beside it.
@@ -130,7 +132,8 @@ impl ExportFormat {
 pub enum ExportStep {
     /// Frames rendered, of so many.
     Rendering(usize, usize),
-    /// Files written, of so many, beside the ones they replace.
+    /// Files written, of so many, beside the ones they replace. With all of them written, it is
+    /// asked again and again while another export gives its files their names in the same folders.
     Writing(usize, usize),
     /// All are written and get their names next. The last question: after it, the export goes
     /// through or fails.
@@ -181,10 +184,7 @@ pub fn render_project_with(
     cache.sync(opts.project_dir.clone(), &project);
     let compiled = compile(&project, 1, block, &limits, &std::collections::HashMap::new(), &cache)?;
     let _stream_worker = compiled.stream_worker;
-    // hosted plugins do not run offline yet (issue #101): the file says so
-    let mut left_out: Vec<String> = compiled.missing_plugins.iter().map(|m| format!("plugin {}", m.split(" is not available").next().unwrap_or(m))).collect();
-    left_out.extend(cache.silent());
-    let plan = compiled.plan;
+    let mut plan = compiled.plan;
     let sched = match opts.mode {
         TransportMode::Pattern => &plan.pattern_schedule,
         TransportMode::Song => &plan.song_schedule,
@@ -204,6 +204,8 @@ pub fn render_project_with(
     if seconds > MAX_SECONDS {
         return Err(RenderError::TooLong { seconds, limit: MAX_SECONDS });
     }
+    // (hosted plugins do not run offline yet, issue #101: they are among what is left out)
+    let left_out = crate::left_out::of(&project, &mut plan, &cache, &crate::left_out::Range { mode: opts.mode, start_frame, end_frame, stems: stems.is_some() });
     // the file starts with the song, not with the latency of its effects: what each output is
     // late by is rendered on top and dropped from its front
     let late = (plan.output_latency + if opts.unprotected { 0 } else { plan.master_limiter.latency_frames() }) as usize;
@@ -386,9 +388,7 @@ fn each_its_own_file<'a>(paths: impl Iterator<Item = &'a Path>) -> Result<(), Re
     for path in paths {
         // the file a link names; for one that is not there yet, its place in the folder that is
         let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let folder = real.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-        if !taken.insert((folder, real.file_name().unwrap_or_default().to_string_lossy().to_lowercase())) {
+        if !taken.insert((folder_of(&real), real.file_name().unwrap_or_default().to_string_lossy().to_lowercase())) {
             return Err(not_written(path, &"two files of this export would have that name; choose another name or folder"));
         }
     }
@@ -423,6 +423,21 @@ fn write_together(
             parts.push(part.clone());
             write_audio(l, r, sample_rate, format, &part)?;
         }
+        // from here no other export changes these folders, until this one is in place or undone
+        let _held = loop {
+            let folders = folders_of(outputs, superseded);
+            if let Some(held) = HeldFolders::try_all(&folders)
+                // (a link may lead elsewhere since)
+                && folders_of(outputs, superseded) == folders
+            {
+                break held;
+            }
+            if !on_step(ExportStep::Writing(outputs.len(), outputs.len())) {
+                return Err(RenderError::Cancelled);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        each_its_own_file(outputs.iter().map(|(path, ..)| *path))?;
         if !on_step(ExportStep::Publishing) {
             return Err(RenderError::Cancelled);
         }
@@ -443,6 +458,22 @@ fn write_together(
         }
     }
     all
+}
+
+/// The folders in which files change when an export is published, each once.
+fn folders_of(outputs: &[Output<'_>], superseded: &[PathBuf]) -> Vec<PathBuf> {
+    // a link is written through: the file changes where it leads. An earlier file goes where it is
+    let written = outputs.iter().map(|(path, ..)| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+    let mut folders: Vec<PathBuf> = written.chain(superseded.iter().cloned()).map(|file| folder_of(&file)).collect();
+    folders.sort();
+    folders.dedup();
+    folders
+}
+
+/// The folder a file is in, by its one real path.
+fn folder_of(file: &Path) -> PathBuf {
+    let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf())
 }
 
 fn not_written(path: &Path, why: &dyn std::fmt::Display) -> RenderError {

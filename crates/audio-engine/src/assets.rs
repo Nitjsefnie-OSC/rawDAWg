@@ -52,8 +52,8 @@ pub struct ProjectAssetCache {
     fonts: Mutex<HashMap<AssetId, Option<Arc<SoundFont>>>>,
     infos: Mutex<HashMap<AssetId, Option<rawdawg_sampler::stream::StreamInfo>>>,
     problems: Mutex<Vec<String>>,
-    /// The problems that leave a sound out.
-    silent: Mutex<Vec<String>>,
+    /// The files that could not be loaded, what each was to be (a sample, a SoundFont), and why.
+    silent: Mutex<Vec<(AssetId, &'static str, String)>>,
 }
 
 impl ProjectAssetCache {
@@ -103,32 +103,42 @@ impl ProjectAssetCache {
         self.project_dir.as_ref()
     }
 
-    /// The media files something in the project plays that could not be loaded: it is silent
-    /// without them. (`problems` also has remarks about files that do play.)
-    pub fn silent(&self) -> Vec<String> {
-        self.silent.lock().map(|p| p.clone()).unwrap_or_default()
+    /// Why the media file `id` could not be loaded as `what`, if that was tried and failed: what
+    /// plays it is silent. (`problems` also has remarks about files that do play.)
+    pub(crate) fn why_silent(&self, id: &AssetId, what: &str) -> Option<String> {
+        self.silent.lock().ok()?.iter().find(|(i, w, _)| i == id && *w == what).map(|(.., why)| why.clone())
+    }
+
+    /// The name the user knows a media file by; its id when the project has none for it.
+    pub(crate) fn name_of(&self, id: &AssetId) -> String {
+        self.names.get(id).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| id.as_hex()[..12].to_owned())
+    }
+
+    /// A media file that is there and holds no sound at all.
+    pub(crate) fn is_empty(&self, id: &AssetId) -> bool {
+        self.sample(id).is_some_and(|s| s.frames() == 0)
     }
 
     /// Note a file that could not be loaded, by the name the user knows.
-    fn note_silent(&self, id: &AssetId, what: &str, path: &std::path::Path, why: &str) {
+    fn note_silent(&self, id: &AssetId, what: &'static str, path: &std::path::Path, why: &str) {
         let name = self.names.get(id).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| path.display().to_string());
-        self.silent_because(if path.exists() {
-            format!("{what} {name} could not be loaded: {why}")
-        } else {
-            format!("{what} {name} is missing from the project folder (relink needed)")
-        });
+        self.silent_because(
+            id,
+            what,
+            if path.exists() { format!("{what} {name} could not be loaded: {why}") } else { format!("{what} {name} is missing from the project folder (relink needed)") },
+        );
     }
 
     /// Note a sound the project plays and has no file of: only its id is known.
-    fn note_unknown(&self, id: &AssetId, what: &str) {
-        self.silent_because(format!("{what} {} is missing from the project (relink needed)", &id.as_hex()[..12]));
+    fn note_unknown(&self, id: &AssetId, what: &'static str) {
+        self.silent_because(id, what, format!("{what} {} is missing from the project (relink needed)", &id.as_hex()[..12]));
     }
 
-    fn silent_because(&self, msg: String) {
+    fn silent_because(&self, id: &AssetId, what: &'static str, msg: String) {
         if let Ok(mut p) = self.silent.lock()
-            && !p.contains(&msg)
+            && !p.iter().any(|(i, w, _)| i == id && *w == what)
         {
-            p.push(msg.clone());
+            p.push((id.clone(), what, msg.clone()));
         }
         self.note(msg);
     }
