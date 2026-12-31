@@ -71,7 +71,12 @@ controllers, design 9), the note stage, the project format, takes, how
    went down before there was a mapping. Whether the mapping is still there when the UI comes to the
    message, or when another device's press takes its place, then makes no difference (review 6577347832:
    it was asked when the message came in, used when a press came, and could be untrue by the time the UI
-   looked).
+   looked). The message remembers whether that lifted the pedal of its own rack channel
+   (`Waiting::lifted`). When it comes back because no mapping has it any more, it does not play there a
+   second time: the song may have put the pedal down in between (review 6578706743). It still lifts a
+   press of its device from before it that went down since, and it plays when nothing of it had gone out
+   (nothing was held there, or the queue was full). A pedal that a press lifted for a waiting pedal-up is
+   lifted for good too, also when that press then finds no room.
 7. A pedal (CC 64, 66 or 69) can be down on several rack channels, and each has its own newest message (review
    6569786971). A pedal-up or a reset lifts it on all of them, so it outdates the presses the UI still
    has for any; a press goes down on one, and outdates what the UI has for that one only. Each held
@@ -102,6 +107,8 @@ controllers, design 9), the note stage, the project format, takes, how
 - A hold pedal pressed on a channel is lifted there, whichever thread saw the press and the lift,
   whatever was sent to another rack channel in between, and also when a mapping made meanwhile uses the
   lift.
+- One pedal-up lifts the pedal of an instrument once, however many ways it comes. (Again only for an older
+  press of its device that reached the instrument after the first time.)
 - A key pressed after the switch plays the newly selected channel; a key still held does not move.
 - Each key press gets one release.
 - Two messages of one controller of a device reach the engine in the order the device sent them,
@@ -168,6 +175,7 @@ of 0.08 to 0.09, more than 8 s after its key or pedal was up).
 | `live_route.rs`: `a_pedal_message_the_ui_kept_goes_where_it_was_played` | another channel selected between press and lift, with the UI, without room, and with another device's press |
 | `live_route.rs`: `a_pedal_on_one_rack_channel_says_nothing_about_another` | the reviewer's order: a pedal-up for one rack channel with the UI, the next press on another without room; a press with the UI instead; another device's pedal on the first one, before the pedal-up and after it |
 | `live_route.rs`: `a_pedal_that_goes_down_ends_what_an_older_pedal_up_the_ui_still_has_is_to_end` | the reviewer's order: the old note ends while a fresh one is held, by the key and then by the new pedal; the press straight there, back from the UI first, of the same device without room, with another rack channel selected for the pedal-up, behind a late key-up; the three hold pedals; twelve orders in which the pedal comes up once or not at all |
+| `live_route.rs`: `a_pedal_up_that_a_mapping_had_lifts_the_pedal_once`, `a_pedal_up_the_ui_has_is_over_once_a_press_lifted_the_pedal_for_it` | the reviewer's order: a mapped pedal-up of A that lifts, the song's own press and note, the mapping gone, the pedal-up back; the same with nothing held, with no room in the queue, and with an older press that goes down after the lift; a press of B that lifts for A's and is dropped itself |
 | `live_route.rs`: `a_pedal_comes_up_when_it_is_let_go_whatever_becomes_of_the_mapping_that_has_the_message` | the reviewer's order: a mapped pedal-up of A, B's press, with the mapping gone before the press, after it or not at all, no room on the way to the UI, another rack channel selected; the old note ends, the new one is held; the three hold pedals; a mapped reset and a mapped press lift nothing |
 | `live_route.rs`: `every_hold_pedal_comes_up_where_it_went_down` | CC 64, 66 and 69 held on one rack channel, lifted with another selected: straight there, through the UI, by a reset; a press that the UI has, lifted before it comes back; each pedal on its own |
 | `live_route.rs`: `what_two_devices_left_to_the_ui_counts_in_the_order_it_was_played` | the reviewer's order: three pedal messages of two devices, all with the UI, back in every order the queues allow, with times that say nothing or the opposite; the pedal held before or not, on another rack channel too |
@@ -222,5 +230,7 @@ were added (a key-up placed after the press, a sostenuto of the same device with
 
 For review 6577347832 (a mapping that goes while it has a pedal-up), 13 mutations, all caught, two of them only
 after cases were added (another pedal of the same device; a press the UI has, lifted before it comes back).
+
+For review 6578706743 (that pedal-up played a second time), 6 mutations, all caught.
 
 Not run: a real keyboard and pedal (MIDI-01), a desktop (GUI-01).
