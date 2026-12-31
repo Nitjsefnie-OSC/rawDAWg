@@ -488,10 +488,10 @@ pub(crate) struct App {
 }
 
 /// Copy a media file into the project folder. A SoundFont that cannot be read is refused here,
-/// before the project has it.
-fn import_media(dir: &std::path::Path, path: &std::path::Path) -> Result<rawdawg_project::Asset, String> {
-    let sf2 = path.extension().and_then(|e| e.to_str()).and_then(rawdawg_project::assets::kind_for_extension) == Some(rawdawg_project::AssetKind::Sf2);
-    rawdawg_project::assets::import_asset_checked(dir, path, |copy| if sf2 { check_soundfont(copy) } else { Ok(()) }).map_err(|e| e.to_string())
+/// before the project has it. `known`: the project's assets.
+fn import_media(dir: &std::path::Path, path: &std::path::Path, known: &[rawdawg_project::Asset]) -> Result<rawdawg_project::assets::Imported, String> {
+    let check = |copy: &std::path::Path, kind| if kind == rawdawg_project::AssetKind::Sf2 { check_soundfont(copy) } else { Ok(()) };
+    rawdawg_project::assets::import_asset_checked(dir, path, known, check).map_err(|e| e.to_string())
 }
 
 fn check_soundfont(path: &std::path::Path) -> Result<(), String> {
@@ -1372,13 +1372,43 @@ impl App {
         self.status_line = msg;
     }
 
+    /// [`import_media`] into the open project. A sound it has, whose file was missing or damaged,
+    /// plays again.
+    fn import_media(&mut self, dir: &std::path::Path, path: &std::path::Path) -> Result<rawdawg_project::Asset, String> {
+        let imported = import_media(dir, path, &self.project.assets)?;
+        if imported.restored {
+            self.asset_restored(&imported.asset.id);
+        }
+        Ok(imported.asset)
+    }
+
+    /// The file of one of the project's assets was missing or damaged and is whole again: what
+    /// was read from it before goes, and whatever plays it is built anew (a processor carried
+    /// over into the next plan would keep the old sound, or none).
+    pub(crate) fn asset_restored(&mut self, id: &rawdawg_types::AssetId) {
+        self.files.damaged.retain(|(_, damaged)| damaged != id);
+        self.assets.forget(id);
+        self.playlist.forget_waveform(id);
+        // (the engine may play an autosave being compared: its instances are the document's)
+        let playing = self.engine_project();
+        for p in [&self.project, &playing] {
+            for i in p.channels.iter().map(|c| &c.instrument).chain(p.mixer.channels.iter().flat_map(|m| &m.inserts)) {
+                if i.format == rawdawg_project::PluginFormat::Native && rawdawg_project::commands::refers_to_asset(&i.state, id) {
+                    self.live_fingerprints.remove(&i.id);
+                    self.other_mirrors.remove(&i.id);
+                }
+            }
+        }
+        self.recompile();
+    }
+
     /// Import a file into the project's managed assets (no channel). Returns the asset id.
     pub(crate) fn import_asset_only(&mut self, path: &std::path::Path) -> Result<String, String> {
         if self.held_for_saving() || self.import_waits_for_an_edit() {
             return Err(self.status_line.clone());
         }
         let dir = self.working_dir().ok_or("No writable folder for assets")?;
-        let asset = import_media(&dir, path).map_err(|e| format!("Import failed: {e}"))?;
+        let asset = self.import_media(&dir, path).map_err(|e| format!("Import failed: {e}"))?;
         let id = asset.id.to_string();
         if self.project.assets.iter().all(|a| a.id != asset.id) {
             self.apply(Command::AddAsset { asset });
@@ -1394,7 +1424,7 @@ impl App {
             self.status_line = "No writable folder for assets".into();
             return;
         };
-        let asset = match import_media(&dir, path) {
+        let asset = match self.import_media(&dir, path) {
             Ok(a) => a,
             Err(e) => {
                 self.status_line = format!("Import failed: {e}");
@@ -2567,18 +2597,33 @@ impl App {
                     {
                         self.preview_asset(&id);
                     }
-                    let missing = self.project.assets.iter().find(|a| a.id == id).is_some_and(|a| self.asset_is_missing(a));
-                    if missing && ui.small_button("relink…").on_hover_text("The file is missing from the project folder").clicked() {
-                        self.files.relink = Some((id.clone(), String::new()));
+                    let fault = self.project.assets.iter().find(|a| a.id == id).and_then(|a| self.asset_fault(a));
+                    if let Some(fault) = fault {
+                        self.relink_button(ui, &id, fault);
                     }
                     let armed = self.playlist.place_asset.as_ref() == Some(&id);
-                    if ui.selectable_label(armed, if missing { format!("{name} (missing)") } else { name.clone() }).on_hover_text("Arm for placement in the playlist").clicked() {
+                    if ui
+                        .selectable_label(armed, fault.map_or_else(|| name.clone(), |f| format!("{name} ({})", f.label())))
+                        .on_hover_text("Arm for placement in the playlist")
+                        .clicked()
+                    {
                         self.playlist.place_asset = if armed { None } else { Some(id.clone()) };
                         if !armed {
                             self.editor_view = EditorView::Rack;
                         }
                     }
                 });
+            }
+            // SoundFonts are chosen by the channels that play them; one that needs its file is here
+            let fonts = self.project.assets.iter().filter(|a| a.kind == rawdawg_project::AssetKind::Sf2);
+            let faulty: Vec<_> = fonts.filter_map(|a| self.asset_fault(a).map(|f| (a.id.clone(), a.source_name.clone(), f))).collect();
+            for (id, name, fault) in faulty {
+                if browser_matches(&needle, &[&name]) {
+                    ui.horizontal(|ui| {
+                        self.relink_button(ui, &id, fault);
+                        ui.label(format!("{name} ({})", fault.label()));
+                    });
+                }
             }
             ui.label(egui::RichText::new("Drop a .wav/.flac/.mp3 or .sf2 onto the window, or type a path:").color(theme::TEXT_SECONDARY));
             ui.add(egui::TextEdit::singleline(&mut self.import_path).hint_text("/path/to/sound.wav").desired_width(f32::INFINITY));
