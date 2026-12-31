@@ -6,7 +6,7 @@ use super::App;
 use super::synth_panel::AuditionSource;
 use crate::theme;
 use rawdawg_dsp::processor::Processor;
-use rawdawg_synthesizer::audition::{AuditionSpec, SoundFeatures, patch_hash, render_patch};
+use rawdawg_synthesizer::audition::{Audition, AuditionSpec, SoundFeatures, patch_hash, render_patch};
 use rawdawg_synthesizer::morph;
 use rawdawg_synthesizer::mutate::{self, MutationSpec};
 use rawdawg_synthesizer::patch::Locks;
@@ -41,7 +41,7 @@ pub(crate) struct EvolveState {
     pub selected: Option<usize>,
     pub second: Option<usize>,
     pub favorites: Vec<Patch>,
-    pub cache: HashMap<u64, Vec<f32>>,
+    pub cache: HashMap<u64, Audition>,
     pub seed_counter: u64,
     pub morph_corners: [Option<Patch>; 4],
     pub morph_xy: (f32, f32),
@@ -76,7 +76,7 @@ fn make_candidate(st: &mut EvolveState, patch: Patch) -> Candidate {
     let aud = audition();
     let buf = st.cache.entry(h).or_insert_with(|| render_patch(&patch, &aud).unwrap_or_default()).clone();
     let features = if buf.is_empty() { None } else { Some(SoundFeatures::of(&buf, aud.sample_rate)) };
-    Candidate { patch, features, thumb: thumbnail(&buf) }
+    Candidate { patch, features, thumb: thumbnail(buf.louder()) }
 }
 
 /// Largest correction a level-matched preview applies, either way.
