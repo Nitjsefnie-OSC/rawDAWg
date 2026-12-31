@@ -581,10 +581,9 @@ impl Voice {
                 match &le.kind {
                     LayerKind::Additive { settings, .. } => lv.additive.reset(settings),
                     LayerKind::Granular { .. } => lv.granular.reset(self.seed ^ (age << 2) ^ li as u64),
-                    LayerKind::Pluck(s) => {
+                    LayerKind::Pluck(_) => {
                         lv.pluck.reset(self.seed ^ age ^ (li as u64) << 8);
-                        let f = rawdawg_types::units::Pitch(key.pitch).frequency_hz(440.0, 0.0);
-                        lv.pluck.pluck(s, f, velocity);
+                        lv.pluck.pluck(2f64.powf(f64::from(target_pitch - self.pitch.current()) / 12.0));
                     }
                     _ => {}
                 }
