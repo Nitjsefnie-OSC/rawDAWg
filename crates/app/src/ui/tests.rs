@@ -12259,6 +12259,99 @@ fn transpose_and_voices_show_and_take_their_real_values() {
     assert!(!row.iter().any(|t| t == "31"));
 }
 
+/// The sound the engine's synth `instance` plays.
+fn running_sound(h: &Harness, instance: rawdawg_types::InstanceId) -> rawdawg_synthesizer::Patch {
+    let (p, _) = h.engine.as_ref().unwrap().plan().processor_of(instance).expect("the synth runs");
+    rawdawg_synthesizer::Patch::from_json(&p.save_state()).unwrap()
+}
+
+/// Press a key of the first channel's instrument and keep it down.
+fn hold_a_live_note(h: &mut Harness) {
+    let channel = h.app.project.channels[0].id;
+    h.app.send(rawdawg_audio_engine::EngineCommand::Live { channel, event: TimedEvent::note_on(0, EventSource::Mouse, 0, 77, 48, 0.9) });
+    h.frame(vec![]);
+}
+
+/// Render some audio and assert that no callback of it is silent (a held note was not cut).
+fn assert_sounds_on(h: &mut Harness, when: &str) {
+    for i in 0..20 {
+        let peak = rawdawg_dsp::math::peak(&h.play_blocks(1));
+        assert!(peak > 0.005, "{when}: callback {i} is silent: {peak}");
+    }
+}
+
+#[test]
+fn voices_set_in_the_advanced_view_are_saved_and_played() {
+    // issue #124: any count typed there was saved as 1
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    h.app.synth_panel.advanced = true;
+    let instance = h.app.project.channels[0].instrument.id;
+    // up past the voices the synth was built with (a rebuild), then down and up within them:
+    // live, a held note sounds on
+    for (was, count, live) in [(32, 48, false), (48, 8, true), (8, 16, true)] {
+        hold_a_live_note(&mut h);
+        let label = h.scroll_into_view("Voices", |h| h.node("Voices"));
+        let value = h
+            .drawn_nodes()
+            .into_iter()
+            .filter(|(t, r)| *t == was.to_string() && (r.center().y - label.center().y).abs() < 6.0 && r.left() > label.right())
+            .map(|(_, r)| r)
+            .next_back()
+            .expect("the count's box");
+        pause(&mut h);
+        h.click_at(value.center(), egui::PointerButton::Primary);
+        h.frame(vec![]);
+        for _ in 0..4 {
+            h.key(egui::Key::Backspace, egui::Modifiers::NONE);
+        }
+        h.frame(vec![egui::Event::Text(count.to_string())]);
+        h.key(egui::Key::Enter, egui::Modifiers::NONE);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let saved: rawdawg_synthesizer::Patch = serde_json::from_value(h.app.project.channels[0].instrument.state.clone()).unwrap();
+        assert_eq!(saved.max_voices, count, "saved");
+        assert_eq!(running_sound(&h, instance).max_voices, count, "played");
+        if live {
+            assert_sounds_on(&mut h, &format!("{was} to {count}"));
+        }
+    }
+}
+
+#[test]
+fn a_morph_between_sounds_with_different_voice_counts_plays_and_keeps_the_nearest_ones() {
+    // issue #124: it had 1 voice anywhere but at a corner
+    let mut h = Harness::with_engine();
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let few = rawdawg_synthesizer::Patch { max_voices: 8, ..h.app.synth_mirrors[&instance].patch().clone() };
+    let many = rawdawg_synthesizer::Patch { max_voices: 40, ..few.clone() };
+    super::synth_panel::commit_patch(&mut h.app, instance, few.clone());
+    h.app.synth_panel.evolve.morph_corners = [Some(few.clone()), Some(few.clone()), Some(few), Some(many)];
+    h.app.synth_panel.evolve.show_morph = true;
+    let freeze = h.scroll_into_view("Freeze as current sound", |h| h.node("Freeze as current sound"));
+    let (near_a, near_d) = (egui::pos2(freeze.left() + 50.0, freeze.top() - 165.0), egui::pos2(freeze.left() + 180.0, freeze.top() - 60.0));
+    // the first move to D takes a rebuild for its 40 voices; the later moves are live, and a held
+    // note sounds on
+    for (at, count, live) in [(near_a, 8, false), (near_d, 40, false), (near_a, 8, true), (near_d, 40, true)] {
+        hold_a_live_note(&mut h);
+        pause(&mut h);
+        h.click_at(at, egui::PointerButton::Primary);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let (x, y) = h.app.synth_panel.evolve.morph_xy;
+        assert!(x > 0.05 && x < 0.95 && y > 0.05 && y < 0.95, "between the corners: {x}, {y}");
+        assert_eq!(running_sound(&h, instance).max_voices, count, "played at {x}, {y}");
+        if live {
+            assert_sounds_on(&mut h, &format!("at {x}, {y}"));
+        }
+    }
+    press(&mut h, "Freeze as current sound");
+    h.frame(vec![]);
+    let kept: rawdawg_synthesizer::Patch = serde_json::from_value(h.app.project.channels[0].instrument.state.clone()).unwrap();
+    assert_eq!((kept.max_voices, running_sound(&h, instance).max_voices), (40, 40));
+}
+
 #[test]
 fn export_creates_a_folder_typed_with_the_name() {
     let root = std::env::temp_dir().join(format!("rawdawg-ui-export-folder-{}", std::process::id()));

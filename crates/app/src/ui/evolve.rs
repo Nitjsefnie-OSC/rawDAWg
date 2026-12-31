@@ -570,6 +570,10 @@ fn apply_morph_live(app: &mut App, instance: InstanceId, m: &Patch) -> bool {
     if app.document_table_sender(instance).is_none() {
         return false;
     }
+    // nor one built with fewer voices than the morph has: it cannot play more (issue #124)
+    if app.voice_pools.get(&instance).is_none_or(|built| u64::from(m.max_voices) > *built) {
+        return false;
+    }
     // the running synth is changed in place from here: the engine must not take it for the
     // sound it was built from (a Cancel, or a full publish of that sound, would carry it over
     // with the morph's changes in it), so the next plan builds it anew (review 6232015963),
