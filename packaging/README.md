@@ -41,3 +41,7 @@ display brand only until the owner records a legal identity.
 stamps the tag's version into the workspace (`rawdawg --version`, package metadata and file names
 match the tag), smoke-tests each package and publishes them with `SHA256SUMS.txt` on a GitHub
 Release. Pre-release tags (`v0.2.0-rc.1`) become Debian `0.2.0~rc.1` and MSI version `0.2.0`.
+Windows Installer cannot tell builds of one version apart, so any of them replaces the installed
+one: the final release its release candidate, and also a candidate the final release. On Windows, CI
+runs `windows/test-upgrade.ps1`, which installs the MSI, another build of its version over it, and
+uninstalls.

@@ -158,6 +158,9 @@ pub(crate) struct ProjectFilesState {
     /// the Enter that chose the menu entry) does not confirm it.
     shown_dialog: Option<FileDialog>,
     shown_rename: bool,
+    /// Assets a Save As found damaged, each with the project session it was in (`App::session`).
+    /// (A file of another length than the project says shows without it: `App::asset_fault`.)
+    pub damaged: Vec<(u64, rawdawg_types::AssetId)>,
     /// Relink: asset id → path typed by the user.
     pub relink: Option<(rawdawg_types::AssetId, String)>,
     /// The recovery offer's Compare view: the chosen autosave (`recovery_selected`), what it
@@ -1107,6 +1110,7 @@ impl App {
                 self.save_prefs();
                 self.assets.sync(self.project_path.clone(), &self.project);
                 self.files.error = None;
+                self.files.damaged.clear(); // (every file it has was read and is whole)
                 self.files.dialog = None;
                 let (said, kept) = disposal(&old);
                 self.status_line = format!("Saved as {}{said}", dst.display());
@@ -1127,6 +1131,12 @@ impl App {
                 // (a replace that could not put the old project back keeps both: the notice shows
                 // them with what else is left over there)
                 self.files.error = Some(e.to_string());
+                // the browser marks the sound the save names, and offers to relink it
+                if let rawdawg_project::PersistError::Damaged { rel, .. } = &e
+                    && let Some(asset) = self.project.assets.iter().find(|a| a.path == *rel)
+                {
+                    self.files.damaged.push((session, asset.id.clone()));
+                }
                 Err(e)
             }
         }
@@ -1456,7 +1466,8 @@ impl App {
 
     /// What was played or turned meanwhile (automation, a controller, a plugin window) waits for an
     /// edit that is open (a drag, the quantize preview) to go into the project. Says so when it does.
-    fn work_waits_for_an_edit(&mut self) -> bool {
+    #[must_use]
+    pub(crate) fn work_waits_for_an_edit(&mut self) -> bool {
         let waiting = super::automation::capture_in_progress(self) || !self.midi_dirty.is_empty() || !self.plugin_editor_edits.is_empty();
         if !waiting || !self.history.gesture_active() {
             return false;
@@ -1688,10 +1699,10 @@ impl App {
         false
     }
 
-    /// Relink a missing asset: same content restores the file; different content replaces
+    /// Relink a missing or damaged asset: same content restores the file; different content replaces
     /// the asset and rewrites every reference (undoable).
     pub(crate) fn relink_asset(&mut self, id: &rawdawg_types::AssetId, source: &Path) {
-        if self.import_waits_for_an_edit() {
+        if self.held_for_saving() || self.import_waits_for_an_edit() {
             return;
         }
         if let Some(r) = &self.files.read_only {
@@ -1699,16 +1710,32 @@ impl App {
             return;
         }
         let Some(dir) = self.working_dir() else { return };
-        match super::import_media(&dir, source) {
-            Ok(asset) if &asset.id == id => {
-                self.assets.sync(self.project_path.clone(), &self.project);
-                self.recompile();
-                self.status_line = format!("Relinked {} (same content)", asset.source_name);
+        match super::import_media(&dir, source, &self.project.assets) {
+            // (also when its file was whole already: it may have been put back by hand)
+            Ok(i) if &i.asset.id == id => {
+                self.asset_restored(id);
+                self.status_line = format!("Relinked {} (same content)", i.asset.source_name);
             }
-            Ok(asset) => {
-                let name = asset.source_name.clone();
-                if self.try_apply(Command::ReplaceAsset { old: id.clone(), new: asset }) {
-                    self.status_line = format!("Replaced the missing asset with {name} (different content; undoable)");
+            Ok(i) => {
+                if i.restored {
+                    self.asset_restored(&i.asset.id);
+                }
+                // what plays one kind of file cannot play another (an impulse response is a sound)
+                let kind = |a: &rawdawg_project::Asset| match a.kind {
+                    rawdawg_project::AssetKind::Audio | rawdawg_project::AssetKind::ImpulseResponse => "a sound",
+                    rawdawg_project::AssetKind::Sf2 => "a SoundFont",
+                    rawdawg_project::AssetKind::Midi => "a MIDI file",
+                    rawdawg_project::AssetKind::Other => "another kind of file",
+                };
+                if let Some(old) = self.project.assets.iter().find(|a| a.id == *id)
+                    && kind(old) != kind(&i.asset)
+                {
+                    self.status_line = format!("Nothing was relinked: {} is {}, and {} is {}", i.asset.source_name, kind(&i.asset), old.source_name, kind(old));
+                    return;
+                }
+                let name = i.asset.source_name.clone();
+                if self.try_apply(Command::ReplaceAsset { old: id.clone(), new: i.asset }) {
+                    self.status_line = format!("Replaced the asset with {name} (different content; undoable)");
                 }
             }
             Err(e) => self.status_line = format!("Relink failed: {e}"),
@@ -1716,10 +1743,42 @@ impl App {
         self.files.relink = None;
     }
 
-    pub(crate) fn asset_is_missing(&self, asset: &rawdawg_project::Asset) -> bool {
-        match &self.project_path {
-            Some(dir) => rawdawg_project::assets::asset_path(dir, asset).is_none_or(|p| !p.is_file()),
-            None => true,
+    /// What is wrong with an asset's file, as far as one look at it says (it is asked every
+    /// frame): damage that keeps the length is known once a Save As has read the file.
+    pub(crate) fn asset_fault(&self, asset: &rawdawg_project::Asset) -> Option<AssetFault> {
+        let path = self.project_path.as_ref().and_then(|dir| rawdawg_project::assets::asset_path(dir, asset));
+        match path.and_then(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file()) {
+            None => Some(AssetFault::Missing),
+            Some(m) if m.len() != asset.bytes => Some(AssetFault::Damaged),
+            Some(_) => self.files.damaged.iter().any(|(s, id)| *s == self.session && *id == asset.id).then_some(AssetFault::Damaged),
+        }
+    }
+
+    /// The browser's "relink…" of an asset whose file is missing or damaged.
+    pub(crate) fn relink_button(&mut self, ui: &mut egui::Ui, id: &rawdawg_types::AssetId, fault: AssetFault) {
+        let why = match fault {
+            AssetFault::Missing => "The file is missing from the project folder",
+            AssetFault::Damaged => "The file in the project folder is damaged",
+        };
+        if ui.small_button("relink…").on_hover_text(why).clicked() {
+            self.files.relink = Some((id.clone(), String::new()));
+        }
+    }
+}
+
+/// What is wrong with an asset's file in the project folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AssetFault {
+    Missing,
+    /// Not the content the project refers to (cut short, changed).
+    Damaged,
+}
+
+impl AssetFault {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            AssetFault::Missing => "missing",
+            AssetFault::Damaged => "damaged",
         }
     }
 }
@@ -2169,10 +2228,12 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     }
     // ---- relink
     if let Some((id, mut path)) = app.files.relink.clone() {
-        let name = app.project.assets.iter().find(|a| a.id == id).map(|a| a.source_name.clone()).unwrap_or_default();
+        let asset = app.project.assets.iter().find(|a| a.id == id);
+        let name = asset.map(|a| a.source_name.clone()).unwrap_or_default();
+        let fault = asset.and_then(|a| app.asset_fault(a)).unwrap_or(AssetFault::Missing).label();
         let mut open = true;
         egui::Window::new("Relink asset").open(&mut open).collapsible(false).show(ctx, |ui| {
-            ui.label(format!("“{name}” is missing. Pick the file (same content restores it; different content replaces it everywhere, undoable):"));
+            ui.label(format!("“{name}” is {fault}. Pick the file (same content restores it; different content replaces it everywhere, undoable):"));
             if ui.add(egui::TextEdit::singleline(&mut path).hint_text("/path/to/file.wav").desired_width(f32::INFINITY)).changed() {
                 app.files.relink = Some((id.clone(), path.clone()));
             }

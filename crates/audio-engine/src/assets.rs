@@ -95,6 +95,14 @@ impl ProjectAssetCache {
         }
     }
 
+    /// The file of `id` is another one than was read (it was restored): what is kept of it, also
+    /// that it could not be read, goes, and the next use reads the file.
+    pub fn forget(&self, id: &AssetId) {
+        self.samples.lock().map(|mut m| m.remove(id)).ok();
+        self.fonts.lock().map(|mut m| m.remove(id)).ok();
+        self.infos.lock().map(|mut m| m.remove(id)).ok();
+    }
+
     pub fn project_dir(&self) -> Option<&PathBuf> {
         self.project_dir.as_ref()
     }

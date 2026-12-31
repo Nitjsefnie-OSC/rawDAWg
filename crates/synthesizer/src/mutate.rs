@@ -29,7 +29,8 @@ use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping};
 /// 4: a structural change that would lose a locked wave or parameter is left out (issue #132).
 /// 5: Breed blends the modulation routes both parents have and takes any other whole or not at
 /// all, instead of joining the source of one with the target of another (issue #133).
-pub const ALGORITHM_VERSION: u32 = 5;
+/// 6: a child of parents with different voice counts has one of theirs, not 1 (issue #124).
+pub const ALGORITHM_VERSION: u32 = 6;
 /// Bounded candidate attempts before falling back to a smaller mutation.
 pub const MAX_ATTEMPTS: u32 = 8;
 
@@ -533,11 +534,11 @@ mod tests {
         for seed in 0..20u64 {
             for locks in [Locks::default(), unlocked.clone()] {
                 let child = mutate_once(&old, seed, 60.0, &locks);
-                assert_eq!((child.mutation.algorithm_version, child.mutation.seed), (5, seed));
-                assert_eq!(breed(&old, &child, seed, &locks).mutation.algorithm_version, 5);
+                assert_eq!((child.mutation.algorithm_version, child.mutation.seed), (6, seed));
+                assert_eq!(breed(&old, &child, seed, &locks).mutation.algorithm_version, 6);
             }
             let r = evolve(&old, 9, 1, seed as u32, 80.0, &Locks::default(), None);
-            assert_eq!(r.patch.mutation.algorithm_version, 5, "evolve {seed}");
+            assert_eq!(r.patch.mutation.algorithm_version, 6, "evolve {seed}");
         }
         // chaos 0 changes nothing, so the sound stays what it was
         assert_eq!(mutate(&old, &spec(5, 0.0)).patch.mutation.algorithm_version, 1);
@@ -587,6 +588,9 @@ mod tests {
                     let child = mutate_once(&parent, seed, chaos, &locks);
                     all += &decisions(&parent, &child);
                     all += &decisions(&parent, &breed(&parent, &child, seed, &locks));
+                    // (a mutation keeps the voice count, so this parent is given another)
+                    let fewer_voices = Patch { max_voices: 8, ..child };
+                    all += &decisions(&parent, &breed(&parent, &fewer_voices, seed, &locks));
                 }
             }
         }
@@ -594,7 +598,7 @@ mod tests {
         let hash = all.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         assert_eq!(
             (ALGORITHM_VERSION, hash),
-            (5, 0x978e_b7ec_a7e6_c115),
+            (6, 0x1840_33a7_9964_e84d),
             "the same seeds now give other sounds: bump ALGORITHM_VERSION, say what changed in its comment, and pin the new hash"
         );
     }
@@ -1023,6 +1027,25 @@ mod tests {
                 assert_eq!(read(c, ParamId(params::LAYER_BASE + offset)), read(&a, ParamId(params::LAYER_BASE + offset)), "parameter {offset}");
             }
         }
+    }
+
+    #[test]
+    fn a_child_has_the_voice_count_of_one_of_its_parents() {
+        // issue #124: it always had 1 when they differed
+        let (a, b) = (Patch::default(), Patch { max_voices: 8, ..Patch::default() });
+        let of = |locks: &Locks| {
+            (0..100u64)
+                .filter(|seed| {
+                    let count = breed(&a, &b, *seed, locks).max_voices;
+                    assert!(count == 32 || count == 8, "seed {seed}: {count}");
+                    count == 32
+                })
+                .count()
+        };
+        assert!((30..=70).contains(&of(&Locks::default())), "{}", of(&Locks::default()));
+        let mut locked = Locks::default();
+        locked.set_param(params::MAX_VOICES, true);
+        assert_eq!(of(&locked), 100, "a locked count is the active parent's");
     }
 
     fn with_routes(routes: &[ModRoute]) -> Patch {

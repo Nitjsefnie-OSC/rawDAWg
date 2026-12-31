@@ -261,6 +261,8 @@ pub struct PluckState {
     write: usize,
     /// One-pole damping filter state.
     lp: f32,
+    /// Struck, and not a sample of it played yet: how far the string still glides (a ratio).
+    struck: Option<f64>,
     excite_remaining: u32,
     rng: DeterministicRng,
     sample_rate: f64,
@@ -270,19 +272,23 @@ impl PluckState {
     /// Allocates a delay line long enough for 20 Hz at this sample rate.
     pub fn new(sample_rate: f64, seed: u64) -> Self {
         let len = (sample_rate / 20.0).ceil() as usize + 4;
-        Self { delay: vec![0.0; len], write: 0, lp: 0.0, excite_remaining: 0, rng: DeterministicRng::new(seed, 0x9C), sample_rate }
+        Self { delay: vec![0.0; len], write: 0, lp: 0.0, struck: None, excite_remaining: 0, rng: DeterministicRng::new(seed, 0x9C), sample_rate }
     }
     pub fn reset(&mut self, seed: u64) {
         self.delay.fill(0.0);
         self.write = 0;
         self.lp = 0.0;
+        self.struck = None;
         self.excite_remaining = 0;
         self.rng = DeterministicRng::new(seed, 0x9C);
     }
-    /// Start a pluck: an excitation burst one period long is injected into the loop.
-    pub fn pluck(&mut self, _s: &PluckSettings, freq_hz: f64, _velocity: f32) {
-        let period = (self.sample_rate / freq_hz.max(20.0)) as u32;
-        self.excite_remaining = period.max(2);
+    /// Start a pluck: an excitation burst one period of the note long is injected into the loop.
+    /// The period is measured at the first sample, from the frequency the string really has then
+    /// (octave, transposition, A4, bend, modulation) times `glide`, what is left of a glide to the
+    /// note (1 without one). So how full the loop gets, which is how loud the note is, does not
+    /// depend on what tunes it (issue #134).
+    pub fn pluck(&mut self, glide: f64) {
+        self.struck = Some(glide);
     }
     /// The next sample. The excitation is at full strength: a note's loudness is its velocity
     /// curve's and its volume's, as for every other generator (review 6388767501: the burst was
@@ -291,11 +297,15 @@ impl PluckState {
     #[inline]
     pub fn next(&mut self, s: &PluckSettings, freq_hz: f64) -> f32 {
         let n = self.delay.len();
+        let period_at = |hz: f64| self.sample_rate / hz.clamp(20.0, self.sample_rate * 0.45);
+        if let Some(glide) = self.struck.take() {
+            self.excite_remaining = period_at(freq_hz * glide) as u32;
+        }
         // loop filter: one-pole low-pass whose DC group delay is (1-c)/c samples;
         // the delay line is shortened by that amount so the pitch stays in tune
         let coeff = (0.02 + 0.9 * s.brightness).clamp(0.02, 0.98);
         let group_delay = (1.0 - coeff) / coeff;
-        let period = (self.sample_rate / freq_hz.clamp(20.0, self.sample_rate * 0.45)) as f32 - group_delay;
+        let period = period_at(freq_hz) as f32 - group_delay;
         let period = period.clamp(2.0, (n - 2) as f32);
         let int_delay = period.floor() as usize;
         let frac = period - int_delay as f32;
@@ -515,10 +525,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pluck_excites_the_string_for_one_period_of_its_note() {
+        let s = PluckSettings::default();
+        for (hz, glide, note) in [(220.0, 1.0, 220.0), (55.0, 4.0, 220.0), (880.0, 0.25, 220.0), (5.0, 1.0, 20.0), (40_000.0, 1.0, SR * 0.45)] {
+            let mut st = PluckState::new(SR, 3);
+            st.pluck(glide);
+            st.next(&s, hz);
+            assert_eq!(st.excite_remaining + 1, (SR / note) as u32, "{hz} Hz gliding by {glide}");
+            // measured once: a bend after the attack does not lengthen it
+            st.next(&s, hz * 0.5);
+            assert_eq!(st.excite_remaining + 2, (SR / note) as u32);
+        }
+    }
+
+    #[test]
     fn pluck_decays_to_silence_and_is_in_tune() {
         let s = PluckSettings::default();
         let mut st = PluckState::new(SR, 3);
-        st.pluck(&s, 220.0, 1.0);
+        st.pluck(1.0);
         let buf: Vec<f32> = (0..96_000).map(|_| st.next(&s, 220.0)).collect();
         assert!(buf.iter().all(|v| v.is_finite()));
         let early = rawdawg_dsp::math::rms(&buf[2000..12_000]);
@@ -529,7 +553,7 @@ mod tests {
         assert!((f - 220.0).abs() < 2.0, "pluck pitch {f}");
         // fractional delay keeps tuning at a non-integer period
         let mut st2 = PluckState::new(SR, 3);
-        st2.pluck(&s, 441.3, 1.0);
+        st2.pluck(1.0);
         let b2: Vec<f32> = (0..48_000).map(|_| st2.next(&s, 441.3)).collect();
         let f2 = fundamental_frequency(&b2[1000..30_000], SR, 0.15);
         assert!((f2 - 441.3).abs() < 2.0, "fractional tuning {f2}");

@@ -158,8 +158,10 @@ third-party instrument hosted in rawDAWg.
 
 ### Packaging (PLAT-04) — PARTIAL
 
-CI builds and uploads the deb, the MSI and the portable zip. Installing and uninstalling them on
-clean Ubuntu 24.04 and Windows 11 machines is NOT RUN. Signing is an owner decision.
+CI builds and uploads the deb, the MSI and the portable zip, and on its Windows Server 2022 machine
+installs the MSI, replaces it with another build of its version and uninstalls it. Installing and
+uninstalling the packages on clean Ubuntu 24.04 and Windows 11 machines is NOT RUN, and neither is
+installing a release over an older release. Signing is an owner decision.
 
 ### Reference-workload benchmark (QUAL-04, TESTING §4) — PARTIAL
 

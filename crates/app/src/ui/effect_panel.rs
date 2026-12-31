@@ -101,7 +101,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId) {
                     let state: serde_json::Value =
                         app.other_mirrors.get(&instance_id).map(|m| serde_json::from_slice(&m.save_state()).unwrap_or(serde_json::Value::Null)).unwrap_or(serde_json::Value::Null);
                     let manifest = rawdawg_project::preset::PresetManifest::new_effect(&name, &type_id, state);
-                    app.status_line = match super::presets::write_preset_file(app.synth_panel.presets.dir.as_deref(), &path, &manifest) {
+                    app.status_line = match super::presets::write_preset_file(app.synth_panel.presets.dir.as_deref(), &path, &manifest, &[]) {
                         Ok(()) => format!("Saved effect preset {}", path.display()),
                         Err(rawdawg_project::preset::PresetError::InLibrary) => {
                             "Not saved: that is the synth preset library folder. Choose another folder for effect presets".into()
