@@ -381,6 +381,36 @@ fn stem_files(project: &Project, format: ExportFormat, dir: &Path) -> Vec<StemFi
     files
 }
 
+/// Where an output goes: a link keeps pointing at the file it names, and that file is written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Destination {
+    /// The file that is written, by the real path of its folder. It may not be there: also one that a
+    /// link names, which another export may just have set aside.
+    file: PathBuf,
+    /// The folders of the links on the way to it.
+    links: Vec<PathBuf>,
+}
+
+impl Destination {
+    fn of(path: &Path) -> Result<Self, RenderError> {
+        let in_real_folder = |file: PathBuf| file.file_name().map(|name| folder_of(&file).join(name)).unwrap_or(file);
+        let (mut file, mut links) = (in_real_folder(path.to_path_buf()), Vec::new());
+        // (as many links in a row as Linux follows)
+        for _ in 0..40 {
+            if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_symlink()) {
+                // (a name can have another form, on Windows)
+                return Ok(Self { file: std::fs::canonicalize(&file).unwrap_or(file), links });
+            }
+            // (one that has just been replaced is looked at again)
+            let Ok(to) = std::fs::read_link(&file) else { continue };
+            let folder = folder_of(&file);
+            file = in_real_folder(folder.join(to));
+            links.push(folder);
+        }
+        Err(not_written(path, &"the link there leads to no file"))
+    }
+}
+
 /// Where a file is: its folder and its name there. Two paths to one file are equal, also where the
 /// folder has two names that no link explains (a bind mount), and while the folder is still to be made.
 struct Spot {
@@ -392,11 +422,10 @@ struct Spot {
 }
 
 impl Spot {
-    fn of(path: &Path, place_of: &dyn Fn(&Path) -> Option<Place>) -> Self {
-        // the file a link names; for one that is not there yet, its place in the folder that is
-        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let folder = folder_of(&real);
-        Self { place: place_of(&folder), folder, name: real.file_name().unwrap_or_default().to_owned() }
+    /// Of a [`Destination::file`].
+    fn of(file: &Path, place_of: &dyn Fn(&Path) -> Option<Place>) -> Self {
+        let folder = folder_of(file);
+        Self { place: place_of(&folder), folder, name: file.file_name().unwrap_or_default().to_owned() }
     }
 
     fn same_folder(&self, other: &Self) -> bool {
@@ -414,7 +443,7 @@ fn place_of(folder: &Path) -> Option<Place> {
 fn each_its_own_file<'a>(paths: impl Iterator<Item = &'a Path>, place_of: &dyn Fn(&Path) -> Option<Place>) -> Result<(), RenderError> {
     let mut taken: std::collections::HashMap<String, Vec<Spot>> = std::collections::HashMap::new();
     for path in paths {
-        let spot = Spot::of(path, place_of);
+        let spot = Spot::of(&Destination::of(path)?.file, place_of);
         let same_name = taken.entry(spot.name.to_string_lossy().to_lowercase()).or_default();
         if same_name.iter().any(|other| other.same_folder(&spot)) {
             return Err(not_written(path, &"two files of this export would have that name; choose another name or folder"));
@@ -453,13 +482,13 @@ fn write_together(
             write_audio(l, r, sample_rate, format, &part)?;
         }
         // from here no other export changes these folders, until this one is in place or undone
-        let _held = loop {
-            let folders = folders_of(outputs, superseded);
-            if let Some(held) = HeldFolders::try_all(&folders)
+        let (destinations, _held) = loop {
+            let destinations = destinations_of(outputs)?;
+            if let Some(held) = HeldFolders::try_all(&folders_of(&destinations, superseded))
                 // (a link may lead elsewhere since)
-                && folders_of(outputs, superseded) == folders
+                && destinations_of(outputs)? == destinations
             {
-                break held;
+                break (destinations, held);
             }
             if !on_step(ExportStep::Writing(outputs.len(), outputs.len())) {
                 return Err(RenderError::Cancelled);
@@ -471,7 +500,8 @@ fn write_together(
             return Err(RenderError::Cancelled);
         }
         let mut publication = Publication::default();
-        match publication.publish(parts.iter().zip(outputs).map(|(part, (path, ..))| (part.as_path(), *path)), superseded) {
+        let files = parts.iter().zip(outputs).zip(&destinations).map(|((part, (path, ..)), to)| (part.as_path(), *path, to.file.as_path()));
+        match publication.publish(files, superseded) {
             Ok(()) => Ok(publication.finish()),
             Err(e) => Err(publication.undo(e)),
         }
@@ -489,11 +519,16 @@ fn write_together(
     all
 }
 
-/// The folders in which files change when an export is published, each once.
-fn folders_of(outputs: &[Output<'_>], superseded: &[PathBuf]) -> Vec<PathBuf> {
-    // a link is written through: the file changes where it leads. An earlier file goes where it is
-    let written = outputs.iter().map(|(path, ..)| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
-    let mut folders: Vec<PathBuf> = written.chain(superseded.iter().cloned()).map(|file| folder_of(&file)).collect();
+/// Where each of `outputs` goes.
+fn destinations_of(outputs: &[Output<'_>]) -> Result<Vec<Destination>, RenderError> {
+    outputs.iter().map(|(path, ..)| Destination::of(path)).collect()
+}
+
+/// The folders to hold while an export is published, each once: those in which files change, and those
+/// of the links that lead there. (An earlier file goes where it is.)
+fn folders_of(destinations: &[Destination], superseded: &[PathBuf]) -> Vec<PathBuf> {
+    let written = destinations.iter().flat_map(|to| to.links.iter().cloned().chain([folder_of(&to.file)]));
+    let mut folders: Vec<PathBuf> = written.chain(superseded.iter().map(|old| folder_of(old))).collect();
     folders.sort();
     folders.dedup();
     folders
@@ -539,7 +574,8 @@ struct Publication {
 }
 
 impl Publication {
-    fn publish<'a>(&mut self, files: impl Iterator<Item = (&'a Path, &'a Path)>, superseded: &[PathBuf]) -> Result<(), RenderError> {
+    /// `files`: each written file, the path it was asked for at, and where that leads ([`Destination`]).
+    fn publish<'a>(&mut self, files: impl Iterator<Item = (&'a Path, &'a Path, &'a Path)>, superseded: &[PathBuf]) -> Result<(), RenderError> {
         // the superseded go before the new ones get their names: on a file system that ignores
         // case, one of them may be the same file under another spelling. One that cannot be moved
         // stays (another program has it open) and is named ([`Self::finish`]), unless a new file
@@ -558,17 +594,14 @@ impl Publication {
                 }
             }
         }
-        for (part, path) in files {
-            // a link keeps pointing at the file it names
-            let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        for (part, path, target) in files {
             if target.is_dir() {
                 return Err(not_written(path, &"a folder has that name"));
             }
-            // (also a link to a file that is gone)
-            if std::fs::symlink_metadata(&target).is_ok() {
+            if std::fs::symlink_metadata(target).is_ok() {
                 // (moved, or copied where only the file itself may be written)
-                let moved = new_file_beside(&target, "old").ok().filter(|to| {
-                    let moved = std::fs::rename(&target, to).is_ok();
+                let moved = new_file_beside(target, "old").ok().filter(|to| {
+                    let moved = std::fs::rename(target, to).is_ok();
                     if !moved {
                         let _ = std::fs::remove_file(to);
                     }
@@ -578,17 +611,17 @@ impl Publication {
                     Some(to) => to,
                     None => {
                         let to = new_file_beside(path, "old").map_err(|e| not_written(path, &e))?;
-                        if let Err(e) = std::fs::copy(&target, &to) {
+                        if let Err(e) = std::fs::copy(target, &to) {
                             let _ = std::fs::remove_file(&to);
                             return Err(not_written(path, &e));
                         }
                         to
                     }
                 };
-                self.aside.push((target.clone(), to));
+                self.aside.push((target.to_path_buf(), to));
             }
-            self.placed.push(target.clone());
-            move_file(part, &target).map_err(|e| not_written(path, &e))?;
+            self.placed.push(target.to_path_buf());
+            move_file(part, target).map_err(|e| not_written(path, &e))?;
         }
         Ok(())
     }
@@ -598,7 +631,7 @@ impl Publication {
     fn finish(self) -> Vec<PathBuf> {
         let new: Vec<Spot> = if self.stuck.is_empty() { Vec::new() } else { self.placed.iter().map(|p| Spot::of(p, &place_of)).collect() };
         let stuck = self.stuck.into_iter().filter(|old| {
-            let old = Spot::of(old, &place_of);
+            let old = Spot::of(&std::fs::canonicalize(old).unwrap_or_else(|_| old.clone()), &place_of);
             !new.iter().any(|new| new.name == old.name && new.same_folder(&old))
         });
         let aside = self.aside.into_iter().map(|(_, aside)| aside).filter(|aside| std::fs::remove_file(aside).is_err());
@@ -743,6 +776,87 @@ mod tests {
         // where the place cannot be told, the paths still count
         let paths_only = |a: PathBuf, b: PathBuf| each_its_own_file([a.as_path(), b.as_path()].into_iter(), &|_| None).is_ok();
         assert!(!paths_only(there.join("a.wav"), there.join("a.wav")) && paths_only(there.join("a.wav"), other.join("a.wav")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Review of 2026-12-31 (6574113011): while an export had the file of a link set aside, the link led
+    /// nowhere, and a second one held the link's folder, not the file's, and put its file in the link's place.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_to_a_link_waits_for_the_one_that_has_its_file_set_aside() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("rawdawg-link-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let [a, b, c] = ["a", "b", "c"].map(|n| root.join(n));
+        [&a, &b, &c].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
+        let file = b.join("mix.wav");
+        symlink(&file, a.join("mix.wav")).unwrap();
+        // the same file by a link to that link, relative
+        symlink("../a/mix.wav", c.join("song.wav")).unwrap();
+        let sound = [0.5f32; 8];
+        let export = |path: &Path, on_step: OnStep<'_>| write_together(&[(path, &sound, &sound)], None, &[], 48_000, ExportFormat::Wav(WavFormat::Pcm16), on_step);
+        let names = |folder: &Path| std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        // whichever path each of them has; the first gives up, or goes through
+        let paths = [a.join("mix.wav"), c.join("song.wav"), file.clone()];
+        for (first, second) in paths.iter().flat_map(|f| paths.iter().map(move |s| (f, s))) {
+            for goes_through in [false, true] {
+                let case = format!("{} then {}, {goes_through}", first.display(), second.display());
+                std::fs::write(&file, b"earlier").unwrap();
+                let to = Destination::of(first).unwrap();
+                let held = HeldFolders::try_all(&folders_of(std::slice::from_ref(&to), &[])).expect("free");
+                // stopped once the earlier file is set aside: what it was to put there is missing
+                let mut publication = Publication::default();
+                let stopped = publication.publish([(root.join("missing").as_path(), first.as_path(), to.file.as_path())].into_iter(), &[]).unwrap_err();
+                assert!(!file.exists() && names(&b).iter().any(|n| n.ends_with(".old")), "{case}");
+                let (waits, waiting) = std::sync::mpsc::channel();
+                std::thread::scope(|s| {
+                    let second_one = s.spawn(move || {
+                        let mut published = false;
+                        export(second, &mut |step| {
+                            published |= step == ExportStep::Publishing;
+                            if step == ExportStep::Writing(1, 1) || published {
+                                let _ = waits.send(published);
+                            }
+                            true
+                        })
+                    });
+                    for _ in 0..3 {
+                        assert!(!waiting.recv().unwrap(), "{case}: it waits");
+                    }
+                    if goes_through {
+                        std::fs::write(&file, b"the first one").unwrap();
+                        assert!(publication.finish().is_empty());
+                    } else {
+                        publication.undo(stopped);
+                        assert_eq!(std::fs::read(&file).unwrap(), b"earlier", "{case}");
+                    }
+                    drop(held);
+                    assert!(second_one.join().unwrap().unwrap().is_empty());
+                });
+                assert!(a.join("mix.wav").is_symlink() && c.join("song.wav").is_symlink(), "{case}: the links stay");
+                assert!(!file.is_symlink() && std::fs::read(&file).unwrap().starts_with(b"RIFF"), "{case}: the last one is there");
+                assert_eq!([names(&a), names(&b), names(&c)].concat(), ["mix.wav", "mix.wav", "song.wav"], "{case}: nothing else is left");
+            }
+        }
+        // the folders of all three are held for it, whether the file is there or not
+        for there in [true, false] {
+            let to = Destination::of(&c.join("song.wav")).unwrap();
+            let folders = folders_of(std::slice::from_ref(&to), &[]);
+            assert_eq!(folders, [&a, &b, &c].map(|d| std::fs::canonicalize(d).unwrap()), "there: {there}");
+            let _ = std::fs::remove_file(&file);
+        }
+        // a link to a file that is gone gets it back, and two of them are one file
+        assert!(each_its_own_file([a.join("mix.wav"), c.join("song.wav")].iter().map(PathBuf::as_path), &place_of).is_err());
+        export(&c.join("song.wav"), &mut |_| true).unwrap();
+        assert!(c.join("song.wav").is_symlink() && a.join("mix.wav").is_symlink() && file.is_file());
+        // links in a circle, and one into a folder that is not there: said, and nothing is changed
+        for (name, to) in [("circle.wav", "circle.wav"), ("lost.wav", "../gone/mix.wav")] {
+            symlink(to, a.join(name)).unwrap();
+            assert!(export(&a.join(name), &mut |_| true).unwrap_err().to_string().contains(name));
+            assert!(a.join(name).is_symlink());
+            std::fs::remove_file(a.join(name)).unwrap();
+        }
+        assert_eq!(names(&a), ["mix.wav"]);
         let _ = std::fs::remove_dir_all(root);
     }
 }

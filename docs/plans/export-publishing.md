@@ -14,8 +14,12 @@ formats, MIDI export, and `render_project_to_wav`, the bare renderer that `xtask
 1. An export writes all its files under temporary names beside the ones they replace, and gives them
    their names at the end (`Publication`). Files of an earlier export are set aside until then, and
    come back when a step fails.
-2. For that last step it holds every folder in which a file changes (`publish_lock::HeldFolders`),
-   from the check of the destinations to the end of the commit or the rollback. Another export that
+2. Where each file goes is worked out once (`Destination`): a link is followed to the file it names,
+   whether that is there or not, as another export may just have it set aside (review 6574113011). The
+   file is written there, put back there, and the link stays. A link into a folder that is not there, or
+   in a circle, is an error, and nothing is changed.
+   For that last step it holds every folder in which a file changes, and those of the links that
+   lead there (`publish_lock::HeldFolders`), from the check of the destinations to the end of the commit or the rollback. Another export that
    needs one of the folders waits, whether it runs in this window, in another one or from the command
    line, and can be cancelled meanwhile. All folders are taken or none, so two exports never wait for
    each other. On Linux the folder itself is locked (`flock`), on Windows a file in it,
@@ -49,7 +53,8 @@ formats, MIDI export, and `render_project_to_wav`, the bare renderer that `xtask
 
 Two exports at once, with the same or overlapping destinations, from one or more processes of one or
 more users; one that fails or is cancelled at any step while the other waits; a process that is killed
-while it holds the folders; a destination that is a link; a folder known under two names, by a link
+while it holds the folders; a destination that is a link, or a link to a link, also while its file is set aside by another export or
+gone; a folder known under two names, by a link
 or a mount; a file of
 the user's with the name of the Windows lock.
 
@@ -71,6 +76,7 @@ the user's with the name of the Windows lock.
 | Test | What it covers |
 |---|---|
 | `two_exports_to_the_same_files_leave_the_whole_of_one_of_them` | two exports in one process, the first held at its last step: it goes through, or gives up; a third is cancelled while it waits, and one to another folder is not held up |
+| `offline.rs`: `an_export_to_a_link_waits_for_the_one_that_has_its_file_set_aside` | two exports to one file by its path, a link and a link to that link (relative), each pair, the first stopped once it has the earlier file set aside, then through or undone; a link whose file is gone, two of those; a circle; a folder that is not there |
 | `a_render_waits_while_another_process_puts_its_files_in_the_same_folders` | the same with the program as the second process |
 | `a_folder_is_held_by_one_at_a_time_and_nothing_is_left_in_it` | all folders or none; one folder under two names |
 | `an_export_whose_files_would_be_one_is_refused_before_it_starts`, `offline.rs`: `two_paths_to_one_folder_that_no_link_explains_are_one_folder` | the mix named like a stem: in a folder that is there or not, by case, `..`, a link to the folder or the file; a second path without a link (simulated) |
@@ -84,4 +90,7 @@ runs on Linux, all caught.
 
 For review 6572903255 (one folder through a mount), 9 mutations, all caught.
 
-Not run: exports to a network folder; the Windows lock outside CI.
+For review 6574113011 (a link whose file is set aside), 9 mutations, all caught.
+
+Not run: exports to a network folder; the Windows lock outside CI. HL-14 passes on the development machine; it is
+`BLOCKED` in CI, where Ubuntu 24.04 lets no ordinary user mount a folder.
