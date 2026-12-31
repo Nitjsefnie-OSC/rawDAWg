@@ -578,6 +578,46 @@ fn unison_widens_stereo_image_and_normalizes_gain() {
     assert!(loud2 < loud1 * 2.0, "unison does not multiply loudness: {loud1} vs {loud2}");
 }
 
+/// A modulation route to Pan places every generator, not only the ones with unison (issue #125),
+/// by the same equal-power law, on top of the oscillator's own pan.
+#[test]
+fn a_route_to_pan_moves_every_generator_alike() {
+    use rawdawg_synthesizer::patch::{AdditiveSettings, ModRoute, ModSource, ModTarget};
+    use rawdawg_types::units::Pan;
+    // the level at the centre: a lone partial is as loud as the sine
+    let level = |g: Generator| rms(&Harness::new(layer_patch(g), SR, 9_600).block(9_600, &[on(1, 57, 1.0)]).0);
+    let sine = level(sine_patch().layers[0].generator.clone());
+    let partial = level(Generator::Additive(AdditiveSettings { amplitudes: vec![1.0], phases: vec![0.0], ..AdditiveSettings::default() }));
+    assert!((partial / sine - 1.0).abs() < 0.01, "{partial} against {sine}");
+    for (name, g) in generators_of_every_kind() {
+        let play = |pan: f32, depth: Option<f32>| {
+            let mut p = layer_patch(g.clone());
+            p.layers[0].pan = pan;
+            p.mod_routes = depth.map(|depth| ModRoute { source: ModSource::Velocity, target: ModTarget::Pan, depth, enabled: true }).into_iter().collect();
+            Harness::new(p, SR, 9_600).block(9_600, &[on(1, 57, 1.0)])
+        };
+        let centre = rms(&play(0.0, None).0);
+        for pan in [0.0, -0.4] {
+            let (still_l, still_r) = play(pan, None);
+            let (own_l, own_r) = Pan(f64::from(pan)).equal_power_gains();
+            for (side, got, own) in [("left", &still_l, own_l), ("right", &still_r, own_r)] {
+                let want = centre * own * std::f32::consts::SQRT_2;
+                assert!((rms(got) / want - 1.0).abs() < 1e-3, "{name}, pan {pan}, {side}: {} away from {want}", rms(got));
+            }
+            assert!(rms(&still_l) > 0.01 && rms(&still_r) > 0.005, "{name}: {} {}", rms(&still_l), rms(&still_r));
+            for depth in [-1.0, -0.5, 0.0, 0.3, 1.0] {
+                let (l, r) = play(pan, Some(depth));
+                let (gl, gr) = Pan(f64::from(depth)).equal_power_gains();
+                for (side, got, still, gain) in [("left", &l, &still_l, gl), ("right", &r, &still_r, gr)] {
+                    let gain = gain * std::f32::consts::SQRT_2;
+                    let off = got.iter().zip(still).map(|(g, s)| (g - s * gain).abs()).fold(0.0, f32::max);
+                    assert!(off < 1e-4, "{name}, pan {pan}, depth {depth}, {side}: {off} away, {} against {}", rms(got), rms(still) * gain);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn lfo_vibrato_and_mod_wheel_routes_change_the_sound() {
     use rawdawg_synthesizer::patch::*;
