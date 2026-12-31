@@ -87,3 +87,37 @@ fn a_render_waits_while_another_process_puts_its_files_in_the_same_folders() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files.len(), "nothing else is left");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Review of 2026-12-31 (6572903255): with the mix in a folder and the stems in the same one by its
+/// other name, the stem took the mix's place, and both were reported as written. Here with a real bind
+/// mount: run by `cargo xtask verify --suite headless` where this system lets us make one.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a bind mount of RAWDAWG_TEST_BIND/folder on RAWDAWG_TEST_BIND/alias; see xtask verify, HL-14"]
+fn a_mix_and_a_stem_that_are_one_file_through_a_bind_mount_are_refused() {
+    let root = std::path::PathBuf::from(std::env::var_os("RAWDAWG_TEST_BIND").expect("RAWDAWG_TEST_BIND"));
+    let (folder, alias) = (root.join("folder"), root.join("alias"));
+    assert_ne!(std::fs::canonicalize(&folder).unwrap(), std::fs::canonicalize(&alias).unwrap(), "paths do not tell them apart");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo.rawdawg");
+    let render = |mix: &Path, stems: &Path| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_rawdawg"));
+        c.arg("--headless-render").arg(&fixture).args(["--mode", "pattern", "--tail", "0", "--output"]).arg(mix).arg("--stems").arg(stems).output().unwrap()
+    };
+    let names = || std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name()).collect::<std::collections::BTreeSet<_>>();
+    // the mix beside the stems, by the other name: fine, and tells what a stem is called
+    let out = render(&folder.join("mix.wav"), &alias);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let before = names();
+    let stem = before.iter().find(|n| *n != "mix.wav").unwrap();
+    assert!(alias.join("mix.wav").is_file() && before.len() > 2);
+    let bytes = std::fs::read(folder.join(stem)).unwrap();
+    for (mix, stems) in [(folder.join(stem), alias.clone()), (alias.join(stem), folder.clone())] {
+        let out = render(&mix, &stems);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("two files of this export"), "{out:?}");
+        assert!(names() == before && std::fs::read(folder.join(stem)).unwrap() == bytes);
+    }
+    // in a folder that is still to be made (the program makes the one of the mix)
+    let out = render(&folder.join("new").join(stem), &alias.join("new"));
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("two files of this export"), "{out:?}");
+    assert_eq!(std::fs::read_dir(folder.join("new")).unwrap().count(), 0);
+}

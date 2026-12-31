@@ -6,6 +6,7 @@ use crate::engine::Engine;
 use crate::plan::{CompileError, compile};
 use crate::publish_lock::HeldFolders;
 use rawdawg_project::Project;
+use rawdawg_project::place::Place;
 use rawdawg_types::limits::EngineLimits;
 use rawdawg_types::units::{SampleRate, Tick};
 use std::path::{Path, PathBuf};
@@ -343,7 +344,7 @@ pub fn export_with_stems(
     let mut stems: StemBuffers = Vec::new();
     let files = stem_files(project, format, dir);
     // (asked before a render that may take minutes, and again once the folder is there)
-    each_its_own_file(std::iter::once(path).chain(files.iter().map(|f| f.path.as_path())))?;
+    each_its_own_file(std::iter::once(path).chain(files.iter().map(|f| f.path.as_path())), &place_of)?;
     let (l, r, mut stats) = render_project_with(project, opts, &mut |d, t| on_step(ExportStep::Rendering(d, t)), Some(&mut stems))?;
     let mut outputs: Vec<Output<'_>> = vec![(path, &l, &r)];
     outputs.extend(stem_outputs(&files, &stems));
@@ -380,17 +381,45 @@ fn stem_files(project: &Project, format: ExportFormat, dir: &Path) -> Vec<StemFi
     files
 }
 
+/// Where a file is: its folder and its name there. Two paths to one file are equal, also where the
+/// folder has two names that no link explains (a bind mount), and while the folder is still to be made.
+struct Spot {
+    /// The folder by its identity, as the export's lock knows it (`None`: it cannot be told).
+    place: Option<Place>,
+    /// The folder by its path.
+    folder: PathBuf,
+    name: std::ffi::OsString,
+}
+
+impl Spot {
+    fn of(path: &Path, place_of: &dyn Fn(&Path) -> Option<Place>) -> Self {
+        // the file a link names; for one that is not there yet, its place in the folder that is
+        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let folder = folder_of(&real);
+        Self { place: place_of(&folder), folder, name: real.file_name().unwrap_or_default().to_owned() }
+    }
+
+    fn same_folder(&self, other: &Self) -> bool {
+        self.folder == other.folder || (self.place.is_some() && self.place == other.place)
+    }
+}
+
+fn place_of(folder: &Path) -> Option<Place> {
+    Place::of(folder).ok()
+}
+
 /// Two outputs that are one file would replace each other, and only the last would be left. Names
 /// that differ in case only are one file on Windows (and on its disks elsewhere), so they are
 /// taken for one everywhere.
-fn each_its_own_file<'a>(paths: impl Iterator<Item = &'a Path>) -> Result<(), RenderError> {
-    let mut taken = std::collections::HashSet::new();
+fn each_its_own_file<'a>(paths: impl Iterator<Item = &'a Path>, place_of: &dyn Fn(&Path) -> Option<Place>) -> Result<(), RenderError> {
+    let mut taken: std::collections::HashMap<String, Vec<Spot>> = std::collections::HashMap::new();
     for path in paths {
-        // the file a link names; for one that is not there yet, its place in the folder that is
-        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if !taken.insert((folder_of(&real), real.file_name().unwrap_or_default().to_string_lossy().to_lowercase())) {
+        let spot = Spot::of(path, place_of);
+        let same_name = taken.entry(spot.name.to_string_lossy().to_lowercase()).or_default();
+        if same_name.iter().any(|other| other.same_folder(&spot)) {
             return Err(not_written(path, &"two files of this export would have that name; choose another name or folder"));
         }
+        same_name.push(spot);
     }
     Ok(())
 }
@@ -414,7 +443,7 @@ fn write_together(
     }
     let mut parts: Vec<PathBuf> = Vec::with_capacity(outputs.len());
     let mut all = || -> Result<Vec<PathBuf>, RenderError> {
-        each_its_own_file(outputs.iter().map(|(path, ..)| *path))?;
+        each_its_own_file(outputs.iter().map(|(path, ..)| *path), &place_of)?;
         for (i, (path, l, r)) in outputs.iter().enumerate() {
             if !on_step(ExportStep::Writing(i, outputs.len())) {
                 return Err(RenderError::Cancelled);
@@ -437,7 +466,7 @@ fn write_together(
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        each_its_own_file(outputs.iter().map(|(path, ..)| *path))?;
+        each_its_own_file(outputs.iter().map(|(path, ..)| *path), &place_of)?;
         if !on_step(ExportStep::Publishing) {
             return Err(RenderError::Cancelled);
         }
@@ -567,8 +596,11 @@ impl Publication {
     /// Every new file is in its place: the earlier ones go. Those that do not are the answer (not one
     /// whose name a new file has now: that is the new file).
     fn finish(self) -> Vec<PathBuf> {
-        let new: Vec<PathBuf> = self.placed.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
-        let stuck = self.stuck.into_iter().filter(|old| !std::fs::canonicalize(old).is_ok_and(|old| new.contains(&old)));
+        let new: Vec<Spot> = if self.stuck.is_empty() { Vec::new() } else { self.placed.iter().map(|p| Spot::of(p, &place_of)).collect() };
+        let stuck = self.stuck.into_iter().filter(|old| {
+            let old = Spot::of(old, &place_of);
+            !new.iter().any(|new| new.name == old.name && new.same_folder(&old))
+        });
         let aside = self.aside.into_iter().map(|(_, aside)| aside).filter(|aside| std::fs::remove_file(aside).is_err());
         stuck.chain(aside).filter(|left| std::fs::symlink_metadata(left).is_ok()).collect()
     }
@@ -680,4 +712,35 @@ pub fn write_wav(l: &[f32], r: &[f32], sample_rate: u32, format: WavFormat, path
         }
     }
     w.finalize()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review of 2026-12-31 (6572903255): the folders were compared by their paths, and a bind mount
+    /// has one of its own. (With a real one: `rawdawg`'s `headless_render.rs`.)
+    #[test]
+    fn two_paths_to_one_folder_that_no_link_explains_are_one_folder() {
+        let root = std::env::temp_dir().join(format!("rawdawg-spots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let [there, mounted, other] = ["there", "mounted", "other"].map(|n| root.join(n));
+        [&there, &mounted, &other].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
+        // `mounted` shows the folder `there`
+        let real = |folder: &Path| std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+        let (from, to) = (real(&mounted), real(&there));
+        let as_mounted = move |folder: &Path| place_of(&folder.strip_prefix(&from).map_or_else(|_| folder.to_path_buf(), |rest| to.join(rest)));
+        let one_each = |a: PathBuf, b: PathBuf| each_its_own_file([a.as_path(), b.as_path()].into_iter(), &as_mounted).is_ok();
+        assert!(!one_each(there.join("01-Kick.wav"), mounted.join("01-Kick.wav")));
+        assert!(!one_each(mounted.join("01-kick.wav"), there.join("01-Kick.wav")), "names by case");
+        assert!(one_each(there.join("01-Kick.wav"), mounted.join("mix.wav")));
+        assert!(one_each(there.join("01-Kick.wav"), other.join("01-Kick.wav")));
+        // a folder in it that the export is to make
+        assert!(!one_each(there.join("new/stems/01-Kick.wav"), mounted.join("new/stems/01-Kick.wav")));
+        assert!(one_each(there.join("new/stems/01-Kick.wav"), mounted.join("new/01-Kick.wav")));
+        // where the place cannot be told, the paths still count
+        let paths_only = |a: PathBuf, b: PathBuf| each_its_own_file([a.as_path(), b.as_path()].into_iter(), &|_| None).is_ok();
+        assert!(!paths_only(there.join("a.wav"), there.join("a.wav")) && paths_only(there.join("a.wav"), other.join("a.wav")));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

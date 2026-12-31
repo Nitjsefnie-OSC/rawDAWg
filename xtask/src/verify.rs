@@ -1056,6 +1056,31 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
     ));
     #[cfg(target_os = "linux")]
     {
+        const HL14: &str = "HL-14 a mix and a stem that are one file through a bind mount are refused";
+        // (in user and mount namespaces of its own: no root, and nothing is left mounted)
+        let bind = |then: &str, dir: &Path| {
+            let script = format!("mount --bind \"$RAWDAWG_TEST_BIND/folder\" \"$RAWDAWG_TEST_BIND/alias\" && {then}");
+            Command::new("unshare").args(["-rm", "sh", "-c", &script]).current_dir(root).env("RAWDAWG_TEST_BIND", dir).output()
+        };
+        let dir = std::env::temp_dir().join(format!("rawdawg-verify-bind-{}", std::process::id()));
+        let made = std::fs::create_dir_all(dir.join("folder")).and_then(|()| std::fs::create_dir_all(dir.join("alias")));
+        if made.is_ok() && bind("true", &dir).is_ok_and(|o| o.status.success()) {
+            checks.push(check(HL14, &["IO-06"], || {
+                let o = bind("cargo test --locked -q -p rawdawg --test headless_render a_mix_and_a_stem -- --ignored", &dir)?;
+                let text = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+                if !o.status.success() || !text.contains("1 passed") {
+                    let tail: Vec<&str> = text.lines().filter(|l| ["panicked", "FAILED", "error", "assertion"].iter().any(|w| l.contains(w))).take(8).collect();
+                    bail!("the bind mount test failed: {}", tail.join(" | "));
+                }
+                Ok(("1 test, the program with a folder mounted a second time".into(), None))
+            }));
+        } else {
+            checks.push(blocked(HL14, &["IO-06"], "no bind mounts here (unshare -rm): needs unprivileged user namespaces"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(target_os = "linux")]
+    {
         const MIDI02: &str = "MIDI-02 MIDI input on the ALSA sequencer: a port enabled, heard, replaced at its address, and never taken for another";
         // a folder made by `xtask/alsa-vm.sh prepare`: the tests then run in a VM, and a VM that
         // does not work is a failure, not a missing environment

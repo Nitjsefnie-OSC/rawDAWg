@@ -6,6 +6,7 @@
 //! export holds every folder it writes into for that step (some renames). The system lets go of a
 //! folder when the process that holds it ends, however it ends.
 
+use rawdawg_project::place::FolderId;
 use std::fs::File;
 use std::path::PathBuf;
 
@@ -29,19 +30,14 @@ impl HeldFolders {
     /// of them held, so two exports cannot wait for each other.
     pub(crate) fn try_all(folders: &[PathBuf]) -> Option<Self> {
         let mut held = Vec::with_capacity(folders.len());
-        #[cfg(unix)]
         let mut seen = Vec::new();
         for folder in folders {
-            // one folder under two names (a bind mount) is held once
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let id = std::fs::metadata(folder).ok().map(|m| (m.dev(), m.ino()));
-                if id.is_some() && seen.contains(&id) {
-                    continue;
-                }
-                seen.push(id);
+            // one folder under two names (a bind mount, a share of this computer) is held once
+            let id = FolderId::at(folder);
+            if id.is_some() && seen.contains(&id) {
+                continue;
             }
+            seen.push(id);
             match hold(folder) {
                 Hold::Held(f) => held.push(f),
                 Hold::Busy => return None,

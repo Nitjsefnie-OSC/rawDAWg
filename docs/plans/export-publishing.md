@@ -22,6 +22,11 @@ formats, MIDI export, and `render_project_to_wav`, the bare renderer that `xtask
    `rawdawg-export.lock`, that only one program can have open. An export makes it and it goes when it is
    closed; one that is there already is not the export's, so it is only opened, and stays as it is
    (review 6571584095). The system lets go when a process ends.
+   Two outputs that would be one file are refused, before the render and again under that lock. Their
+   folders are told apart like the lock does, by their identity in the file system
+   (`rawdawg_project::place`, which the preset library uses too), as a bind mount shows a folder under a
+   second path that no link explains (review 6572903255). A folder still to be made is known by the
+   nearest one that is there and the names below it.
 3. What is left out is worked out from the plan the render plays (`left_out`): the notes and audio
    clips that start or sound in the chosen range of the chosen pattern or song, followed through the
    mixer as far as mute, solo, bypass and the sends let them, to the mix (and to the stems, when those
@@ -35,6 +40,7 @@ formats, MIDI export, and `render_project_to_wav`, the bare renderer that `xtask
 - After any number of exports to the same files, the mix and the stems that are there are all from one
   export: the last one that reported success.
 - An export that fails or is cancelled changes no file that was there, whoever wrote it.
+- An export that succeeds has written every file it names: no two of them are one.
 - An export never deletes or changes a file that is neither its own nor one it replaces.
 - A complete file is never reported as incomplete because of something it was not to play.
 - A plugin or a media file that a note or clip of the export needs, and that is not there, is named.
@@ -43,7 +49,8 @@ formats, MIDI export, and `render_project_to_wav`, the bare renderer that `xtask
 
 Two exports at once, with the same or overlapping destinations, from one or more processes of one or
 more users; one that fails or is cancelled at any step while the other waits; a process that is killed
-while it holds the folders; a destination that is a link; a folder known under two names; a file of
+while it holds the folders; a destination that is a link; a folder known under two names, by a link
+or a mount; a file of
 the user's with the name of the Windows lock.
 
 ## Accepted limitations
@@ -66,11 +73,15 @@ the user's with the name of the Windows lock.
 | `two_exports_to_the_same_files_leave_the_whole_of_one_of_them` | two exports in one process, the first held at its last step: it goes through, or gives up; a third is cancelled while it waits, and one to another folder is not held up |
 | `a_render_waits_while_another_process_puts_its_files_in_the_same_folders` | the same with the program as the second process |
 | `a_folder_is_held_by_one_at_a_time_and_nothing_is_left_in_it` | all folders or none; one folder under two names |
+| `an_export_whose_files_would_be_one_is_refused_before_it_starts`, `offline.rs`: `two_paths_to_one_folder_that_no_link_explains_are_one_folder` | the mix named like a stem: in a folder that is there or not, by case, `..`, a link to the folder or the file; a second path without a link (simulated) |
+| `a_mix_and_a_stem_that_are_one_file_through_a_bind_mount_are_refused` | the program with a real bind mount, both ways round, also in a folder to be made (`cargo xtask verify --suite headless`, HL-14) |
 | `a_file_that_has_the_name_of_the_lock_is_used_as_it_is_and_stays`, `a_file_with_the_name_of_the_folders_lock_outlives_every_export` | a file of the user's with that name, also read-only: one export at a time all the same, and its bytes after an export that went through and one that was cancelled |
 | `a_render_names_only_what_it_was_to_play` | pattern and song, ranges at the edges of a note and a clip, mute, solo, bypass, sends, stems; a sidechain with nothing that listens, a compressor or gate that does or does not, bypassed, automated, on the master, under solo, with nothing to duck |
 | `a_render_names_the_plugins_and_files_it_had_to_leave_out`, `a_render_that_left_sounds_out_says_which_and_exits_3` | what is needed and not there is named; the exit code |
 
 For review 6571584095 (a file with the lock's name, sidechains nobody listens to), 14 mutations of what
 runs on Linux, all caught.
+
+For review 6572903255 (one folder through a mount), 9 mutations, all caught.
 
 Not run: exports to a network folder; the Windows lock outside CI.
