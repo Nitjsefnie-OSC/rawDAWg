@@ -3011,6 +3011,35 @@ fn window_is_dark_only_and_draws_every_view_without_panicking() {
 }
 
 #[test]
+fn a_delay_nodes_time_goes_as_far_as_its_graph_plays_it() {
+    use rawdawg_synthesizer::graph::{NodeKind, Scope};
+    // issue #123: the control went to 2000 ms in the voice graph, which plays 500 at most; 1500
+    // from an older file shows as the 500 heard, and looking at it changes nothing
+    let mut h = Harness::new(Some("../../fixtures/demo-graph.rawdawg"));
+    h.app.synth_panel.advanced = true;
+    h.app.editor_view = EditorView::Synth;
+    h.frame(vec![]);
+    let instance = h.app.project.channel(h.app.selected_channel.unwrap()).unwrap().instrument.id;
+    let mut patch = h.app.synth_mirrors[&instance].patch().clone();
+    for graph in [&mut patch.graph.voice, &mut patch.graph.global] {
+        graph.nodes.iter_mut().find(|n| n.kind == NodeKind::Delay).unwrap().params[0] = 1500.0;
+    }
+    super::synth_panel::commit_patch(&mut h.app, instance, patch.clone());
+    let revision = h.app.history.revision();
+    for (scope, shown) in [(Scope::Voice, 500.0), (Scope::Global, 1500.0)] {
+        h.app.synth_panel.graph.scope = scope;
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        let longest = if scope == Scope::Voice { 500.0 } else { 2000.0 };
+        let field = h.main_node_where(|n| n.min_numeric_value() == Some(1.5) && n.max_numeric_value() == Some(longest) && n.numeric_value() == Some(shown));
+        assert!(field.is_some(), "{scope:?}: the time shows {shown}, up to {longest}");
+    }
+    assert_eq!(h.app.history.revision(), revision, "only looked at");
+    assert_eq!(h.app.synth_mirrors[&instance].patch().graph, patch.graph);
+}
+
+#[test]
 fn multiband_canvas_paints_one_band_per_gesture_and_undo_restores_it() {
     use rawdawg_effects::distortion::multiband::{Multiband, TYPE_ID};
     let mut h = Harness::with_preset(Some("../../fixtures/demo-song.rawdawg"), Some(&format!("effect:{TYPE_ID}")));
