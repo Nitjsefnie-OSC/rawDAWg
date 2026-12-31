@@ -360,6 +360,21 @@ fn stem_outputs<'a>(files: &'a [StemFile], stems: &'a StemBuffers) -> Vec<Output
     files.iter().filter_map(|f| stems.iter().find(|(id, ..)| *id == f.mixer_id).map(|(_, l, r)| (f.path.as_path(), l.as_slice(), r.as_slice()))).collect()
 }
 
+/// What the name of the stem of mixer channel `number` (from 1) begins with. The number has two digits,
+/// or three from channel 100 on. [`is_stem_file`] knows a stem by it.
+fn stem_prefix(number: usize) -> String {
+    format!("{number:02}-")
+}
+
+/// Whether `path` is named like a stem that an export writes ([`stem_prefix`]), in any format, for any of
+/// the channels a mixer can have.
+pub fn is_stem_file(path: &Path) -> bool {
+    let is_audio = path.extension().is_some_and(|e| ExportFormat::ALL.iter().any(|f| e.eq_ignore_ascii_case(f.extension())));
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let number = name.split_once('-').and_then(|(digits, _)| digits.parse().ok());
+    is_audio && number.is_some_and(|n| (1..=EngineLimits::DEFAULT.max_mixer_channels as usize).contains(&n) && name.starts_with(&stem_prefix(n)))
+}
+
 /// The files the stems go to, in the mixer's order.
 fn stem_files(project: &Project, format: ExportFormat, dir: &Path) -> Vec<StemFile> {
     let mut used = std::collections::HashSet::new();
@@ -369,10 +384,11 @@ fn stem_files(project: &Project, format: ExportFormat, dir: &Path) -> Vec<StemFi
         if base.is_empty() {
             base = "channel".into();
         }
-        let mut name = format!("{:02}-{}", i + 1, base);
+        let prefix = stem_prefix(i + 1);
+        let mut name = format!("{prefix}{base}");
         let mut k = 2;
         while !used.insert(name.to_lowercase()) {
-            name = format!("{:02}-{}-{k}", i + 1, base);
+            name = format!("{prefix}{base}-{k}");
             k += 1;
         }
         let path = dir.join(format!("{name}.{}", format.extension()));
@@ -780,6 +796,29 @@ mod tests {
 
     /// Review of 2026-12-31 (6572903255): the folders were compared by their paths, and a bind mount
     /// has one of its own. (With a real one: `rawdawg`'s `headless_render.rs`.)
+    #[test]
+    fn a_stem_is_known_by_its_name() {
+        for name in ["06-Bass.wav", "/x/12-Lead-2.FLAC", "99-a.wav", "100-Bass.wav", "128--.flac"] {
+            assert!(is_stem_file(Path::new(name)), "{name}");
+        }
+        for name in [
+            "notes.txt",
+            "6-Bass.wav",
+            "006-Bass.wav",
+            "00-Bass.wav",
+            "129-Bass.wav",
+            "2024-Mix.wav",
+            "+6-Bass.wav",
+            "Bass-06.wav",
+            "06 Bass.wav",
+            "06-Bass.mp3",
+            "06-Bass",
+            "-.wav",
+        ] {
+            assert!(!is_stem_file(Path::new(name)), "{name}");
+        }
+    }
+
     #[test]
     fn two_paths_to_one_folder_that_no_link_explains_are_one_folder() {
         let root = std::env::temp_dir().join(format!("rawdawg-spots-{}", std::process::id()));

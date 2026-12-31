@@ -21944,6 +21944,65 @@ fn a_stem_kept_in_another_folder_by_links_is_exported_there_again_and_again() {
 }
 
 #[test]
+fn an_earlier_stem_of_a_strip_that_is_gone_goes_whatever_its_number() {
+    // review of 2026-12-31 (6578706769): from strip 100 on a stem's number has three digits, and the next
+    // export did not take such a file for an earlier stem: it stayed, and nothing said so
+    let (root, dir) = song_copy("export-100-strips");
+    let mut h = Harness::new(Some(dir.to_str().unwrap()));
+    let most = rawdawg_types::limits::EngineLimits::DEFAULT.max_mixer_channels as usize;
+    let strip = h.app.project.mixer.channels.iter().find(|m| m.id != h.app.project.mixer.master_id).unwrap().clone();
+    for n in h.app.project.mixer.channels.len() + 1..=most {
+        let mut strip = strip.clone();
+        strip.id = rawdawg_types::MixerChannelId::new();
+        strip.name = format!("Strip {n}");
+        strip.inserts.clear();
+        strip.sends.clear();
+        h.app.project.mixer.channels.push(strip);
+    }
+    // a short song: every strip is a file
+    h.app.export.open = true;
+    h.app.export.stems = true;
+    h.app.export.tail_seconds = 0.0;
+    h.app.export.path = root.join("mix.wav").display().to_string();
+    h.app.export.path_custom_for_tests();
+    let stems = root.join("mix-stems");
+    let export = |h: &mut Harness| {
+        super::export::start(&mut h.app);
+        let started = std::time::Instant::now();
+        while h.app.export.running() && started.elapsed().as_secs() < 120 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frame(vec![]);
+        }
+        assert!(h.app.export.last_result.as_ref().is_some_and(|r| r.starts_with("Exported")), "{:?}", h.app.export.last_result);
+        assert!(h.app.export.still_there.is_empty());
+        let mut names: Vec<_> = std::fs::read_dir(&stems).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort_by_key(|n| (n.len(), n.clone()));
+        names
+    };
+    let first = export(&mut h);
+    assert_eq!(first.len(), most);
+    for n in [99, 100, most] {
+        assert!(first.contains(&format!("{n}-Strip {n}.wav")), "{first:?}");
+    }
+    // (every name the export gives is known as one)
+    assert!(first.iter().all(|n| rawdawg_audio_engine::offline::is_stem_file(std::path::Path::new(n))));
+    // files of the user's among them stay: no strip can have such a number, or it is written another way
+    let theirs = ["129-Mine.wav", "2024-Mix.wav", "000-Mine.wav", "0100-Mine.wav", "7-Mine.wav", "007-Mine.wav", "100 Mine.wav", "100-Mine.mp3"];
+    for name in theirs {
+        std::fs::write(stems.join(name), b"theirs").unwrap();
+    }
+    // strip 100 goes, and the ones after it move up
+    h.app.project.mixer.channels.remove(99);
+    let mut second = export(&mut h);
+    second.retain(|n| !theirs.contains(&n.as_str()));
+    assert_eq!(second.len(), most - 1, "{second:?}");
+    assert!(second.contains(&"99-Strip 99.wav".to_owned()) && second.contains(&"100-Strip 101.wav".to_owned()));
+    assert!(!second.contains(&"100-Strip 100.wav".to_owned()) && !second.contains(&format!("{most}-Strip {most}.wav")));
+    assert!(theirs.iter().all(|n| std::fs::read(stems.join(n)).is_ok_and(|b| b == b"theirs")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn the_export_dialog_names_the_earlier_stems_it_could_not_remove() {
     // review of 2026-12-28 (6526474417)
     let (root, dir) = song_copy("export-stuck");

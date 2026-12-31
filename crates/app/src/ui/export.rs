@@ -5,7 +5,7 @@
 
 use super::{App, TransportMode};
 use crate::theme;
-use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, OfflineOptions, RenderStats, StemFile, export_project, export_with_stems};
+use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, OfflineOptions, RenderStats, StemFile, export_project, export_with_stems, is_stem_file};
 use rawdawg_project::Project;
 use rawdawg_types::units::Tick;
 use std::path::PathBuf;
@@ -260,14 +260,6 @@ fn stems_dir(audio: &std::path::Path) -> PathBuf {
         .parent()
         .map(|d| d.join(format!("{}-stems", audio.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "export".into()))))
         .unwrap_or_else(|| PathBuf::from("stems"))
-}
-
-/// A stem file a previous export wrote: `NN-name.wav` / `.flac` (other files are left alone).
-fn is_stem_file(p: &std::path::Path) -> bool {
-    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "wav" | "flac"));
-    let b = name.as_bytes();
-    ext_ok && b.len() > 3 && b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[2] == b'-'
 }
 
 /// The export path proposed for the open project (empty for an unsaved one).
@@ -634,11 +626,6 @@ mod tests {
         }
         let typed_path = PathBuf::from("exports").join("Mix: final?");
         assert_eq!(sanitize_target_stem(typed_path), PathBuf::from("exports").join("Mix_ final_"));
-        assert!(is_stem_file(std::path::Path::new("/x/06-Bass.wav")));
-        assert!(is_stem_file(std::path::Path::new("12-Lead-2.FLAC")));
-        assert!(!is_stem_file(std::path::Path::new("notes.txt")));
-        assert!(!is_stem_file(std::path::Path::new("6-Bass.wav")));
-        assert!(!is_stem_file(std::path::Path::new("06-Bass.mp3")));
         assert_eq!(with_ext(std::path::Path::new("/a/Song v1.2"), "wav"), PathBuf::from("/a/Song v1.2.wav"));
     }
 
