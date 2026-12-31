@@ -333,30 +333,35 @@ pub fn evolve(parent: &Patch, base_seed: u64, generation: u32, index: u32, chaos
     mutate(parent, &MutationSpec { seed, chaos, locks: locks.clone(), audition })
 }
 
-/// Give layer `index`, copied from the other parent, the active parent's tuning wherever it is
-/// locked. What the active parent does not have there (its layer is of another kind, or missing)
-/// is in tune with the note.
-fn keep_locked_tuning(copied: &mut Layer, active: Option<&Layer>, index: usize, locks: &Locks) {
-    let i = index as u32;
-    let locked = |id: u32| DESCRIPTORS.iter().find(|d| d.id.0 == id).is_some_and(|d| locks.is_param_locked(d));
-    let layer = |offset| locked(params::LAYER_BASE + i * params::LAYER_STRIDE + offset);
-    let generator = |offset| locked(params::GEN_BASE + i * params::GEN_STRIDE + offset);
-    if layer(params::L_COARSE) {
-        copied.coarse_semitones = active.map_or(0, |l| l.coarse_semitones);
+/// Layer `index` of a child, taken from the other parent. What is locked stays the active
+/// parent's; where the active parent has no layer, a locked tuning is in tune with the note.
+fn inherited_layer(other: &Layer, active: Option<&Layer>, index: usize, locks: &Locks) -> Layer {
+    let alone = |l: Layer| crate::synth::Synth::new(Patch { layers: vec![l], ..Patch::default() });
+    // from the active layer, so that a locked value is exactly the same, take over the unlocked ones
+    let own = active.cloned().unwrap_or_else(|| Layer { coarse_semitones: 0, transpose_semitones: 0, fine_cents: 0.0, ..other.clone() });
+    let theirs = alone(other.clone());
+    let mut child = alone(Layer { generator: other.generator.clone(), ..own });
+    for d in DESCRIPTORS.iter().filter(|d| !locks.is_param_locked(d)) {
+        if let Some(ParamBlock::Layer { layer, offset }) = params::decode(d.id.0)
+            && layer == index
+        {
+            let id = ParamId(params::layer_param(0, offset));
+            if let Some(v) = theirs.param(id) {
+                child.set_param(id, v);
+            }
+        }
     }
-    if layer(params::L_TRANSPOSE) {
-        copied.transpose_semitones = active.map_or(0, |l| l.transpose_semitones);
-    }
-    if layer(params::L_FINE) {
-        copied.fine_cents = active.map_or(0.0, |l| l.fine_cents);
-    }
-    // a layer is copied only where the active parent has none of its kind
-    match &mut copied.generator {
-        Generator::Fm(s) if generator(params::G_FM_RATIO1) => (s.operators[0].ratio, s.operators[0].detune_cents) = (1.0, 0.0),
-        Generator::Additive(s) if generator(params::G_ADD_STRETCH) => s.stretch = 0.0,
-        Generator::Granular { settings, .. } if generator(params::G_GRAIN_SPREAD) => settings.pitch_spread_semitones = 0.0,
+    let mut layer = Layer { generator: other.generator.clone(), ..child.patch().layers[0].clone() };
+    // a layer is taken only where the active parent has none of its kind, so its generator has no
+    // tuning of the active parent's to keep
+    let tuning_locked = |offset| DESCRIPTORS.iter().any(|d| d.id.0 == params::gen_param(index as u32, offset) && locks.is_param_locked(d));
+    match &mut layer.generator {
+        Generator::Fm(s) if tuning_locked(params::G_FM_RATIO1) => (s.operators[0].ratio, s.operators[0].detune_cents) = (1.0, 0.0),
+        Generator::Additive(s) if tuning_locked(params::G_ADD_STRETCH) => s.stretch = 0.0,
+        Generator::Granular { settings, .. } if tuning_locked(params::G_GRAIN_SPREAD) => settings.pitch_spread_semitones = 0.0,
         _ => {}
     }
+    layer
 }
 
 /// Blend two parents. `a` is the active parent whose locks are honored and whose
@@ -374,9 +379,7 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
         let compatible = la.generator.kind_index() == lb.generator.kind_index();
         if !compatible {
             if rng.chance(0.5) && !locks.is_category_locked(ParamCategory::Topology) && generator_is_free(i, locks) {
-                let mut copied = lb.clone();
-                keep_locked_tuning(&mut copied, a.layers.get(i), i, locks);
-                child.layers[i] = copied;
+                child.layers[i] = inherited_layer(lb, a.layers.get(i), i, locks);
             }
             continue;
         }
@@ -401,9 +404,7 @@ pub fn breed(a: &Patch, b: &Patch, seed: u64, locks: &Locks) -> Patch {
     if !locks.is_category_locked(ParamCategory::Topology) && b.layers.len() > child.layers.len() && rng.chance(0.5) {
         for l in b.layers.iter().skip(child.layers.len()) {
             if child.layers.len() < MAX_LAYERS {
-                let mut copied = l.clone();
-                keep_locked_tuning(&mut copied, None, child.layers.len(), locks);
-                child.layers.push(copied);
+                child.layers.push(inherited_layer(l, None, child.layers.len(), locks));
             }
         }
     }
@@ -551,8 +552,10 @@ mod tests {
         let nothing_locked = Locks { categories: vec![], params: vec![] };
         let mut waves_locked = Locks::default();
         waves_locked.set_category(ParamCategory::Wave, true);
+        let mut one_level_locked = pitch_free.clone();
+        one_level_locked.set_param(params::layer_param(0, params::L_LEVEL), true);
         let mut all = String::new();
-        for locks in [Locks::default(), pitch_free, nothing_locked, waves_locked] {
+        for locks in [Locks::default(), pitch_free, nothing_locked, waves_locked, one_level_locked] {
             for chaos in [20.0, 60.0, 100.0] {
                 for seed in 0..48u64 {
                     let child = mutate_once(&parent, seed, chaos, &locks);
@@ -565,7 +568,7 @@ mod tests {
         let hash = all.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         assert_eq!(
             (ALGORITHM_VERSION, hash),
-            (4, 0x2f98_18a9_8568_f7cc),
+            (4, 0x4d97_fc63_7f7d_db65),
             "the same seeds now give other sounds: bump ALGORITHM_VERSION, say what changed in its comment, and pin the new hash"
         );
     }
@@ -931,6 +934,67 @@ mod tests {
             for seed in 0..100u64 {
                 let child = mutate_once(&parent, seed, 100.0, &locks);
                 assert_eq!(child.layers[layer].generator.kind_index(), parent.layers[layer].generator.kind_index(), "seed {seed}, parameter {offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn breeding_keeps_every_locked_parameter_of_an_oscillator_it_replaces() {
+        // two oscillators that differ in every parameter, and in their generators
+        let mut own = Layer::with_generator(Generator::default_of_kind(4));
+        (own.level_db, own.pan, own.fine_cents, own.coarse_semitones, own.transpose_semitones) = (-13.0, -0.44, 7.0, 12, 3);
+        (own.reset_phase, own.unison, own.unison_detune_cents, own.unison_spread) = (true, 5, 9.1, 0.8);
+        let mut other = Layer::with_generator(Generator::default_of_kind(2));
+        (other.enabled, other.level_db, other.pan, other.fine_cents, other.coarse_semitones, other.transpose_semitones) = (false, 3.0, 0.6, -30.0, -12, -5);
+        (other.reset_phase, other.unison, other.unison_detune_cents, other.unison_spread) = (false, 2, 40.5, 0.1);
+        let a = Patch { layers: vec![own], ..Patch::default() };
+        let b = Patch { layers: vec![other], ..Patch::default() };
+        let read = |p: &Patch, id: ParamId| crate::synth::Synth::new(p.clone()).param(id);
+        let bred = |locks: &Locks| (0..60u64).map(|seed| breed(&a, &b, seed, locks)).collect::<Vec<_>>();
+        let replaced = |children: &[Patch]| children.iter().filter(|c| c.layers[0].generator.kind_index() == 2).count();
+        let pitch_free = || {
+            let mut l = Locks::default();
+            l.set_category(ParamCategory::Pitch, false);
+            l
+        };
+        let unlocked = bred(&pitch_free());
+        assert!(replaced(&unlocked) > 15, "{}", replaced(&unlocked));
+        for c in unlocked.iter().filter(|c| c.layers[0].generator.kind_index() == 2) {
+            // nothing of it is locked: it is the other sound's oscillator, level and pan included
+            assert!((c.layers[0].level_db - 3.0).abs() < 0.01 && (c.layers[0].pan - 0.6).abs() < 0.01, "{:?}", c.layers[0]);
+        }
+
+        let mut checked = 0;
+        for d in DESCRIPTORS.iter() {
+            let of_generator = match params::decode(d.id.0) {
+                Some(ParamBlock::Layer { layer: 0, offset }) if offset != params::L_KIND => matches!(offset, params::L_WAVE | params::L_PULSE_WIDTH | params::L_WT_POSITION),
+                Some(ParamBlock::Gen { layer: 0, .. }) if read(&a, d.id).is_some() => true,
+                _ => continue,
+            };
+            let mut locks = pitch_free();
+            locks.set_param(d.id.0, true);
+            let children = bred(&locks);
+            for (seed, child) in children.iter().enumerate() {
+                assert_eq!(read(child, d.id), read(&a, d.id), "{}, seed {seed}", d.name);
+            }
+            if of_generator {
+                assert_eq!(replaced(&children), 0, "{} belongs to the generator", d.name);
+            } else {
+                assert!(replaced(&children) > 15, "{}: the rest of the oscillator is still free", d.name);
+                assert!(unlocked.iter().any(|c| read(c, d.id) != read(&a, d.id)), "{} is lost without its lock", d.name);
+            }
+            checked += 1;
+        }
+        assert!(checked >= 17, "{checked}");
+
+        // a category holds the same way: Mix is the level, the pan and the unison spread
+        let mut mix = Locks::default();
+        mix.set_category(ParamCategory::Mix, true);
+        let children = bred(&mix);
+        assert!(replaced(&children) > 15);
+        for c in &children {
+            for offset in [params::L_LEVEL, params::L_PAN, params::L_UNISON_SPREAD] {
+                assert_eq!(read(c, ParamId(params::LAYER_BASE + offset)), read(&a, ParamId(params::LAYER_BASE + offset)), "parameter {offset}");
             }
         }
     }
