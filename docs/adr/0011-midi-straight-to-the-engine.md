@@ -211,7 +211,7 @@ finding can be judged against it.
   when it ends, also after another channel was selected as **IN** (review 6137408530).
 - *Every other live input does the same* (issue #49, 2026-12-23). A key of the typing keyboard or
   the on-screen piano is remembered with the channel it was pressed on (`App::press_key`,
-  `release_key`). A sustain pedal is lifted on every channel it went down on, whichever thread saw
+  `release_key`). A hold pedal (CC 64, 66, 69) is lifted on every channel it went down on, whichever thread saw
   the press and the lift: a controller the UI kept (MIDI learn, a mapping) and did not use goes
   back to the route (`LiveRoute::deliver_kept`) instead of the command queue. Until the UI has
   dealt with it, the device's next messages of that controller go through the UI too, and both
@@ -227,7 +227,8 @@ finding can be judged against it.
   (review 6571584108), as do those asked for after one that was moved or put off to the next block
   (reviews 6572903117 and 6574112973). A press of a pedal does not take the place of a pedal-up played
   before it that the UI still has: the route lifts the pedal first, so the notes it held end (review
-  6574531672).
+  6574531672). A pedal-up that a mapping uses does not play, but it still lifts what its device holds
+  down, at once, so a mapping made or removed meanwhile leaves no note behind (review 6577347832).
 - *Ending a device releases its notes*, in rawDAWg's instruments and in hosted plugins.
   Disabling and unplugging queue a note-off for each note the device holds, on the MIDI
   channel it was played on, before the device's cancellation, so a plugin gets the same

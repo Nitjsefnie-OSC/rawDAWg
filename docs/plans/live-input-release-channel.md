@@ -65,8 +65,14 @@ controllers, design 9), the note stage, the project format, takes, how
    press after it does not (review 6574531672). So before a press of a hold pedal (CC 64, 66, 69) goes to
    an instrument, the route lifts the pedal there when the UI still has an older pedal-up that is to lift
    it (`LiveRoute::waiting_lifts`), whichever device each is from. That one then lifts nothing there any
-   more. A pedal-up that a mapping uses is a knob's, and one that something newer replaced is over.
-7. A pedal can be down on several rack channels, and each has its own newest message (review
+   more. One that something newer replaced is over.
+   A pedal-up that a mapping uses turns its knob and does not play, but the pedal is up all the same. So
+   the route lifts, the moment it comes in, what that device holds down (`Way::HeldOnly`): a pedal that
+   went down before there was a mapping. Whether the mapping is still there when the UI comes to the
+   message, or when another device's press takes its place, then makes no difference (review 6577347832:
+   it was asked when the message came in, used when a press came, and could be untrue by the time the UI
+   looked).
+7. A pedal (CC 64, 66 or 69) can be down on several rack channels, and each has its own newest message (review
    6569786971). A pedal-up or a reset lifts it on all of them, so it outdates the presses the UI still
    has for any; a press goes down on one, and outdates what the UI has for that one only. Each held
    pedal remembers when another device moved it there (`Pedal::moved`): a pedal-up from before that
@@ -93,8 +99,9 @@ controllers, design 9), the note stage, the project format, takes, how
 ## Invariants
 
 - A note-off is sent to the channel its note-on was sent to, for every live input.
-- A sustain pedal pressed on a channel is lifted there, whichever thread saw the press and the lift,
-  and whatever was sent to another rack channel in between.
+- A hold pedal pressed on a channel is lifted there, whichever thread saw the press and the lift,
+  whatever was sent to another rack channel in between, and also when a mapping made meanwhile uses the
+  lift.
 - A key pressed after the switch plays the newly selected channel; a key still held does not move.
 - Each key press gets one release.
 - Two messages of one controller of a device reach the engine in the order the device sent them,
@@ -115,7 +122,7 @@ controllers, design 9), the note stage, the project format, takes, how
 The channel selected with a key or pedal down (by the rack, a new channel, a duplicate); the channel
 deleted with a key down (its release finds no channel and is ignored); focus lost, typing keys
 switched off or audio restarted with a key down; the piano hidden with the button down; MIDI learn
-ending, or a mapping removed, while a pedal message is on its way through the UI; that message lost; the queue to the UI full, before, between or after
+ending, or a mapping made or removed, while a pedal is down or its message is on its way through the UI; that message lost; the queue to the UI full, before, between or after
 the messages of a pedal.
 
 ## Accepted limitations
@@ -160,7 +167,9 @@ of 0.08 to 0.09, more than 8 s after its key or pedal was up).
 | `live_route.rs`: `what_another_device_sends_is_rendered_after_what_came_back_from_the_ui_before_it` | the press comes back first, and is placed later than the reset; a press sent straight there by a device with a longer delay, then another's pedal-up or reset |
 | `live_route.rs`: `a_pedal_message_the_ui_kept_goes_where_it_was_played` | another channel selected between press and lift, with the UI, without room, and with another device's press |
 | `live_route.rs`: `a_pedal_on_one_rack_channel_says_nothing_about_another` | the reviewer's order: a pedal-up for one rack channel with the UI, the next press on another without room; a press with the UI instead; another device's pedal on the first one, before the pedal-up and after it |
-| `live_route.rs`: `a_pedal_that_goes_down_ends_what_an_older_pedal_up_the_ui_still_has_is_to_end` | the reviewer's order: the old note ends while a fresh one is held, by the key and then by the new pedal; the press straight there, back from the UI first, of the same device without room, with another rack channel selected for the pedal-up, behind a late key-up; the three hold pedals; ten orders in which the pedal comes up once or not at all |
+| `live_route.rs`: `a_pedal_that_goes_down_ends_what_an_older_pedal_up_the_ui_still_has_is_to_end` | the reviewer's order: the old note ends while a fresh one is held, by the key and then by the new pedal; the press straight there, back from the UI first, of the same device without room, with another rack channel selected for the pedal-up, behind a late key-up; the three hold pedals; twelve orders in which the pedal comes up once or not at all |
+| `live_route.rs`: `a_pedal_comes_up_when_it_is_let_go_whatever_becomes_of_the_mapping_that_has_the_message` | the reviewer's order: a mapped pedal-up of A, B's press, with the mapping gone before the press, after it or not at all, no room on the way to the UI, another rack channel selected; the old note ends, the new one is held; the three hold pedals; a mapped reset and a mapped press lift nothing |
+| `live_route.rs`: `every_hold_pedal_comes_up_where_it_went_down` | CC 64, 66 and 69 held on one rack channel, lifted with another selected: straight there, through the UI, by a reset; a press that the UI has, lifted before it comes back; each pedal on its own |
 | `live_route.rs`: `what_two_devices_left_to_the_ui_counts_in_the_order_it_was_played` | the reviewer's order: three pedal messages of two devices, all with the UI, back in every order the queues allow, with times that say nothing or the opposite; the pedal held before or not, on another rack channel too |
 | `the_pedals_of_two_keyboards_count_in_the_order_they_were_played_whichever_the_window_hears_first` | the same through the app's own drain, between MIDI learn's knob and the next frame, with either device first |
 | `midi/input.rs`: `the_events_of_several_devices_come_in_the_order_they_were_played` | three devices with clocks of their own; the end of an unplugged one after its last event |
@@ -210,5 +219,8 @@ them only after a case was added (another MIDI channel or instrument).
 
 For review 6574531672 (a pedal-up before a press), 16 mutations, all caught, two of them only after cases
 were added (a key-up placed after the press, a sostenuto of the same device without room).
+
+For review 6577347832 (a mapping that goes while it has a pedal-up), 13 mutations, all caught, two of them only
+after cases were added (another pedal of the same device; a press the UI has, lifted before it comes back).
 
 Not run: a real keyboard and pedal (MIDI-01), a desktop (GUI-01).
