@@ -628,7 +628,9 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
 
 #[test]
 fn typing_the_text_a_parameter_shows_gives_that_value_back() {
-    // issue #115: 35 parameters took a typed percentage for a hundredth of it
+    // issue #115: 35 parameters took a typed percentage for a hundredth of it; issue #116: a
+    // modulation depth, −1 to 1, showed "1 %" at the end of its range
+    use rawdawg_synthesizer::params::{MOD_DEPTH, mod_param};
     // SAFETY: `create_factory` returns a new factory with one reference, which this pointer owns.
     let factory = unsafe { ComPtr::from_raw(rawdawg_vst3::create_factory()) }.unwrap();
     let mut checked = 0;
@@ -658,6 +660,12 @@ fn typing_the_text_a_parameter_shows_gives_that_value_back() {
                     let text = shown(info.id, value);
                     assert_eq!(shown(info.id, typed(info.id, &text)), text, "{} parameter {} at {value}", plugin.name, info.id);
                     checked += 1;
+                }
+            }
+            if plugin.is_synth() {
+                let depth = mod_param(0, MOD_DEPTH);
+                for (value, percent) in [(1.0, "100 %"), (0.75, "50 %"), (0.5, "0 %"), (0.375, "-25 %"), (0.0, "-100 %")] {
+                    assert_eq!((shown(depth, value).as_str(), typed(depth, percent)), (percent, value));
                 }
             }
             controller.terminate();

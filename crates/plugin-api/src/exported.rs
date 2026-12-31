@@ -181,6 +181,7 @@ pub fn exported_plugins() -> Vec<ExportedPlugin> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rawdawg_types::{ParamMapping, ParamUnit};
 
     #[test]
     fn every_listed_effect_is_exported_with_a_unique_stable_slot() {
@@ -204,26 +205,62 @@ mod tests {
         assert_eq!(vst3_class_ids(1).0, (0x7A57_D4A6, 0x1000_0001, 0xB0A5_3E11, 0x9F2C_0002));
     }
 
+    /// The number a text shows, and half of its last digit.
+    fn number(text: &str) -> Option<(f64, f64)> {
+        let digits: String = text.chars().take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.')).collect();
+        let decimals = digits.split_once('.').map_or(0, |(_, d)| d.len() as i32);
+        Some((digits.parse().ok()?, 0.5 * 10f64.powi(-decimals)))
+    }
+
     #[test]
     fn typing_the_text_a_parameter_shows_gives_that_value_back() {
-        // issue #115: every parameter of every exported plugin, over its whole range
+        // issues #115 and #116: every parameter of every exported plugin, over its whole range.
+        // The text and the value itself: a readout too coarse for its range comes back as the
+        // same text, but not as the value it stood for
         let mut wrong = Vec::new();
-        let mut checked = 0;
+        let (mut checked, mut percents) = (0, 0);
         for plugin in exported_plugins() {
             let processor = plugin.make().unwrap();
             for d in processor.descriptors().iter().chain(crate::wrap::wrapper_descriptors(plugin.is_synth(), plugin.has_mix)) {
+                checked += 1;
+                let name = format!("{} / {}", plugin.name, d.name);
+                // what one shown unit is in the parameter's own unit
+                let end = if d.to_physical(0.0).abs() > d.to_physical(1.0).abs() { 0.0 } else { 1.0 };
+                let mut per_shown = 1.0;
+                if d.unit == ParamUnit::Percent && !matches!(d.mapping, ParamMapping::Discrete { .. } | ParamMapping::Toggle) {
+                    percents += 1;
+                    let (shown, _) = number(&d.format(end)).unwrap();
+                    // the largest percentage of a parameter is one people would recognise
+                    if !(50.0..=400.0).contains(&shown.abs()) {
+                        wrong.push(format!("{name}: its largest value shows {:?}", d.format(end)));
+                        continue;
+                    }
+                    per_shown = d.to_physical(end) / shown;
+                }
                 for n in (0..=1000).map(|i| i as f32 / 1000.0) {
                     let shown = d.format(n);
-                    let back = d.parse(&shown).map(|n| d.format(n));
-                    if back.as_ref() != Some(&shown) {
-                        wrong.push(format!("{} / {}: shows {shown:?}, typing it gives {back:?}", plugin.name, d.name));
+                    let back = d.parse(&shown);
+                    if back.map(|n| d.format(n)).as_ref() != Some(&shown) {
+                        wrong.push(format!("{name}: shows {shown:?}, typing it gives {:?}", back.map(|n| d.format(n))));
+                        break;
+                    }
+                    let unit = match d.unit {
+                        ParamUnit::Hertz if shown.ends_with("kHz") => 1000.0,
+                        ParamUnit::Seconds if shown.ends_with("ms") => 0.001,
+                        _ => per_shown,
+                    };
+                    // a named or whole step comes back exactly
+                    let named = matches!(d.mapping, ParamMapping::Discrete { .. } | ParamMapping::Toggle);
+                    let half_digit = number(&shown).filter(|_| !named).map_or(0.0, |(_, half)| half * unit);
+                    let (value, typed) = (d.to_physical(n), d.to_physical(back.unwrap()));
+                    if (typed - value).abs() > half_digit + 1e-5 * (1.0 + value.abs()) {
+                        wrong.push(format!("{name}: {value} shows {shown:?}, typing it gives {typed}"));
                         break;
                     }
                 }
-                checked += 1;
             }
         }
         assert!(wrong.is_empty(), "{} of {checked}:\n{}", wrong.len(), wrong.join("\n"));
-        assert!(checked > 300, "{checked}");
+        assert!(checked > 300 && percents > 50, "{checked}, {percents} in percent");
     }
 }

@@ -266,11 +266,12 @@ impl ParamDescriptor {
             && !self.name.is_empty()
     }
 
-    /// How many percent one physical unit of a [`ParamUnit::Percent`] parameter is: 100 for a
-    /// range of about one (0 to 1), 1 for a wider range, which is in percent already (0 to 100).
+    /// How many percent one physical unit of a [`ParamUnit::Percent`] parameter is: 100 for
+    /// values of up to about one (0 to 1, −1 to 1), 1 for larger ones, which are in percent already
+    /// (0 to 100). The size of the values tells, not the width of the range: −1 to 1 is 2 wide.
     fn percent_per_unit(&self) -> f64 {
         match self.mapping {
-            ParamMapping::Linear { min, max } | ParamMapping::Log { min, max } | ParamMapping::LogWithZero { min, max } if (max - min).abs() > 1.5 => 1.0,
+            ParamMapping::Linear { min, max } | ParamMapping::Log { min, max } | ParamMapping::LogWithZero { min, max } if min.abs().max(max.abs()) > 1.5 => 1.0,
             _ => 100.0,
         }
     }
@@ -438,6 +439,16 @@ mod tests {
             assert_eq!(size.parse(typed), Some(0.5), "{typed}");
         }
         assert_eq!(size.format(0.5), "125 %");
+        // both ways round zero, in units and in percent (issue #116: full depth showed "1 %")
+        for (min, max, scale) in [(-1.0, 1.0, 1.0), (-95.0, 95.0, 100.0)] {
+            let depth = ParamDescriptor::continuous(2, "depth", "Depth", ParamUnit::Percent, ParamMapping::Linear { min, max }, 0.5, ParamCategory::Modulation);
+            assert_eq!(depth.format(1.0), if scale == 1.0 { "100 %" } else { "95 %" });
+            for (typed, value) in [("50 %", 0.5), ("10 %", 0.1), ("-25 %", -0.25), ("1 %", 0.01), ("0 %", 0.0)] {
+                let n = depth.parse(typed).unwrap();
+                assert!((depth.to_physical(n) - value * scale).abs() < 1e-4, "{typed} of {min} to {max}: {}", depth.to_physical(n));
+                assert_eq!(depth.format(n), typed);
+            }
+        }
         let gain = ParamDescriptor::continuous(3, "gain", "Gain", ParamUnit::Decibel, ParamMapping::Linear { min: -60.0, max: 12.0 }, 0.8333333, ParamCategory::Mix);
         assert_eq!(gain.format(1.0), "12.0 dB");
         assert!((gain.parse("-6 dB").unwrap() - gain.to_normalized(-6.0)).abs() < 1e-6);
