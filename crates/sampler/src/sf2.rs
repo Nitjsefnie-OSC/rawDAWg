@@ -125,6 +125,8 @@ pub struct SampleHeader {
     pub loop_start: u32,
     pub loop_end: u32,
     pub sample_rate: u32,
+    /// The key the sample sounds at, 0 to 127. Key 60 stands for 255 in the file, a sample with no
+    /// pitch, and for 128 to 254, which the format does not allow (SoundFont 2.04, 7.10).
     pub original_pitch: u8,
     pub pitch_correction: i8,
     pub sample_link: u16,
@@ -338,7 +340,7 @@ pub fn parse(data: &[u8]) -> Result<SoundFont, Sf2Error> {
                                 loop_start: u32_at(c, i + 28),
                                 loop_end: u32_at(c, i + 32),
                                 sample_rate: u32_at(c, i + 36),
-                                original_pitch: c[i + 40],
+                                original_pitch: if c[i + 40] <= 127 { c[i + 40] } else { 60 },
                                 pitch_correction: c[i + 41] as i8,
                                 sample_link: u16_at(c, i + 42),
                                 sample_type: u16_at(c, i + 44),
