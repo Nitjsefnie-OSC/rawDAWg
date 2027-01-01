@@ -1026,7 +1026,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, MainThread<'a>> for AudioProcessor
         let fx_len = if is_synth { 0 } else { max_frames };
         let mut wrapper = EffectWrapper::new(shared.exported.has_mix);
         if !is_synth {
-            wrapper.prepare(latency, config.sample_rate, mix);
+            wrapper.prepare(latency, config.sample_rate, max_frames, mix);
             wrapper.bypass = bypass;
         }
         let discrete = integer_table(processor.descriptors());

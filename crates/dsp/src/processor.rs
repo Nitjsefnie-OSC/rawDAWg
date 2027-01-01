@@ -255,6 +255,12 @@ pub trait Processor: Send + std::any::Any {
     fn prepare(&mut self, spec: &PrepareSpec) -> Result<(), PrepareError>;
     fn process(&mut self, ctx: &mut ProcessContext<'_>);
     fn reset(&mut self);
+    /// RT-safe, bounded: let go of the sound it holds (echoes, tails) and go on from silence,
+    /// with every parameter value written so far, those no block has processed yet included.
+    /// Default: [`Processor::reset`].
+    fn silence(&mut self) {
+        self.reset();
+    }
     fn latency_frames(&self) -> u32 {
         0
     }

@@ -1195,6 +1195,10 @@ impl Processor for ClapProcessor {
         self.reset_plugin();
         self.pending.clear();
     }
+    fn silence(&mut self) {
+        // (CLAP's reset keeps the parameters; the queued writes are the next block's)
+        self.reset_plugin();
+    }
     fn latency_frames(&self) -> u32 {
         self.latency
     }

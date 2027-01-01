@@ -966,7 +966,7 @@ impl IComponentTrait for Component {
             }
             if !self.plugin.is_synth() {
                 let (mix, sr) = (self.mix(), st.sample_rate);
-                st.wrapper.prepare(latency, sr, mix);
+                st.wrapper.prepare(latency, sr, n, mix);
                 st.wrapper.bypass = self.bypass.load(Ordering::Relaxed);
             }
             st.prepared = true;
@@ -1124,7 +1124,7 @@ impl IAudioProcessorTrait for Component {
             }
             if !self.plugin.is_synth() {
                 let (mix, sr) = (self.mix(), st.sample_rate);
-                st.wrapper.prepare(latency, sr, mix);
+                st.wrapper.prepare(latency, sr, n, mix);
                 st.wrapper.bypass = self.bypass.load(Ordering::Relaxed);
             }
             st.prepared = true;

@@ -3677,6 +3677,7 @@ dependencies = [
  "egui",
  "rawdawg-dsp",
  "rawdawg-effects",
+ "rawdawg-rt",
  "rawdawg-synthesizer",
  "rawdawg-types",
  "rawdawg-ui",

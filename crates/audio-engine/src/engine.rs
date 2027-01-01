@@ -3845,11 +3845,11 @@ impl Engine {
                 let stage = &mut self.stage;
                 let events = stage.events.get_mut(slot).map(|v| v.as_mut_slice()).unwrap_or(&mut []);
                 sort_events_with(events, &mut stage.scratch);
-                let (node, fx_in) = (&mut plan.mixer[mi], &mut plan.fx_in);
+                let (node, fx_in, fading_in) = (&mut plan.mixer[mi], &mut plan.fx_in, &mut plan.scratch);
                 let node_sidechain = &mut node.sidechain;
                 let ins = &mut node.inserts[ii];
                 let (bl, br) = node.buffer.stereo_mut(frames);
-                if ins.bypass {
+                if ins.switch.is_resting() {
                     // true bypass keeps the chain's latency so parallel paths stay aligned
                     if ins.latency > 0 {
                         ins.dry[0].delay_block(bl, ins.latency as usize);
@@ -3868,7 +3868,15 @@ impl Engine {
                 il.copy_from_slice(bl);
                 ir.copy_from_slice(br);
                 {
-                    let inputs: [&[f32]; 2] = [il, ir];
+                    let inputs: [&[f32]; 2] = if ins.switch.is_starting() {
+                        let (sl, sr) = fading_in.stereo_mut(frames);
+                        sl.copy_from_slice(il);
+                        sr.copy_from_slice(ir);
+                        ins.switch.feed(sl, sr);
+                        [sl, sr]
+                    } else {
+                        [il, ir]
+                    };
                     let (scl, scr) = node_sidechain.stereo_mut(frames);
                     let sidechain: [&[f32]; 2] = [scl, scr];
                     let mut outputs: [&mut [f32]; 2] = [bl, br];
@@ -3885,11 +3893,10 @@ impl Engine {
                     self.status.nonfinite_blocks.incr();
                     ins.processor.reset();
                 }
-                if ins.has_mix {
+                let (lat, fading) = (ins.latency as usize, !ins.switch.is_on());
+                if ins.has_mix || fading {
                     let (il, ir) = fx_in.stereo_mut(frames);
-                    let lat = ins.latency as usize;
                     for i in 0..frames {
-                        let mix = ins.mix.next();
                         let (dl, dr) = if lat > 0 {
                             ins.dry[0].push(il[i]);
                             ins.dry[1].push(ir[i]);
@@ -3897,11 +3904,16 @@ impl Engine {
                         } else {
                             (il[i], ir[i])
                         };
-                        bl[i] = dl + (bl[i] - dl) * mix;
-                        br[i] = dr + (br[i] - dr) * mix;
+                        // how much of the effect is heard: its mix, and its bypass fading
+                        let mut wet = if ins.has_mix { ins.mix.next() } else { 1.0 };
+                        if fading {
+                            wet *= ins.switch.next();
+                        }
+                        bl[i] = dl + (bl[i] - dl) * wet;
+                        br[i] = dr + (br[i] - dr) * wet;
                     }
-                } else if ins.latency > 0 {
-                    // keep the dry line in step for a later mix change
+                } else if lat > 0 {
+                    // keep the dry line in step for a later bypass
                     let (il, ir) = fx_in.stereo_mut(frames);
                     for i in 0..frames {
                         ins.dry[0].push(il[i]);

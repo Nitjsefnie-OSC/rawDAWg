@@ -1797,6 +1797,18 @@ impl Vst3Processor {
         }
     }
 
+    /// Switch the plugin's processing off and on, where it may clear its buffers.
+    fn restart_processing(&self) {
+        if let Some(p) = self.processor.as_ref() {
+            // SAFETY: the component is active and this thread is the one processing it; the
+            // answer is ignored (many plugins return `kNotImplemented`)
+            unsafe {
+                p.setProcessing(0);
+                p.setProcessing(1);
+            }
+        }
+    }
+
     /// Play frames `start..end` of the block: one `process` call of the plugin.
     fn process_span(&mut self, ctx: &mut ProcessContext<'_>, start: usize, end: usize) {
         let frames = end - start;
@@ -1942,20 +1954,17 @@ impl Processor for Vst3Processor {
             if at > start {
                 self.process_span(ctx, start, at);
             }
-            if let Some(p) = self.processor.as_ref() {
-                // SAFETY: the component is active and this thread is the one processing it; the
-                // answer is ignored (many plugins return `kNotImplemented`)
-                unsafe {
-                    p.setProcessing(0);
-                    p.setProcessing(1);
-                }
-            }
+            self.restart_processing();
             (start, from, last) = (at, next, Some(at));
         }
         self.process_span(ctx, start, frames);
     }
     fn reset(&mut self) {
         self.pending.clear();
+    }
+    fn silence(&mut self) {
+        // best effort, as at a panic; the queued writes are the next block's
+        self.restart_processing();
     }
     fn latency_frames(&self) -> u32 {
         self.latency
