@@ -15224,6 +15224,18 @@ fn system_default_shows_no_other_devices_capabilities_when_the_default_is_not_li
 }
 
 #[test]
+fn settings_show_an_unplugged_input_device_as_not_found() {
+    let mut h = settings_on(windows_with_a_scarlett());
+    let default_texts = h.drawn_texts();
+    assert_eq!(default_texts.iter().filter(|t| t.as_str() == "System default").count(), 2, "{default_texts:?}");
+    assert!(!default_texts.iter().any(|t| t == "Saved device (not found)"), "{default_texts:?}");
+    h.app.prefs.input_device_id = Some("wasapi:unplugged-mic".to_owned());
+    let missing_texts = h.drawn_texts();
+    assert!(missing_texts.iter().any(|t| t == "Saved device (not found)"), "{missing_texts:?}");
+    assert_eq!(missing_texts.iter().filter(|t| t.as_str() == "System default").count(), 1, "{missing_texts:?}");
+}
+
+#[test]
 fn an_input_control_in_settings_waits_for_apply_and_never_opens_the_unapplied_output() {
     use rawdawg_audio_io::stream::StreamConfigRequest;
     // independent review of 6180048666: only Apply changes the running stream (ADR 0010). The

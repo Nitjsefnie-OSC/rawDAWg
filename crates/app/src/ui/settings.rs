@@ -391,7 +391,10 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             changed |= ui.checkbox(&mut app.prefs.input_enabled, "Open an input device").on_hover_text("Off by default; the input is opened at the output's sample rate").changed();
             ui.horizontal(|ui| {
                 ui.label("Input device");
-                let current = app.prefs.input_device_id.as_ref().and_then(|id| app.devices.find(id)).map(|d| d.name.clone()).unwrap_or_else(|| "System default".to_owned());
+                let current = match &app.prefs.input_device_id {
+                    Some(id) => app.devices.find(id).map_or_else(|| missing_device_label(id), |d| d.name.clone()),
+                    None => "System default".to_owned(),
+                };
                 egui::ComboBox::from_id_salt("input-device").selected_text(current).width(300.0).show_ui(ui, |ui| {
                     if ui.selectable_label(app.prefs.input_device_id.is_none(), "System default").clicked() {
                         app.prefs.input_device_id = None;
