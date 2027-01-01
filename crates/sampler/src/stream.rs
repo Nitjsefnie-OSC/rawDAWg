@@ -139,8 +139,9 @@ impl StreamReader {
         if self.flac {
             // Symphonia 0.6.1 keeps the number of the last packet it read when a seek lands on the
             // file's first one, and then refuses the packets up to that number: the audio stopped
-            // after the first. A seek to the end makes it forget.
-            let end = Timestamp::new(self.info.frames.saturating_sub(1) as i64);
+            // after the first. A seek to the end makes it forget, or past it when the file does not
+            // say its length (0): that one fails, but only once it has been through the file.
+            let end = Timestamp::new(if self.info.frames == 0 { i64::from(u32::MAX) } else { self.info.frames as i64 - 1 });
             let _ = crate::decode::contain(|| format.seek(SeekMode::Accurate, SeekTo::Timestamp { ts: end, track_id }).map_err(|e| DecodeError::Decode(e.to_string())));
         }
         crate::decode::contain(|| format.seek(SeekMode::Accurate, SeekTo::Timestamp { ts, track_id }).map_err(|e| DecodeError::Decode(e.to_string())))?;
