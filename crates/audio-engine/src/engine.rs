@@ -1153,8 +1153,15 @@ pub struct Engine {
     /// same block, at another loop wrap, waits for the next): its own bound, apart from the
     /// controllers played, so a restore never takes their room.
     ctrl_chased: bool,
-    /// Emit the automation values in force at the playhead on the next block (after seek/start/swap).
+    /// Automated parameters are left whose value at the playhead is to be written
+    /// ([`Plan::param_pending`]): all after a start, seek, loop or plan swap, or one whose value
+    /// due in a block found no room.
     chase_params: bool,
+    /// Where the next walk over them starts: where the last one stopped at the block's bound (so
+    /// that none waits for ever behind others asked for again and again).
+    param_chase_start: usize,
+    /// How many of them this block may still restore ([`MAX_RESTORED_PARAMS_PER_BLOCK`]).
+    param_chase_budget: usize,
     playing: bool,
     mode: TransportMode,
     position: i64,
@@ -1304,6 +1311,19 @@ fn partition_point_counted(slice: &[u32], pred: impl Fn(u32) -> bool, reads: &mu
     lo
 }
 
+/// The first bit set in `marks` from `from` and before `to`.
+fn next_marked(marks: &[u64], from: usize, to: usize) -> Option<usize> {
+    let mut at = from;
+    while at < to {
+        let rest = marks[at / 64] >> (at % 64);
+        if rest != 0 {
+            return Some(at + rest.trailing_zeros() as usize).filter(|k| *k < to);
+        }
+        at = (at / 64 + 1) * 64;
+    }
+    None
+}
+
 /// What became of one restored controller value ([`Engine::stage_restored`]).
 enum Restored {
     Written,
@@ -1318,6 +1338,10 @@ enum Restored {
 /// stages at most both: the event stage keeps the rest of its room (4 096 per channel by
 /// default) for notes, and the callback reads no more of them.
 pub const MAX_CONTROLLERS_PER_BLOCK: usize = 256;
+
+/// Automated parameters one block restores at most after a start, a seek, a loop wrap or a plan
+/// swap ([`Engine::restore_params`]); the rest follow in the next blocks.
+pub const MAX_RESTORED_PARAMS_PER_BLOCK: usize = 256;
 
 /// See `Engine::block_map`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1382,6 +1406,8 @@ impl Engine {
             chase_from: [0; crate::schedule::MAX_CHASED_CONTROLLERS],
             chase_start: 0,
             chase_params: false,
+            param_chase_start: 0,
+            param_chase_budget: 0,
             playing: false,
             mode: TransportMode::Pattern,
             position: 0,
@@ -1514,7 +1540,7 @@ impl Engine {
         self.param_cursor = self.schedule().params.partition_point(|p| p.frame < self.position);
         self.ctrl_cursor = self.schedule().controllers.partition_point(|c| c.frame < self.position);
         self.restore_all_controllers();
-        self.chase_params = true;
+        self.restore_all_params();
         let pos = self.position;
         let sched = self.schedule();
         self.cursor = sched.notes.partition_point(|n| n.on_frame < pos);
@@ -1556,6 +1582,50 @@ impl Engine {
             self.chase_keep_pedal[k / 64] &= !(1 << (k % 64));
             self.chase_from[k] = 0;
             self.ctrl_chase = true;
+        }
+    }
+
+    /// Write every automated parameter's value at the playhead, from the next span on.
+    fn restore_all_params(&mut self) {
+        let n = self.schedule().param_index.len();
+        for (w, word) in self.plan.param_pending.iter_mut().enumerate() {
+            let bits = n.saturating_sub(w * 64).min(64);
+            *word = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        }
+        self.chase_params = n > 0;
+    }
+
+    /// Write the values still to be restored at `block_offset`, where the playhead is: each
+    /// parameter's latest before it (one with none keeps what it has). At most
+    /// [`MAX_RESTORED_PARAMS_PER_BLOCK`] a block, and only into half of a processor's room, which
+    /// leaves the other half to notes: the rest follow in the next block, with the values they
+    /// have by then. A processor with no room never holds back another's.
+    fn restore_params(&mut self, block_offset: usize) {
+        self.chase_params = false;
+        let n = self.schedule().param_index.len();
+        let first = if self.param_chase_start < n { self.param_chase_start } else { 0 };
+        for (from, to) in [(first, n), (0, first)] {
+            let mut from = from;
+            while let Some(k) = next_marked(&self.plan.param_pending, from, to) {
+                from = k + 1;
+                if self.param_chase_budget == 0 {
+                    self.param_chase_start = k;
+                    self.chase_params = true;
+                    return;
+                }
+                let schedule = self.schedule();
+                if let Some(i) = schedule.param_index.latest_before(k, self.param_cursor) {
+                    let p = schedule.params[i];
+                    if !self.stage_automation(p, block_offset, true) {
+                        // no room for its processor's others either
+                        from = self.schedule().param_index.after_slot(p.slot);
+                        self.chase_params = true;
+                        continue;
+                    }
+                }
+                self.param_chase_budget -= 1;
+                self.plan.param_pending[k / 64] &= !(1 << (k % 64));
+            }
         }
     }
 
@@ -2883,6 +2953,7 @@ impl Engine {
         self.span_count = 0;
         self.ctrl_budget = MAX_CONTROLLERS_PER_BLOCK;
         self.ctrl_chased = false;
+        self.param_chase_budget = MAX_RESTORED_PARAMS_PER_BLOCK;
         // a block the transport does not play (stopped, counting in) plays no span: its start is
         // the playhead, but nothing of the song sounds in it (the metronome clicks none of its
         // beats, also when a count-in ends inside it and playback starts with the next block)
@@ -2914,23 +2985,9 @@ impl Engine {
                     i += 1;
                 }
             }
-            // automation chase: the latest value per target before the playhead (bounded scan)
+            // automation chase: the latest value of each parameter before the playhead
             if self.chase_params {
-                self.chase_params = false;
-                let mut seen: [(u16, u32); 64] = [(u16::MAX, u32::MAX); 64];
-                let mut n_seen = 0usize;
-                let mut i = self.param_cursor;
-                while i > 0 && n_seen < seen.len() {
-                    i -= 1;
-                    let p = self.schedule().params[i];
-                    let key = (p.slot, p.id.0);
-                    if seen[..n_seen].contains(&key) {
-                        continue;
-                    }
-                    seen[n_seen] = key;
-                    n_seen += 1;
-                    self.stage_automation(p, block_offset);
-                }
+                self.restore_params(block_offset);
             }
             // recorded controllers: the latest of each (channel, CC / bend / pressure) before the
             // playhead, so a bend held there is in place when playback starts, seeks or loops
@@ -3040,7 +3097,14 @@ impl Engine {
                 if p.frame < start {
                     continue;
                 }
-                self.stage_automation(p, (p.frame - start) as usize + block_offset);
+                if !self.stage_automation(p, (p.frame - start) as usize + block_offset, false) {
+                    // counted, and the parameter's value at the playhead written next block
+                    self.status.dropped_events.incr();
+                    if let Some(k) = self.schedule().param_index.find(p.slot, p.id) {
+                        self.plan.param_pending[k / 64] |= 1 << (k % 64);
+                        self.chase_params = true;
+                    }
+                }
             }
             // recorded controllers in [start, end), before the note-ons of the same frame (a bend
             // recorded with a note is in place when it starts). At most the block's controller
@@ -3208,37 +3272,41 @@ impl Engine {
         self.monitor_ring.clear();
     }
 
-    /// An automation value the transport reaches at block offset `at`, to its processor. An insert
-    /// whose audio arrives late gets it when that audio does ([`Self::deliver_late_params`]).
-    fn stage_automation(&mut self, p: crate::schedule::ScheduledParam, at: usize) {
+    /// An automation value the transport reaches at block offset `at`, or one `restored` there, to
+    /// its processor. An insert whose audio arrives late gets it when that audio does
+    /// ([`Self::deliver_late_params`]). False when there is no room for it.
+    fn stage_automation(&mut self, p: crate::schedule::ScheduledParam, at: usize, restored: bool) -> bool {
         if let Some(crate::plan::Slot::Insert { mixer, insert }) = self.plan.slots.get(usize::from(p.slot)).copied() {
             let ins = &mut self.plan.mixer[mixer].inserts[insert];
             if ins.input_latency > 0 {
-                let due = self.rendered + at as u64 + u64::from(ins.input_latency);
-                if !ins.late.push(crate::plan::LateParam { due, id: p.id, value: p.value }) {
-                    // counted, and the latest value of each parameter written again next block
-                    self.status.dropped_events.incr();
-                    self.chase_params = true;
+                if restored && ins.late.is_on_its_way(p.id, p.value, self.rendered) {
+                    return true;
                 }
-                return;
+                let due = self.rendered + at as u64 + u64::from(ins.input_latency);
+                return ins.late.push(crate::plan::LateParam { due, id: p.id, value: p.value });
             }
         }
-        let ev = TimedEvent::new(at as u32, EventSource::Transport, 0, EventKind::Param { id: p.id, value: p.value });
-        if !self.stage.push(usize::from(p.slot), ev) {
-            self.status.dropped_events.incr();
+        let slot = usize::from(p.slot);
+        if restored && self.stage.staged_len(slot) >= self.stage.capacity / 2 {
+            return false;
         }
+        self.stage.push(slot, TimedEvent::new(at as u32, EventSource::Transport, 0, EventKind::Param { id: p.id, value: p.value }))
     }
 
     /// Stage the waiting automation whose audio reaches its insert in this block. It goes on
-    /// after a stop: so does the audio.
+    /// after a stop: so does the audio. What finds no room waits on for the next block, the newest
+    /// value of each parameter (the values those replace are counted as dropped).
     fn deliver_late_params(&mut self, frames: usize) {
         let start = self.rendered;
         for ins in self.plan.mixer.iter_mut().flat_map(|m| m.inserts.iter_mut()).filter(|i| i.input_latency > 0) {
-            while let Some(p) = ins.late.pop_before(start + frames as u64) {
+            let end = start + frames as u64;
+            while let Some(p) = ins.late.next_before(end) {
                 let ev = TimedEvent::new(p.due.saturating_sub(start) as u32, EventSource::Transport, 0, EventKind::Param { id: p.id, value: p.value });
                 if !self.stage.push(ins.slot, ev) {
-                    self.status.dropped_events.incr();
+                    self.status.dropped_events.add(ins.late.keep_newest_before(end) as u64);
+                    break;
                 }
+                ins.late.pop();
             }
         }
     }

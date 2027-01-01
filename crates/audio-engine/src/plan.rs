@@ -134,6 +134,16 @@ pub struct ClipBus {
 pub struct LateParams {
     queue: std::collections::VecDeque<LateParam>,
     capacity: usize,
+    /// The insert's automated parameters, ascending, each with the last value queued for it.
+    last: Vec<LastQueued>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LastQueued {
+    id: rawdawg_types::ParamId,
+    queued: Option<LateParam>,
+    /// Scratch of [`LateParams::keep_newest_before`]: the newest value waiting.
+    newest: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -145,16 +155,31 @@ pub struct LateParam {
 }
 
 impl LateParams {
-    pub fn new(capacity: usize) -> Self {
-        Self { queue: std::collections::VecDeque::with_capacity(capacity), capacity }
+    /// For an insert with these `automated` parameters (ascending).
+    pub fn new(capacity: usize, automated: impl IntoIterator<Item = rawdawg_types::ParamId>) -> Self {
+        let last = automated.into_iter().map(|id| LastQueued { id, queued: None, newest: None }).collect();
+        Self { queue: std::collections::VecDeque::with_capacity(capacity), capacity, last }
+    }
+    fn last_of(&mut self, id: rawdawg_types::ParamId) -> Option<&mut LastQueued> {
+        self.last.binary_search_by_key(&id.0, |l| l.id.0).ok().map(|k| &mut self.last[k])
     }
     /// `false` when full (nothing is allocated here).
     pub fn push(&mut self, p: LateParam) -> bool {
         let room = self.queue.len() < self.capacity;
         if room {
             self.queue.push_back(p);
+            if let Some(l) = self.last_of(p.id) {
+                l.queued = Some(p);
+            }
         }
         room
+    }
+    /// Whether the last value queued for `id` is this one, and is not due before frame `now` (so
+    /// it still waits): the parameter keeps it from there on, and writing it again changes
+    /// nothing. Edits in quick succession restore every value each time, and would fill the queue
+    /// with them.
+    pub fn is_on_its_way(&mut self, id: rawdawg_types::ParamId, value: f32, now: u64) -> bool {
+        self.last_of(id).and_then(|l| l.queued).is_some_and(|q| q.value == value && q.due >= now)
     }
     /// Go on with what waits in `old`, the queue of the plan before: audio already on its way
     /// keeps its values, also those of a curve this plan no longer has. In the larger of the two
@@ -163,23 +188,63 @@ impl LateParams {
     /// twice the densest stretch of its own.
     fn take_over(&mut self, old: &mut Self) {
         if old.capacity >= self.capacity {
-            std::mem::swap(self, old);
+            std::mem::swap(&mut self.queue, &mut old.queue);
+            std::mem::swap(&mut self.capacity, &mut old.capacity);
         } else {
             // (fewer than fit in the smaller one)
             self.queue.append(&mut old.queue);
         }
+        let mut before = old.last.iter().peekable();
+        for l in &mut self.last {
+            while before.next_if(|b| b.id.0 < l.id.0).is_some() {}
+            if let Some(b) = before.next_if(|b| b.id == l.id) {
+                l.queued = b.queued;
+            }
+        }
     }
-    /// The next value due before frame `end`.
-    pub fn pop_before(&mut self, end: u64) -> Option<LateParam> {
-        if self.queue.front()?.due >= end { None } else { self.queue.pop_front() }
+    /// The next value due before frame `end`. It waits on until it is taken ([`Self::pop`]).
+    pub fn next_before(&self, end: u64) -> Option<LateParam> {
+        self.queue.front().copied().filter(|p| p.due < end)
+    }
+    pub fn pop(&mut self) {
+        self.queue.pop_front();
+    }
+    /// Of the values due before frame `end`, keep the newest of each parameter, at the place in
+    /// the queue of the one that waits longest: the insert had no room for them all, and however
+    /// long that lasts, no more wait for it than it has parameters, and each gets its turn. How
+    /// many were left out.
+    pub fn keep_newest_before(&mut self, end: u64) -> usize {
+        let due = self.queue.partition_point(|p| p.due < end);
+        for i in 0..due {
+            let p = self.queue[i];
+            if let Some(l) = self.last_of(p.id) {
+                l.newest = Some(p.value);
+            }
+        }
+        let mut kept = 0;
+        for i in 0..due {
+            let mut p = self.queue[i];
+            // (a parameter this plan no longer automates keeps all)
+            if let Some(l) = self.last_of(p.id) {
+                let Some(newest) = l.newest.take() else { continue };
+                p.value = newest;
+            }
+            self.queue[kept] = p;
+            kept += 1;
+        }
+        self.queue.drain(kept..due);
+        due - kept
     }
 }
 
 /// Room for every automation value that can wait `delay` frames for one insert, whose values are
 /// scheduled at `frames` (ascending): the densest stretch of the song that long, twice over
-/// for a seek or a loop wrap inside it, the whole loop as often as it fits, and the values a
-/// restore writes.
-fn late_capacity(frames: &[i64], delay: u32, max_frames: usize, (loop_start, loop_end): (i64, i64)) -> usize {
+/// for a seek or a loop wrap inside it, the whole loop as often as it fits, and the values the
+/// restore at each pass writes, one for each of its `automated` parameters. (A plan swap's
+/// restore writes only what is not on its way already, [`LateParams::is_on_its_way`]. Edits that
+/// each change many curves within one such delay may still find it full: what is refused then is
+/// counted, and written once there is room.)
+fn late_capacity(frames: &[i64], automated: usize, delay: u32, max_frames: usize, (loop_start, loop_end): (i64, i64)) -> usize {
     if frames.is_empty() || delay == 0 {
         return 0;
     }
@@ -193,7 +258,7 @@ fn late_capacity(frames: &[i64], delay: u32, max_frames: usize, (loop_start, loo
     }
     let in_loop = frames.partition_point(|f| *f < loop_end).saturating_sub(frames.partition_point(|f| *f < loop_start));
     let passes = (window / (loop_end - loop_start).max(1)) as usize + 2;
-    (2 * most).max(in_loop.saturating_mul(passes)).saturating_add(256).min(MAX_LATE_PARAMS)
+    (2 * most).max(in_loop.saturating_mul(passes)).saturating_add(automated.saturating_mul(passes).max(256)).min(MAX_LATE_PARAMS)
 }
 
 /// Most automation values that wait for one insert.
@@ -302,6 +367,11 @@ pub struct Plan {
     pub scratch: AudioBuffer,
     pub pattern_schedule: Schedule,
     pub song_schedule: Schedule,
+    /// The automated parameters (by their place in the schedule's [`ParamIndex`], one bit each)
+    /// whose value at the playhead is still to be written. Room for either schedule's.
+    ///
+    /// [`ParamIndex`]: crate::schedule::ParamIndex
+    pub param_pending: Vec<u64>,
     /// The project's tempo map: Song mode's.
     pub tempo: TempoMap,
     /// Pattern mode's: the tempo at tick 0 throughout, as the pattern schedule and a Pattern
@@ -764,7 +834,7 @@ pub fn compile_with(
                 dry: [DelayLine::new(latency as usize), DelayLine::new(latency as usize)],
                 slot,
                 input_latency: 0,
-                late: LateParams::new(0),
+                late: LateParams::new(0, []),
                 sidechain_frames: 0,
                 sidechain_comp: [DelayLine::new(0), DelayLine::new(0)],
             });
@@ -1038,9 +1108,10 @@ pub fn compile_with(
             if late > 0 {
                 let capacity = |s: &Schedule| {
                     let frames: Vec<i64> = s.params.iter().filter(|p| usize::from(p.slot) == ins.slot).map(|p| p.frame).collect();
-                    late_capacity(&frames, late, max_frames, (s.loop_start_frame, s.loop_end_frame))
+                    late_capacity(&frames, s.param_index.of_slot(ins.slot).count(), late, max_frames, (s.loop_start_frame, s.loop_end_frame))
                 };
-                ins.late = LateParams::new(capacity(&pattern_schedule).max(capacity(&song_schedule)));
+                let automated: std::collections::BTreeSet<u32> = [&pattern_schedule, &song_schedule].iter().flat_map(|s| s.param_index.of_slot(ins.slot)).map(|id| id.0).collect();
+                ins.late = LateParams::new(capacity(&pattern_schedule).max(capacity(&song_schedule)), automated.into_iter().map(rawdawg_types::ParamId));
             }
             if node.sidechain_fed && ii < last && ins.latency > 0 {
                 let need = ins.latency as usize;
@@ -1062,6 +1133,7 @@ pub fn compile_with(
         master_limiter: PeakLimiter::new(sr as f32, 0.001, 0.05, rawdawg_dsp::math::db_to_lin(-0.3)),
         master_protection: project.mixer.master_protection,
         scratch: AudioBuffer::new(2, max_frames),
+        param_pending: vec![0; pattern_schedule.param_index.len().max(song_schedule.param_index.len()).div_ceil(64)],
         pattern_schedule,
         song_schedule,
         pattern_tempo: TempoMap::constant(tempo.tempo_at(rawdawg_types::units::Tick::ZERO)),
@@ -1135,6 +1207,7 @@ impl Plan {
             scratch: AudioBuffer::new(2, max_frames),
             pattern_schedule: Schedule::default(),
             song_schedule: Schedule::default(),
+            param_pending: Vec::new(),
             tempo: TempoMap::default(),
             pattern_tempo: TempoMap::default(),
             meter: MeterMap::default(),

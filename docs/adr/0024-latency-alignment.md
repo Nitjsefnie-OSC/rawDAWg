@@ -27,7 +27,9 @@ it. Everything that belongs to a position is delayed to the audio of that positi
 4. **Automation** of an insert waits in a queue of that insert (`LateParams`) for the latency
    before it, counted in rendered frames: it goes on over a loop wrap, a seek and a stop, as the
    audio does. The queue is allocated with the plan, from the densest stretch of automation that
-   can wait at once.
+   can wait at once. A value whose block has no room left for events waits for the next one, the
+   newest of each parameter when that lasts. A plan swap restores only the values that are not on
+   their way already.
 5. **Exports** render the latency on top and drop it from the front: the mix by the master's
    latency and the protection limiter's lookahead, each stem by its own strip's.
 6. **MIDI takes** are moved earlier by the latency of the mix when the recording started, as
