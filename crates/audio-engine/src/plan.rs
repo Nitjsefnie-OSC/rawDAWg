@@ -168,9 +168,9 @@ impl LateParams {
 
 /// Room for every automation value that can wait `delay` frames for one insert, whose values are
 /// scheduled at `frames` (ascending): the densest stretch of the song that long, twice over
-/// for a seek or a loop wrap inside it, the whole loop as often as it fits, and the values a
-/// restore writes.
-fn late_capacity(frames: &[i64], delay: u32, max_frames: usize, (loop_start, loop_end): (i64, i64)) -> usize {
+/// for a seek or a loop wrap inside it, the whole loop as often as it fits, and the values the
+/// restore at each pass writes, one for each of its `automated` parameters.
+fn late_capacity(frames: &[i64], automated: usize, delay: u32, max_frames: usize, (loop_start, loop_end): (i64, i64)) -> usize {
     if frames.is_empty() || delay == 0 {
         return 0;
     }
@@ -184,7 +184,7 @@ fn late_capacity(frames: &[i64], delay: u32, max_frames: usize, (loop_start, loo
     }
     let in_loop = frames.partition_point(|f| *f < loop_end).saturating_sub(frames.partition_point(|f| *f < loop_start));
     let passes = (window / (loop_end - loop_start).max(1)) as usize + 2;
-    (2 * most).max(in_loop.saturating_mul(passes)).saturating_add(256).min(MAX_LATE_PARAMS)
+    (2 * most).max(in_loop.saturating_mul(passes)).saturating_add(automated.saturating_mul(passes).max(256)).min(MAX_LATE_PARAMS)
 }
 
 /// Most automation values that wait for one insert.
@@ -291,6 +291,11 @@ pub struct Plan {
     pub scratch: AudioBuffer,
     pub pattern_schedule: Schedule,
     pub song_schedule: Schedule,
+    /// The automated parameters (by their place in the schedule's [`ParamIndex`], one bit each)
+    /// whose value at the playhead is still to be written. Room for either schedule's.
+    ///
+    /// [`ParamIndex`]: crate::schedule::ParamIndex
+    pub param_pending: Vec<u64>,
     /// The project's tempo map: Song mode's.
     pub tempo: TempoMap,
     /// Pattern mode's: the tempo at tick 0 throughout, as the pattern schedule and a Pattern
@@ -991,7 +996,7 @@ pub fn compile_with(
             if late > 0 {
                 let capacity = |s: &Schedule| {
                     let frames: Vec<i64> = s.params.iter().filter(|p| usize::from(p.slot) == ins.slot).map(|p| p.frame).collect();
-                    late_capacity(&frames, late, max_frames, (s.loop_start_frame, s.loop_end_frame))
+                    late_capacity(&frames, s.param_index.automated_in(ins.slot), late, max_frames, (s.loop_start_frame, s.loop_end_frame))
                 };
                 ins.late = LateParams::new(capacity(&pattern_schedule).max(capacity(&song_schedule)));
             }
@@ -1015,6 +1020,7 @@ pub fn compile_with(
         master_limiter: PeakLimiter::new(sr as f32, 0.001, 0.05, rawdawg_dsp::math::db_to_lin(-0.3)),
         master_protection: project.mixer.master_protection,
         scratch: AudioBuffer::new(2, max_frames),
+        param_pending: vec![0; pattern_schedule.param_index.len().max(song_schedule.param_index.len()).div_ceil(64)],
         pattern_schedule,
         song_schedule,
         pattern_tempo: TempoMap::constant(tempo.tempo_at(rawdawg_types::units::Tick::ZERO)),
@@ -1084,6 +1090,7 @@ impl Plan {
             scratch: AudioBuffer::new(2, max_frames),
             pattern_schedule: Schedule::default(),
             song_schedule: Schedule::default(),
+            param_pending: Vec::new(),
             tempo: TempoMap::default(),
             pattern_tempo: TempoMap::default(),
             meter: MeterMap::default(),

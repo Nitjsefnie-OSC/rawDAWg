@@ -263,6 +263,60 @@ pub const AUTOMATION_STEP_FRAMES: i64 = 64;
 /// Upper bound of generated automation events per schedule.
 pub const MAX_AUTOMATION_EVENTS: usize = 1 << 20;
 
+/// For each automated parameter, where its events are in [`Schedule::params`]: a start, seek or
+/// loop finds the value each has at the playhead with one binary search, however many parameters
+/// and events there are. Built with the plan, off the audio thread.
+#[derive(Clone, Debug, Default)]
+pub struct ParamIndex {
+    /// The positions of the events in `params`: parameter after parameter, ascending within each.
+    order: Vec<u32>,
+    /// The parameters (slot and id, ascending), each with the end of its stretch of `order`.
+    keys: Vec<((u16, u32), usize)>,
+}
+
+impl ParamIndex {
+    fn new(params: &[ScheduledParam]) -> Self {
+        let key = |i: u32| (params[i as usize].slot, params[i as usize].id.0);
+        let mut order: Vec<u32> = (0..params.len() as u32).collect();
+        order.sort_unstable_by_key(|&i| (key(i), i));
+        let mut end = 0;
+        let keys = order
+            .chunk_by(|a, b| key(*a) == key(*b))
+            .map(|events| {
+                end += events.len();
+                (key(events[0]), end)
+            })
+            .collect();
+        Self { order, keys }
+    }
+    /// How many parameters are automated.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+    /// How many of them are of `slot`'s processor.
+    pub fn automated_in(&self, slot: usize) -> usize {
+        self.keys.iter().filter(|k| usize::from(k.0.0) == slot).count()
+    }
+    /// The place of a parameter among them.
+    pub fn find(&self, slot: u16, id: rawdawg_types::ParamId) -> Option<usize> {
+        self.keys.binary_search_by_key(&(slot, id.0), |k| k.0).ok()
+    }
+    /// The place of the first parameter of a slot after `slot`.
+    pub fn after_slot(&self, slot: u16) -> usize {
+        self.keys.partition_point(|k| k.0.0 <= slot)
+    }
+    /// The last event of parameter `k` before position `cursor` of `params`.
+    pub fn latest_before(&self, k: usize, cursor: usize) -> Option<usize> {
+        let start = if k == 0 { 0 } else { self.keys[k - 1].1 };
+        let events = &self.order[start..self.keys[k].1];
+        let n = events.partition_point(|&i| (i as usize) < cursor);
+        (n > 0).then(|| events[n - 1] as usize)
+    }
+}
+
 /// Immutable compiled schedule, sorted by `on_frame` then deterministic order.
 #[derive(Clone, Debug, Default)]
 pub struct Schedule {
@@ -285,6 +339,8 @@ pub struct Schedule {
     pub release_actions: Vec<u32>,
     /// Automation events sorted by frame (song automation clips; pattern automation in both modes).
     pub params: Vec<ScheduledParam>,
+    /// Where each automated parameter's events are in `params`.
+    pub param_index: ParamIndex,
     /// Loop region in frames (pattern length in pattern mode; loop range or song end in song mode).
     pub loop_start_frame: i64,
     pub loop_end_frame: i64,
@@ -343,6 +399,7 @@ impl Schedule {
             emit_curve(curve, ci as u16, &placement, &|t| constant.tick_to_frame(Tick(t), rate), &mut params);
         }
         params.sort_by_key(|p| (p.frame, p.slot, p.id.0));
+        let param_index = ParamIndex::new(&params);
         Self {
             notes,
             controllers,
@@ -351,6 +408,7 @@ impl Schedule {
             unchased_controllers,
             release_actions,
             params,
+            param_index,
             loop_start_frame: 0,
             loop_end_frame: constant.tick_to_frame(pat.length_ticks, rate).max(1),
             loop_enabled: true,
@@ -566,6 +624,7 @@ impl Schedule {
             }
         }
         params.sort_by_key(|p| (p.frame, p.slot, p.id.0));
+        let param_index = ParamIndex::new(&params);
         let end_frame = tempo.tick_to_frame(end_tick, rate).max(1);
         let (ls, le, en) = match project.r#loop {
             Some(l) if l.enabled => (tempo.tick_to_frame(l.start_tick, rate), tempo.tick_to_frame(l.end_tick, rate), true),
@@ -579,6 +638,7 @@ impl Schedule {
             unchased_controllers,
             release_actions,
             params,
+            param_index,
             loop_start_frame: ls,
             loop_end_frame: le.max(ls + 1),
             loop_enabled: en,
