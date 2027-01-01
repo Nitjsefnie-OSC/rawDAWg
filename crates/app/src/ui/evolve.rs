@@ -46,6 +46,9 @@ pub(crate) struct EvolveState {
     pub morph_corners: [Option<Patch>; 4],
     pub morph_xy: (f32, f32),
     pub morph_recording: Vec<(f32, f32, f64)>,
+    /// Where the drag on the pad is while the pointer has not moved yet (a spot held to hear it):
+    /// the first point of the recording that its movement will start.
+    pub morph_start: Option<(f32, f32, f64)>,
     pub morph_last: Option<Patch>,
     /// Play previews about as loud as the sound before the preview (on by default).
     pub match_levels: bool,
@@ -454,10 +457,6 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             let anchor = [egui::Align2::LEFT_TOP, egui::Align2::RIGHT_TOP, egui::Align2::LEFT_BOTTOM, egui::Align2::RIGHT_BOTTOM][i];
             painter.text(pos, anchor, *corner, egui::FontId::proportional(12.0), theme::TEXT_SECONDARY);
         }
-        // each movement is a recording of its own: what was tried before is not part of it
-        if resp.drag_started() {
-            app.synth_panel.evolve.morph_recording.clear();
-        }
         if (resp.dragged() || resp.clicked())
             && let Some(pos) = resp.interact_pointer_pos()
         {
@@ -498,10 +497,27 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                 }
                 if playing {
                     app.synth_panel.evolve.morph_last = Some(m);
-                    // a click only auditions a spot: the movement recorded before it stays
-                    if resp.dragged() {
-                        let t = ui.input(|i| i.time);
-                        app.synth_panel.evolve.morph_recording.push((nx, ny, t));
+                }
+                if resp.dragged() {
+                    // the pointer itself, by egui's own measure of a click: the pad can move under it
+                    let click = ui.ctx().options(|o| o.input_options.max_click_dist);
+                    let (t, moved) = ui.input(|i| (i.time, i.pointer.press_origin().is_some_and(|o| o.distance(pos) > click)));
+                    let evolve = &mut app.synth_panel.evolve;
+                    let point = (nx, ny, t);
+                    if resp.drag_started() {
+                        evolve.morph_start = Some(point);
+                    }
+                    match evolve.morph_start {
+                        // each movement is a recording of its own: what was tried before is not part of it
+                        Some(start) if playing && moved && (start.0, start.1) != (nx, ny) => {
+                            evolve.morph_start = None;
+                            evolve.morph_recording = vec![start, point];
+                        }
+                        // a click or a long still press (a drag to egui) only auditions a spot, and a
+                        // refused one not even that: the movement recorded before it stays
+                        Some(_) => evolve.morph_start = Some(point),
+                        None if playing => evolve.morph_recording.push(point),
+                        None => {}
                     }
                 }
             }
