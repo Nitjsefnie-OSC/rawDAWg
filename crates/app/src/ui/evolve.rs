@@ -509,7 +509,7 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                     }
                     match evolve.morph_start {
                         // each movement is a recording of its own: what was tried before is not part of it
-                        Some(start) if playing && moved && (start.0, start.1) != (nx, ny) => {
+                        Some(start) if playing && moved => {
                             evolve.morph_start = None;
                             evolve.morph_recording = vec![start, point];
                         }
