@@ -349,8 +349,8 @@ pub fn import(bytes: &[u8], name: &str) -> Result<MidiImport, SmfError> {
 }
 
 /// Notes of the song arrangement in absolute ticks per channel: pattern clips expanded
-/// (loops unrolled, offsets applied, muted clips/tracks skipped), each note ending where Song
-/// playback ends it ([`crate::arrangement::SplitLinks`]).
+/// (loops unrolled, offsets applied, clips that mute or solo silence skipped), each note ending
+/// where Song playback ends it ([`crate::arrangement::SplitLinks`]).
 pub fn song_notes(project: &Project) -> Vec<(rawdawg_types::ChannelId, Note)> {
     let mut out = Vec::new();
     // which clips play, and how far their notes reach across a split: as Song playback has it
@@ -480,6 +480,7 @@ pub fn export_song<'a>(project: &'a Project) -> Result<Vec<u8>, SmfError> {
     }
     smf.tracks.push(to_track(cond));
     let notes = song_notes(project);
+    let plays = crate::arrangement::playing_clips(project);
     for ch in &project.channels {
         let mut evs: Vec<(i64, u8, TrackEventKind<'a>)> = vec![(0, 0, TrackEventKind::Meta(MetaMessage::TrackName(ch.name.as_bytes())))];
         for (cid, n) in notes.iter().filter(|(c, _)| *c == ch.id) {
@@ -491,7 +492,7 @@ pub fn export_song<'a>(project: &'a Project) -> Result<Vec<u8>, SmfError> {
             evs.push((n.end_tick().0, 2, TrackEventKind::Midi { channel, message: MidiMessage::NoteOff { key, vel: u7::new(0) } }));
         }
         // controllers from every clip of this channel's patterns (same expansion as notes)
-        for clip in project.clips.iter().filter(|c| !c.muted) {
+        for (clip, _) in project.clips.iter().zip(&plays).filter(|(_, plays)| **plays) {
             let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { continue };
             let Some(pat) = project.pattern(*pattern_id) else { continue };
             let plen = pat.length_ticks.0.max(1);

@@ -483,7 +483,7 @@ decision 2026-12-01):
   frame reach the processor in their recorded order (the block's final sort no longer breaks
   their ties by CC number), so an (N)RPN select precedes its data entry. The Song schedule
   counts the notes and controllers its clips would place before placing any, over the clips,
-  lanes and passes it places (`clip_plays`: not on a muted track; `clip_passes`: the
+  lanes and passes it places (`playing_clips`: what mute and solo leave; `clip_passes`: the
   repetitions meeting the clip's source window, so a split's halves together cost what the
   clip did; the first and last pass count exactly what the clip keeps of them, the others the
   lane's playable events (a controller at the pattern's end belongs to no pass), and the
