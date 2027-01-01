@@ -1243,16 +1243,12 @@ pub struct Engine {
     segments: Vec<TransportSegment>,
     /// Post-fader copies of every mixer channel's block (offline stem export only; `None` live).
     stems: Option<Vec<AudioBuffer>>,
-    /// Live input monitoring: the capture stream's monitor queue and a bounded ring that
-    /// smooths the block cadence difference between the input and output callbacks.
+    /// Live input monitoring: the capture stream's monitor queue, and what waits to be played.
     monitor: Option<rawdawg_rt::QueueConsumer<rawdawg_audio_io::capture::CaptureBlock>>,
     monitor_target: Option<usize>,
+    monitor_ring: crate::monitor::MonitorRing,
     /// Browser preview: the asset, its read position (source frames) and gain.
     preview: Option<(std::sync::Arc<rawdawg_sampler::SampleAsset>, f64, f32)>,
-    monitor_ring: AudioBuffer,
-    monitor_read: usize,
-    monitor_write: usize,
-    monitor_fill: usize,
 }
 
 /// An audio clip's gain with its linear fades, read once per block (plain values, so the
@@ -1289,9 +1285,6 @@ impl ClipFades {
         g
     }
 }
-
-/// Frames the monitor ring holds (≈ 170 ms at 48 kHz).
-const MONITOR_RING: usize = 8192;
 
 const MAX_SPANS: usize = 8;
 
@@ -1432,11 +1425,8 @@ impl Engine {
             stems: None,
             monitor: None,
             monitor_target: None,
+            monitor_ring: crate::monitor::MonitorRing::new(rate.as_f64()),
             preview: None,
-            monitor_ring: AudioBuffer::new(2, MONITOR_RING),
-            monitor_read: 0,
-            monitor_write: 0,
-            monitor_fill: 0,
         };
         let live_input = Some(LiveInputSender { queue: live_p, status: status.clone() });
         (
@@ -2547,9 +2537,7 @@ impl Engine {
             EngineCommand::SetMonitor(target) => {
                 self.monitor_target = target;
                 if target.is_none() {
-                    self.monitor_fill = 0;
-                    self.monitor_read = 0;
-                    self.monitor_write = 0;
+                    self.monitor_ring.clear();
                 }
             }
             EngineCommand::PreviewSample { asset, gain } => {
@@ -3199,9 +3187,7 @@ impl Engine {
     /// Attach the capture stream's monitor queue (non-RT, before the engine goes live).
     pub fn set_monitor_queue(&mut self, queue: Option<rawdawg_rt::QueueConsumer<rawdawg_audio_io::capture::CaptureBlock>>) {
         self.monitor = queue;
-        self.monitor_fill = 0;
-        self.monitor_read = 0;
-        self.monitor_write = 0;
+        self.monitor_ring.clear();
     }
 
     /// An automation value the transport reaches at block offset `at`, to its processor. An insert
@@ -3254,34 +3240,15 @@ impl Engine {
                 continue;
             }
             let n = usize::from(block.frames).min(rawdawg_audio_io::capture::BLOCK_FRAMES);
-            for i in 0..n {
-                if self.monitor_fill == MONITOR_RING {
-                    // overwrite the oldest
-                    self.monitor_read = (self.monitor_read + 1) % MONITOR_RING;
-                    self.monitor_fill -= 1;
-                    self.status.dropped_events.incr();
-                }
-                let (l, r) = self.monitor_ring.stereo_mut(MONITOR_RING);
-                l[self.monitor_write] = block.left[i];
-                r[self.monitor_write] = block.right[i];
-                self.monitor_write = (self.monitor_write + 1) % MONITOR_RING;
-                self.monitor_fill += 1;
-            }
+            let lost = self.monitor_ring.push(&block.left[..n], &block.right[..n]);
+            self.status.dropped_events.add(lost as u64);
         }
         let Some(mi) = target else { return };
         if mi >= self.plan.mixer.len() {
             return;
         }
-        let take = frames.min(self.monitor_fill);
-        let (dl, dr) = self.plan.mixer[mi].buffer.stereo_mut(frames);
-        let (rl, rr) = self.monitor_ring.stereo_mut(MONITOR_RING);
-        for i in 0..take {
-            let idx = (self.monitor_read + i) % MONITOR_RING;
-            dl[i] += rl[idx];
-            dr[i] += rr[idx];
-        }
-        self.monitor_read = (self.monitor_read + take) % MONITOR_RING;
-        self.monitor_fill -= take;
+        let (l, r) = self.plan.mixer[mi].buffer.stereo_mut(frames);
+        self.monitor_ring.play(l, r);
     }
 
     /// Capture post-fader stems of every mixer channel from the next block on (non-RT:
