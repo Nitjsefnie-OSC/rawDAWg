@@ -438,10 +438,10 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, pa
                     };
                 });
             }
-            for (pi, spec) in n.kind.params().iter().enumerate() {
+            for (pi, spec) in n.kind.params_in(scope).iter().enumerate() {
                 let live = match app.synth_panel.graph.param_drag {
                     Some((id, i, v)) if id == n.id && i == pi => v,
-                    _ => n.param(pi),
+                    _ => n.param_in(scope, pi),
                 };
                 child.horizontal(|ui| {
                     ui.label(spec.name);

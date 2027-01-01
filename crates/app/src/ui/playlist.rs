@@ -275,8 +275,15 @@ fn audio_bounds_from_ticks(app: &App, orig: &Clip, edited: Clip) -> Clip {
     }
 }
 
+impl PlaylistState {
+    /// The file of an asset was restored: its waveform is drawn from the new one.
+    pub(crate) fn forget_waveform(&mut self, asset: &AssetId) {
+        self.thumbs.remove(asset);
+    }
+}
+
 /// Waveform thumbnail of an asset (cached; decodes on first use).
-fn thumbnail(app: &mut App, asset_id: &AssetId) -> Option<Arc<Vec<(f32, f32)>>> {
+pub(crate) fn thumbnail(app: &mut App, asset_id: &AssetId) -> Option<Arc<Vec<(f32, f32)>>> {
     if let Some(t) = app.playlist.thumbs.get(asset_id) {
         return Some(t.clone());
     }
@@ -584,7 +591,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             cmds.push(Command::SetTrackMute { id: t.id, mute });
         }
         let mut solo = t.solo;
-        if child.toggle_value(&mut solo, "S").on_hover_text("Solo track").changed() {
+        if child.toggle_value(&mut solo, "S").on_hover_text("Solo track: only soloed tracks play (automation clips keep playing)").changed() {
             cmds.push(Command::SetTrackSolo { id: t.id, solo });
         }
         let mut armed = app.record.armed_track == Some(t.id);

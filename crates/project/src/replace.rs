@@ -904,26 +904,25 @@ fn check_references(dir: &Path, missing: &[(String, String)]) -> Result<(), Stri
 /// does not resolve (damaged, of another length), or one the source has or may have (it could
 /// not be read), is an error: the copy is not whole, and replacing a project with it could throw
 /// away a good copy of the same file.
-fn staged_missing(dir: &Path, src: Option<&Path>) -> Result<Vec<(String, String)>, String> {
-    let refs = references(dir).ok_or_else(|| format!("{} does not read as a project", dir.display()))?;
+fn staged_missing(dir: &Path, src: Option<&Path>) -> Result<Vec<(String, String)>, PersistError> {
+    let refs = references(dir).ok_or_else(|| PersistError::Replace(format!("{} does not read as a project; nothing was saved", dir.display())))?;
     let mut missing = Vec::new();
     for r in refs {
+        let (Reference::Asset { rel, .. } | Reference::State { rel, .. }) = &r;
+        let damaged = |why| PersistError::Damaged { rel: rel.clone(), why };
         match r.check(dir) {
             Ok(()) => {}
             Err((true, why)) => {
-                let rel = match &r {
-                    Reference::Asset { rel, .. } | Reference::State { rel, .. } => rel,
-                };
                 if let Some(src) = src {
                     match fs::symlink_metadata(rel.split('/').fold(src.to_path_buf(), |p, c| p.join(c))) {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(format!("{rel} could not be read from the project being saved ({e})")),
-                        Ok(_) => return Err(format!("{why} from the copy, though the project being saved has it")),
+                        Err(e) => return Err(damaged(format!("{rel} could not be read from the project being saved ({e})"))),
+                        Ok(_) => return Err(damaged(format!("{why} from the copy, though the project being saved has it"))),
                     }
                 }
                 missing.push(r.key());
             }
-            Err((false, why)) => return Err(why),
+            Err((false, why)) => return Err(damaged(why)),
         }
     }
     Ok(missing)
@@ -1036,9 +1035,7 @@ fn stage(src: Option<&Path>, staging: &Path, p: &Project, fail: &[Step], fill: O
         // it reads back, every file it refers to is whole, and it is on disk before anything
         // relies on it
         load_project_dir(staging)?;
-        let missing = staged_missing(staging, src).map_err(|why| {
-            PersistError::Replace(format!("a file of this project is damaged or cannot be read ({why}); nothing was saved. Relink or remove it, then save again"))
-        })?;
+        let missing = staged_missing(staging, src)?;
         injected(Step::Verify, fail).map_err(io(staging))?;
         sync_tree(staging).map_err(io(staging))?;
         Ok((lock, missing))
@@ -1598,7 +1595,7 @@ mod tests {
         fs::copy(src.join(PROJECT_FILE), staged.join(PROJECT_FILE)).unwrap();
         // the copy lacks the sample, the source has it: not a stand-in, the copy is not whole
         let r = staged_missing(&staged, Some(&src));
-        assert!(r.as_ref().is_err_and(|e| e.contains("has it")), "{r:?}");
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("has it")), "{r:?}");
         // the source lacks it too: excused, and listed
         fs::remove_file(src.join(sample_rel())).unwrap();
         assert_eq!(staged_missing(&staged, Some(&src)).unwrap().len(), 1);
@@ -1613,7 +1610,7 @@ mod tests {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
             // (as root nothing is denied: nothing to check there)
             if denied {
-                assert!(r.as_ref().is_err_and(|e| e.contains("could not be read")), "{r:?}");
+                assert!(r.as_ref().is_err_and(|e| e.to_string().contains("could not be read")), "{r:?}");
             }
         }
     }
@@ -1801,14 +1798,21 @@ mod tests {
         let before = names(&root);
         let check = check_replace(Some(&src), &song).unwrap();
         let r = replace_with(Some(&src), check, &p);
-        assert!(matches!(&r, Err(PersistError::Replace(m)) if m.contains("damaged")), "{:?}", r.err());
+        assert!(matches!(&r, Err(PersistError::Damaged { rel, .. }) if *rel == sample_rel()), "{:?}", r.err());
         assert_eq!(fs::read(song.join(sample_rel())).unwrap(), SAMPLE, "the intact sample stays where it was");
         assert_eq!(load_project_dir(&song).unwrap().name, "Song");
         assert_eq!(names(&root), before, "nothing left behind");
         // a plain Save As is checked the same way before anything is published
         let r = crate::persist::save_as_locked(Some(&src), &root.join("Copy.rawdawg"), &p);
-        assert!(matches!(&r, Err(PersistError::Replace(m)) if m.contains("damaged")), "{:?}", r.as_ref().err());
+        assert!(matches!(&r, Err(PersistError::Damaged { rel, .. }) if *rel == sample_rel()), "{:?}", r.as_ref().err());
         assert_eq!(names(&root), before);
+        // importing the original again repairs it, and then it saves
+        let original = root.join("original.wav");
+        fs::write(&original, SAMPLE).unwrap();
+        crate::assets::import_asset(&src, &original).unwrap();
+        let r = crate::persist::save_as_locked(Some(&src), &root.join("Copy.rawdawg"), &p);
+        assert!(r.is_ok(), "{:?}", r.as_ref().err());
+        assert_eq!(fs::read(root.join("Copy.rawdawg").join(sample_rel())).unwrap(), SAMPLE);
     }
 
     #[test]

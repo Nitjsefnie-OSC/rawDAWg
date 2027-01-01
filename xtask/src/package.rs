@@ -931,6 +931,20 @@ mod tests {
     }
 
     #[test]
+    fn an_msi_replaces_an_installed_build_of_the_same_version() {
+        // a release candidate and its final release have the same MSI version (`msi_version`): with
+        // WiX's default Windows installs the one beside the other (issue #108). CI installs both
+        // on Windows (packaging/windows/test-upgrade.ps1)
+        let wxs = include_str!("../../packaging/windows/rawdawg.wxs");
+        let upgrades: Vec<&str> = wxs.split("<MajorUpgrade").skip(1).map(|rest| rest.split('>').next().unwrap()).collect();
+        assert_eq!(upgrades.len(), 1, "{upgrades:?}");
+        assert!(upgrades[0].contains(" AllowSameVersionUpgrades=\"yes\" "), "{upgrades:?}");
+        assert!(!upgrades[0].contains("AllowDowngrades"), "an older version is still refused: {upgrades:?}");
+        // the upgrade finds the installed build by this code, which must never change
+        assert!(wxs.contains("UpgradeCode=\"7A57D4A6-0A01-4B00-9F2C-B0A53E110001\""));
+    }
+
+    #[test]
     fn checksums_from_separate_package_runs_accumulate() {
         let dir = std::env::temp_dir().join(format!("rawdawg-sums-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

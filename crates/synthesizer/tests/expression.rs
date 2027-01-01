@@ -321,6 +321,68 @@ fn a_held_mono_note_takes_the_voice_back_with_its_own_volume() {
 }
 
 #[test]
+fn a_held_mono_note_takes_the_voice_back_with_its_own_channels_controllers() {
+    // issue #128: with a MIDI channel per key (MPE), C4 held, G4 pressed and bent on another
+    // channel, then let go: C4 came back with G4's bend, mod wheel, pressure and brightness, and
+    // kept them until its own channel sent new ones
+    use rawdawg_synthesizer::patch::VoiceMode;
+    const OTHER: EventSource = EventSource::MidiDevice(1);
+    let patch = |mode| {
+        let mut p = Patch { voice_mode: mode, layers: vec![Layer::basic(BasicWave::Saw)], cc74_brightness: true, ..Patch::default() };
+        p.filter.cutoff_hz = 1000.0;
+        let route = |source, depth| ModRoute { source, target: ModTarget::Amp, depth, enabled: true };
+        p.mod_routes = vec![route(ModSource::ModWheel, -0.6), route(ModSource::Aftertouch, 0.8)];
+        p
+    };
+    // pitch, level and brightness of the note once it has settled
+    let heard = |h: &mut Harness| {
+        h.render(9600, &[]);
+        let buf = h.render(9600, &[]).0;
+        [dominant_frequency(&buf, SR), f64::from(rms(&buf)), features(&buf, SR).1]
+    };
+    let away = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).map(|(a, b)| (a / b - 1.0).abs()).fold(0.0, f64::max);
+    type Controller = (&'static str, fn(f32) -> EventKind);
+    let controllers: [Controller; 4] = [
+        ("bend", |v| EventKind::PitchBend { value: v }),
+        ("mod wheel", |v| EventKind::Control { cc: 1, value: v }),
+        ("pressure", |v| EventKind::ChannelPressure { value: v }),
+        ("CC 74", |v| EventKind::Control { cc: 74, value: v }),
+    ];
+    let ends = [
+        ("note off", TimedEvent::note_off(0, OTHER, 1, 2, 67)),
+        ("all notes off on its channel", TimedEvent::new(0, OTHER, 1, EventKind::Control { cc: 123, value: 0.0 })),
+        ("its device gone", TimedEvent::new(0, OTHER, 0, EventKind::AllNotesOff { source: Some(OTHER) })),
+    ];
+    for mode in [VoiceMode::MonoRetrigger, VoiceMode::MonoLegato] {
+        for (name, kind) in controllers {
+            let own = |v: f32| TimedEvent::new(0, EventSource::Host, 0, kind(v));
+            // C4 alone, at each value its own channel gives it
+            let alone = |v: f32| {
+                let mut h = Harness::new(patch(mode));
+                h.render(4800, &[own(v), on(0, 1, 60)]);
+                heard(&mut h)
+            };
+            let (low, high) = (alone(0.2), alone(0.7));
+            assert!(away(low, high) > 0.02, "{name} is heard: {low:?}, {high:?}");
+            for (how, end) in ends {
+                for moved in [false, true] {
+                    let mut h = Harness::new(patch(mode));
+                    h.render(4800, &[own(0.2), on(0, 1, 60)]);
+                    h.render(4800, &[TimedEvent::note_on(0, OTHER, 1, 2, 67, 0.8), TimedEvent::new(0, OTHER, 1, kind(1.0))]);
+                    if moved {
+                        // its own channel moves on while the other key has the voice
+                        h.render(4800, &[own(0.7)]);
+                    }
+                    h.render(4800, &[end]);
+                    let (back, want) = (heard(&mut h), if moved { high } else { low });
+                    assert!(away(back, want) < 0.005, "{mode:?}, {name}, {how}, moved meanwhile {moved}: {back:?}, alone {want:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn an_attack_of_velocity_zero_follows_the_velocity_curve() {
     // owner decision 2026-12-17 (review 6386807115): an attack of velocity 0 (a CLAP note-on of
     // velocity 0) is a note like any other, its level the velocity curve's: at 0 % Velocity as

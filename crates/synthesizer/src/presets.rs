@@ -404,7 +404,7 @@ pub fn factory_presets() -> Vec<FactoryPreset> {
         p.layers = vec![
             layer(Generator::Pluck(PluckSettings { damping: 0.02, brightness: 0.95, excitation: Excitation::Impulse })),
             Layer {
-                level_db: -8.0,
+                level_db: -3.2,
                 coarse_semitones: 12,
                 transpose_semitones: 7,
                 ..layer(Generator::Pluck(PluckSettings { damping: 0.1, brightness: 0.3, excitation: Excitation::Noise }))

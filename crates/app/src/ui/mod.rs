@@ -395,6 +395,9 @@ pub(crate) struct App {
     pub synth_mirrors: HashMap<rawdawg_types::InstanceId, Synth>,
     /// Fingerprint of the state each live processor is known to hold (carry-over decisions).
     pub live_fingerprints: HashMap<rawdawg_types::InstanceId, u64>,
+    /// The voice count each running synth was built with, the most it can play: live changes keep
+    /// within it, and a higher count takes a rebuild.
+    pub voice_pools: HashMap<rawdawg_types::InstanceId, u64>,
     /// Live wavetable channels into running synth instances.
     pub table_senders: HashMap<rawdawg_types::InstanceId, rawdawg_synthesizer::TableSender>,
     /// The plan the engine took last, whose synths `table_senders` reach, plays a recovery
@@ -485,10 +488,10 @@ pub(crate) struct App {
 }
 
 /// Copy a media file into the project folder. A SoundFont that cannot be read is refused here,
-/// before the project has it.
-fn import_media(dir: &std::path::Path, path: &std::path::Path) -> Result<rawdawg_project::Asset, String> {
-    let sf2 = path.extension().and_then(|e| e.to_str()).and_then(rawdawg_project::assets::kind_for_extension) == Some(rawdawg_project::AssetKind::Sf2);
-    rawdawg_project::assets::import_asset_checked(dir, path, |copy| if sf2 { check_soundfont(copy) } else { Ok(()) }).map_err(|e| e.to_string())
+/// before the project has it. `known`: the project's assets.
+fn import_media(dir: &std::path::Path, path: &std::path::Path, known: &[rawdawg_project::Asset]) -> Result<rawdawg_project::assets::Imported, String> {
+    let check = |copy: &std::path::Path, kind| if kind == rawdawg_project::AssetKind::Sf2 { check_soundfont(copy) } else { Ok(()) };
+    rawdawg_project::assets::import_asset_checked(dir, path, known, check).map_err(|e| e.to_string())
 }
 
 fn check_soundfont(path: &std::path::Path) -> Result<(), String> {
@@ -598,6 +601,7 @@ impl App {
             editor_view: EditorView::Synth,
             synth_mirrors: HashMap::new(),
             live_fingerprints: HashMap::new(),
+            voice_pools: HashMap::new(),
             table_senders: HashMap::new(),
             senders_play_autosave: false,
             assets: rawdawg_audio_engine::ProjectAssetCache::new(None),
@@ -963,6 +967,9 @@ impl App {
                         }
                         self.slots = out.slots;
                         let rebuilt: Vec<rawdawg_types::InstanceId> = out.table_senders.iter().map(|(id, _)| *id).collect();
+                        for id in &rebuilt {
+                            self.voice_pools.insert(*id, project.instance(*id).map_or(0, |i| voice_count(&i.state)));
+                        }
                         for (id, sender) in out.table_senders {
                             self.table_senders.insert(id, sender);
                         }
@@ -970,6 +977,7 @@ impl App {
                         waveform::forget_superseded_table(self, &rebuilt);
                         waveform::replay_open_edit(self, &rebuilt);
                         self.table_senders.retain(|id, _| self.live_fingerprints.contains_key(id));
+                        self.voice_pools.retain(|id, _| self.live_fingerprints.contains_key(id));
                     }
                     Err(_) => {
                         // rebuilt from the project once the audio thread has taken the earlier plans
@@ -1024,6 +1032,12 @@ impl App {
     pub(crate) fn mark_live_state(&mut self, instance_id: rawdawg_types::InstanceId, type_id: &str, state: &serde_json::Value) {
         // the processors that play are the autosave's being compared: they hold none of it
         if self.auditioning_autosave() {
+            return;
+        }
+        // a synth plays with the voices it was built with: more of them take a rebuild, or a sound
+        // saved with 64 voices would play 32 until the project is opened again (issue #124)
+        if type_id == rawdawg_synthesizer::TYPE_ID && self.voice_pools.get(&instance_id).is_some_and(|built| voice_count(state) > *built) {
+            self.recompile_pending = true;
             return;
         }
         let committed = self.project.instance(instance_id).map(|i| rawdawg_audio_engine::fingerprint_state(type_id, &i.state));
@@ -1352,10 +1366,44 @@ impl App {
         } else if imp.tempo.len() > 1 || imp.meter.len() > 1 {
             msg.push_str("; the file's tempo/meter changes were not applied (project already has notes)");
         }
-        if !imp.warnings.is_empty() {
-            msg.push_str(&format!(" — {}", imp.warnings.join("; ")));
+        // (what became of the file's maps is of interest only where they are used)
+        let warnings: Vec<String> = imp.warnings.into_iter().chain(imp.map_warnings.into_iter().filter(|_| took_maps)).collect();
+        if !warnings.is_empty() {
+            msg.push_str(&format!(" — {}", warnings.join("; ")));
         }
         self.status_line = msg;
+    }
+
+    /// [`import_media`] into the open project. A sound it has, whose file was missing or damaged,
+    /// plays again.
+    fn import_media(&mut self, dir: &std::path::Path, path: &std::path::Path) -> Result<rawdawg_project::Asset, String> {
+        let imported = import_media(dir, path, &self.project.assets)?;
+        if imported.restored {
+            self.asset_restored(&imported.asset.id);
+        }
+        Ok(imported.asset)
+    }
+
+    /// The file of one of the project's assets was missing or damaged and is whole again: what
+    /// was read from it before goes, and whatever plays it is built anew (a processor carried
+    /// over into the next plan would keep the old sound, or none).
+    pub(crate) fn asset_restored(&mut self, id: &rawdawg_types::AssetId) {
+        // a controller's change still resting is only in the control dropped below
+        self.commit_midi_changes(true);
+        self.files.damaged.retain(|(_, damaged)| damaged != id);
+        self.assets.forget(id);
+        self.playlist.forget_waveform(id);
+        // (the engine may play an autosave being compared: its instances are the document's)
+        let playing = self.engine_project();
+        for p in [&self.project, &playing] {
+            for i in p.channels.iter().map(|c| &c.instrument).chain(p.mixer.channels.iter().flat_map(|m| &m.inserts)) {
+                if i.format == rawdawg_project::PluginFormat::Native && rawdawg_project::commands::refers_to_asset(&i.state, id) {
+                    self.live_fingerprints.remove(&i.id);
+                    self.other_mirrors.remove(&i.id);
+                }
+            }
+        }
+        self.recompile();
     }
 
     /// Import a file into the project's managed assets (no channel). Returns the asset id.
@@ -1364,7 +1412,7 @@ impl App {
             return Err(self.status_line.clone());
         }
         let dir = self.working_dir().ok_or("No writable folder for assets")?;
-        let asset = import_media(&dir, path).map_err(|e| format!("Import failed: {e}"))?;
+        let asset = self.import_media(&dir, path).map_err(|e| format!("Import failed: {e}"))?;
         let id = asset.id.to_string();
         if self.project.assets.iter().all(|a| a.id != asset.id) {
             self.apply(Command::AddAsset { asset });
@@ -1380,7 +1428,7 @@ impl App {
             self.status_line = "No writable folder for assets".into();
             return;
         };
-        let asset = match import_media(&dir, path) {
+        let asset = match self.import_media(&dir, path) {
             Ok(a) => a,
             Err(e) => {
                 self.status_line = format!("Import failed: {e}");
@@ -2551,18 +2599,33 @@ impl App {
                     {
                         self.preview_asset(&id);
                     }
-                    let missing = self.project.assets.iter().find(|a| a.id == id).is_some_and(|a| self.asset_is_missing(a));
-                    if missing && ui.small_button("relink…").on_hover_text("The file is missing from the project folder").clicked() {
-                        self.files.relink = Some((id.clone(), String::new()));
+                    let fault = self.project.assets.iter().find(|a| a.id == id).and_then(|a| self.asset_fault(a));
+                    if let Some(fault) = fault {
+                        self.relink_button(ui, &id, fault);
                     }
                     let armed = self.playlist.place_asset.as_ref() == Some(&id);
-                    if ui.selectable_label(armed, if missing { format!("{name} (missing)") } else { name.clone() }).on_hover_text("Arm for placement in the playlist").clicked() {
+                    if ui
+                        .selectable_label(armed, fault.map_or_else(|| name.clone(), |f| format!("{name} ({})", f.label())))
+                        .on_hover_text("Arm for placement in the playlist")
+                        .clicked()
+                    {
                         self.playlist.place_asset = if armed { None } else { Some(id.clone()) };
                         if !armed {
                             self.editor_view = EditorView::Rack;
                         }
                     }
                 });
+            }
+            // SoundFonts are chosen by the channels that play them; one that needs its file is here
+            let fonts = self.project.assets.iter().filter(|a| a.kind == rawdawg_project::AssetKind::Sf2);
+            let faulty: Vec<_> = fonts.filter_map(|a| self.asset_fault(a).map(|f| (a.id.clone(), a.source_name.clone(), f))).collect();
+            for (id, name, fault) in faulty {
+                if browser_matches(&needle, &[&name]) {
+                    ui.horizontal(|ui| {
+                        self.relink_button(ui, &id, fault);
+                        ui.label(format!("{name} ({})", fault.label()));
+                    });
+                }
             }
             ui.label(egui::RichText::new("Drop a .wav/.flac/.mp3 or .sf2 onto the window, or type a path:").color(theme::TEXT_SECONDARY));
             ui.add(egui::TextEdit::singleline(&mut self.import_path).hint_text("/path/to/sound.wav").desired_width(f32::INFINITY));
@@ -2664,7 +2727,7 @@ impl App {
                     cmds.push(Command::SetChannelMute { id: ch.id, mute });
                 }
                 let mut solo = ch.solo;
-                if ui.toggle_value(&mut solo, "S").on_hover_text("Solo").changed() {
+                if ui.toggle_value(&mut solo, "S").on_hover_text("Solo: only soloed channels play").changed() {
                     cmds.push(Command::SetChannelSolo { id: ch.id, solo });
                 }
                 if ui.button(egui::RichText::new(&ch.name).strong()).on_hover_text("Open the instrument editor").clicked() {
@@ -3019,6 +3082,7 @@ impl App {
         match choice {
             MenuChoice::New => {
                 self.leave_open_window();
+                self.files.error = None;
                 self.files.dialog = Some(project_files::FileDialog::New);
             }
             MenuChoice::Open => self.show_open_window(),
@@ -3711,4 +3775,9 @@ fn input_request(prefs: &crate::prefs::Preferences) -> Option<rawdawg_audio_io::
         buffer_frames: None,
         channels: prefs.input_channels,
     })
+}
+
+/// The voice count of a synth's saved state (one saved without it, or empty: the default sound's).
+fn voice_count(state: &serde_json::Value) -> u64 {
+    state.get("max_voices").and_then(|v| v.as_u64()).unwrap_or_else(|| u64::from(rawdawg_synthesizer::Patch::default().max_voices))
 }

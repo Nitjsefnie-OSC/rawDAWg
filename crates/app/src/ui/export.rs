@@ -5,11 +5,11 @@
 
 use super::{App, TransportMode};
 use crate::theme;
-use rawdawg_audio_engine::offline::{ExportFormat, OfflineOptions, RenderStats, StemFile, export_project, export_stems};
+use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, OfflineOptions, RenderStats, StemFile, export_project, export_with_stems, is_stem_file};
 use rawdawg_project::Project;
 use rawdawg_types::units::Tick;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,6 +39,10 @@ pub(crate) struct ExportState {
     confirm: Option<(Pending, Vec<PathBuf>)>,
     job: Option<Job>,
     pub last_result: Option<String>,
+    /// What the exported file lacks (shown under the result).
+    pub warnings: Vec<String>,
+    /// Files of the earlier export that could not be removed (shown under the result).
+    pub still_there: Vec<PathBuf>,
 }
 
 /// What waits for the overwrite confirmation.
@@ -53,6 +57,12 @@ impl ExportState {
     #[cfg(test)]
     pub(crate) fn path_custom_for_tests(&mut self) {
         self.path_custom = true;
+    }
+
+    /// Tests: an export that is where `progress` says.
+    #[cfg(test)]
+    pub(crate) fn run_for_tests(&mut self, progress: Arc<Progress>) {
+        self.job = Some(Job { progress, result: Arc::new(Mutex::new(None)), path: PathBuf::new(), handle: None });
     }
 
     pub fn running(&self) -> bool {
@@ -77,17 +87,77 @@ impl Default for ExportState {
             confirm: None,
             job: None,
             last_result: None,
+            warnings: Vec::new(),
+            still_there: Vec::new(),
         }
     }
 }
 
 type JobResult = Result<(RenderStats, Vec<StemFile>), String>;
 
+/// How far a running export is, shared with its worker.
+#[derive(Default)]
+pub(crate) struct Progress {
+    done: AtomicUsize,
+    total: AtomicUsize,
+    state: AtomicU8,
+}
+
+/// Rendering; Cancel is taken.
+const RENDERING: u8 = 0;
+/// Writing the new files beside the earlier ones; Cancel is taken.
+const WRITING: u8 = 1;
+/// Cancelled: the worker stops at its next step, before anything is replaced.
+const CANCELLED: u8 = 2;
+/// The new files are taking their places: too late to cancel.
+const PUBLISHING: u8 = 3;
+
+impl Progress {
+    /// The worker's side: whether to go on. The change to `PUBLISHING` and a Cancel exclude each
+    /// other, so an export that was cancelled never replaces anything.
+    pub(crate) fn on_step(&self, step: ExportStep) -> bool {
+        let state = match step {
+            ExportStep::Rendering(done, total) => {
+                self.done.store(done, Ordering::Relaxed);
+                self.total.store(total, Ordering::Relaxed);
+                RENDERING
+            }
+            ExportStep::Writing(done, total) => {
+                self.done.store(done, Ordering::Relaxed);
+                self.total.store(total, Ordering::Relaxed);
+                WRITING
+            }
+            ExportStep::Publishing => PUBLISHING,
+        };
+        self.go_to(state)
+    }
+
+    /// Whether the export stops here (`false`: it is putting its files in place).
+    pub(crate) fn cancel(&self) -> bool {
+        self.go_to(CANCELLED)
+    }
+
+    /// Nothing follows a cancelled export or one that publishes.
+    fn go_to(&self, state: u8) -> bool {
+        self.state.try_update(Ordering::AcqRel, Ordering::Acquire, |now| (now < CANCELLED).then_some(state)).is_ok()
+    }
+
+    /// What the dialog shows: the bar's fraction and text, and whether Cancel is offered.
+    fn shown(&self) -> (f32, String, bool) {
+        let (d, t) = (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed).max(1));
+        let part = d as f32 / t as f32;
+        match self.state.load(Ordering::Acquire) {
+            RENDERING => (part, format!("{:.0} %", part * 100.0), true),
+            WRITING => (part, format!("Writing file {} of {t}…", (d + 1).min(t)), true),
+            CANCELLED => (part, "Cancelling…".into(), false),
+            _ => (1.0, "Putting the files in place…".into(), false),
+        }
+    }
+}
+
 /// One running export.
 struct Job {
-    done: Arc<AtomicUsize>,
-    total: Arc<AtomicUsize>,
-    cancel: Arc<AtomicBool>,
+    progress: Arc<Progress>,
     result: Arc<Mutex<Option<JobResult>>>,
     path: PathBuf,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -190,14 +260,6 @@ fn stems_dir(audio: &std::path::Path) -> PathBuf {
         .parent()
         .map(|d| d.join(format!("{}-stems", audio.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "export".into()))))
         .unwrap_or_else(|| PathBuf::from("stems"))
-}
-
-/// A stem file a previous export wrote: `NN-name.wav` / `.flac` (other files are left alone).
-fn is_stem_file(p: &std::path::Path) -> bool {
-    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "wav" | "flac"));
-    let b = name.as_bytes();
-    ext_ok && b.len() > 3 && b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[2] == b'-'
 }
 
 /// The export path proposed for the open project (empty for an unsaved one).
@@ -311,46 +373,35 @@ pub(crate) fn start(app: &mut App) {
         return;
     }
     // a replaced stems folder loses the stems of the earlier export (strips may have gone or
-    // been renumbered); other files in it stay
-    if app.export.stems
-        && let Ok(entries) = std::fs::read_dir(stems_dir(&path))
-    {
-        for e in entries.flatten() {
-            if is_stem_file(&e.path()) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
+    // been renumbered) once the new ones are written; other files in it stay
+    let superseded: Vec<PathBuf> = match std::fs::read_dir(stems_dir(&path)) {
+        Ok(entries) if app.export.stems => entries.flatten().map(|e| e.path()).filter(|p| is_stem_file(p)).collect(),
+        _ => Vec::new(),
+    };
     let project: Project = app.project.clone();
     let opts = options_for(app, &app.export);
     let format = app.export.format;
     let stems = app.export.stems;
-    let done = Arc::new(AtomicUsize::new(0));
-    let total = Arc::new(AtomicUsize::new(1));
-    let cancel = Arc::new(AtomicBool::new(false));
+    let progress = Arc::new(Progress::default());
     let result = Arc::new(Mutex::new(None));
-    let (d2, t2, c2, r2, p2) = (done.clone(), total.clone(), cancel.clone(), result.clone(), path.clone());
+    let (worker, r2, p2) = (progress.clone(), result.clone(), path.clone());
     let handle = std::thread::Builder::new()
         .name("rawdawg-export".into())
         .spawn(move || {
-            let mut progress = |d: usize, t: usize| {
-                d2.store(d, Ordering::Relaxed);
-                t2.store(t.max(1), Ordering::Relaxed);
-                !c2.load(Ordering::Relaxed)
-            };
+            let mut on_step = |step| worker.on_step(step);
             let out = if stems {
-                let dir = stems_dir(&p2);
-                export_project(&project, &opts, format, &p2, &mut progress)
-                    .and_then(|stats| export_stems(&project, &opts, format, &dir, &mut |_, _| !c2.load(Ordering::Relaxed)).map(|(files, _)| (stats, files)))
+                export_with_stems(&project, &opts, format, &p2, &stems_dir(&p2), &superseded, &mut on_step).map(|(files, stats)| (stats, files))
             } else {
-                export_project(&project, &opts, format, &p2, &mut progress).map(|stats| (stats, Vec::new()))
+                export_project(&project, &opts, format, &p2, &mut on_step).map(|stats| (stats, Vec::new()))
             };
             if let Ok(mut r) = r2.lock() {
                 *r = Some(out.map_err(|e| e.to_string()));
             }
         })
         .ok();
-    app.export.job = Some(Job { done, total, cancel, result, path, handle });
+    app.export.warnings.clear();
+    app.export.still_there.clear();
+    app.export.job = Some(Job { progress, result, path, handle });
     app.export.last_result = None;
 }
 
@@ -366,6 +417,8 @@ pub(crate) fn poll(app: &mut App) {
         let _ = h.join();
     }
     let outcome = job.result.lock().ok().and_then(|mut r| r.take());
+    app.export.warnings.clear();
+    app.export.still_there.clear();
     app.export.last_result = Some(match outcome {
         Some(Ok((stats, files))) => {
             let stems = if files.is_empty() {
@@ -373,6 +426,8 @@ pub(crate) fn poll(app: &mut App) {
             } else {
                 format!(", {} stems in {}", files.len(), files[0].path.parent().map(|p| p.display().to_string()).unwrap_or_default())
             };
+            app.export.warnings = stats.warnings();
+            app.export.still_there = stats.still_there;
             format!(
                 "Exported {} frames at {} Hz to {} (peak {:.3}, clipped samples {}{}){}",
                 stats.frames,
@@ -464,10 +519,10 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
         ui.separator();
         if running {
             let job = app.export.job.as_ref().unwrap();
-            let (d, t) = (job.done.load(Ordering::Relaxed), job.total.load(Ordering::Relaxed).max(1));
-            ui.add(egui::ProgressBar::new(d as f32 / t as f32).show_percentage());
-            if ui.button("Cancel").clicked() {
-                job.cancel.store(true, Ordering::Relaxed);
+            let (part, text, can_cancel) = job.progress.shown();
+            ui.add(egui::ProgressBar::new(part).text(text));
+            if ui.add_enabled(can_cancel, egui::Button::new("Cancel")).clicked() {
+                job.progress.cancel();
             }
         } else {
             match app.export.confirm.clone() {
@@ -517,6 +572,18 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             } else {
                 theme::TEXT_SECONDARY
             }));
+            if r.starts_with("Exported") && !app.export.warnings.is_empty() {
+                ui.colored_label(theme::WARNING, "The file is not complete:");
+                for w in &app.export.warnings {
+                    ui.colored_label(theme::WARNING, format!("• {w}"));
+                }
+            }
+            if r.starts_with("Exported") && !app.export.still_there.is_empty() {
+                ui.colored_label(theme::WARNING, "These files of the earlier export could not be removed and do not belong to this one (does another program have them open?):");
+                for f in &app.export.still_there {
+                    ui.colored_label(theme::WARNING, format!("• {}", f.display()));
+                }
+            }
         }
     });
     app.export.open = open;
@@ -559,11 +626,21 @@ mod tests {
         }
         let typed_path = PathBuf::from("exports").join("Mix: final?");
         assert_eq!(sanitize_target_stem(typed_path), PathBuf::from("exports").join("Mix_ final_"));
-        assert!(is_stem_file(std::path::Path::new("/x/06-Bass.wav")));
-        assert!(is_stem_file(std::path::Path::new("12-Lead-2.FLAC")));
-        assert!(!is_stem_file(std::path::Path::new("notes.txt")));
-        assert!(!is_stem_file(std::path::Path::new("6-Bass.wav")));
-        assert!(!is_stem_file(std::path::Path::new("06-Bass.mp3")));
         assert_eq!(with_ext(std::path::Path::new("/a/Song v1.2"), "wav"), PathBuf::from("/a/Song v1.2.wav"));
+    }
+
+    #[test]
+    fn an_export_is_cancelled_until_its_files_take_their_places_and_not_after() {
+        let steps = [ExportStep::Rendering(1, 2), ExportStep::Writing(0, 2), ExportStep::Writing(1, 2), ExportStep::Publishing];
+        for before in 0..steps.len() {
+            let p = Progress::default();
+            assert!(steps[..before].iter().all(|s| p.on_step(*s)));
+            assert!(p.cancel(), "before {:?}", steps[before]);
+            assert!(!p.on_step(steps[before]), "stops at {:?}", steps[before]);
+            assert!(!p.on_step(ExportStep::Publishing), "and never publishes");
+        }
+        let p = Progress::default();
+        assert!(steps.iter().all(|s| p.on_step(*s)));
+        assert!(!p.cancel(), "too late");
     }
 }

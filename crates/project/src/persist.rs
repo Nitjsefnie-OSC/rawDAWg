@@ -34,6 +34,10 @@ pub enum PersistError {
     NotAProject(PathBuf),
     #[error("{0}")]
     Replace(String),
+    /// A copy was not published: the file `rel` of the project being saved is damaged or cannot
+    /// be read.
+    #[error("a file of this project is damaged or cannot be read ({why}); nothing was saved. Relink or remove it, then save again")]
+    Damaged { rel: String, why: String },
     #[error("{0} changed or was taken by another rawDAWg after you agreed to replace it")]
     ReplaceTargetChanged(PathBuf),
     #[error("another rawDAWg is saving into {0}")]

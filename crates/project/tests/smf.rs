@@ -98,7 +98,7 @@ fn export_type1_then_import_preserves_timing_tempo_meter_and_controllers() {
         assert!((value - 0.5).abs() < 1.0 / 8192.0);
     }
     assert_eq!(imp.length_ticks, Tick(7680));
-    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert!(imp.warnings.is_empty() && imp.map_warnings.is_empty(), "{:?} {:?}", imp.warnings, imp.map_warnings);
 }
 
 fn file(format: midly::Format, ppq: u16, tracks: Vec<Vec<(u32, midly::TrackEventKind<'static>)>>) -> Vec<u8> {
@@ -280,9 +280,73 @@ fn smpte_timing_is_rejected_and_odd_meter_positions_are_snapped_with_warnings() 
     assert_eq!(imp.tempo[1], TempoPoint { tick: Tick(1000), us_per_quarter: UsPerQuarter(450_000) });
     assert_eq!(imp.meter.len(), 2);
     assert_eq!(imp.meter[1], MeterPoint { tick: Tick(3840), numerator: 3, denominator: 4 }, "snapped to bar 2");
-    assert!(imp.warnings.iter().any(|w| w.contains("moved to the bar start")));
-    assert!(imp.warnings.iter().any(|w| w.contains("120 BPM assumed")));
+    assert!(imp.map_warnings.iter().any(|w| w.contains("moved to the bar start")));
+    assert!(imp.map_warnings.iter().any(|w| w.contains("120 BPM assumed")));
     assert_eq!(imp.tracks[0].notes[0].duration_ticks, Tick(9600));
+}
+
+/// Issue #119: one tempo or meter past what a project can hold had the whole file refused.
+#[test]
+fn a_tempo_or_meter_outside_the_limits_becomes_the_nearest_with_a_warning() {
+    let tempo = |us: u32| midly::TrackEventKind::Meta(midly::MetaMessage::Tempo(midly::num::u24::new(us)));
+    let meter = |n: u8, d: u8| midly::TrackEventKind::Meta(midly::MetaMessage::TimeSignature(n, d, 24, 8));
+    let import_maps = |conductor: Vec<(u32, midly::TrackEventKind<'static>)>| {
+        let imp = import(&file(midly::Format::Parallel, 960, vec![conductor, vec![(0, note_on(0, 60, 100)), (960, note_off(0, 60))]]), "maps").unwrap();
+        assert_eq!(imp.tracks[0].notes.len(), 1, "the notes arrive");
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let mut p = Project::new_default("m", serde_json::json!({}));
+        rawdawg_project::Command::SetTempoMap { tempo: imp.tempo.clone() }.apply(&mut p).unwrap();
+        rawdawg_project::Command::SetMeterMap { meter: imp.meter.clone() }.apply(&mut p).unwrap();
+        let tempos: Vec<_> = imp.tempo.iter().map(|t| (t.tick.0, t.us_per_quarter.0)).collect();
+        let meters: Vec<_> = imp.meter.iter().map(|m| (m.tick.0, m.numerator, m.denominator)).collect();
+        (tempos, meters, imp.map_warnings)
+    };
+    let four = vec![(0, 4, 4)];
+    // the limits themselves are kept, and a microsecond past them is no news
+    assert_eq!(import_maps(vec![(0, tempo(150_000)), (960, tempo(3_000_000))]), (vec![(0, 150_000), (960, 3_000_000)], four.clone(), vec![]));
+    assert_eq!(import_maps(vec![(0, tempo(149_999)), (960, tempo(3_000_001))]), (vec![(0, 150_000), (960, 3_000_000)], four.clone(), vec![]));
+    // a fermata at 15 BPM, a tempo of 500 BPM, one of nothing: between tempos kept as they are
+    let (tempos, meters, warnings) = import_maps(vec![(0, tempo(500_000)), (960, tempo(4_000_000)), (960, tempo(450_000)), (960, tempo(120_000)), (960, tempo(0))]);
+    assert_eq!((tempos, meters), (vec![(0, 500_000), (960, 3_000_000), (1920, 450_000), (2880, 150_000), (3840, 150_000)], four));
+    assert_eq!(warnings, ["3 tempo(s) outside 20 to 400 BPM set to the nearest (first: 15 BPM, now 20 BPM)"]);
+    // the bar of the first is one of 32/8 now: the next change still lands on a bar
+    let (_, meters, warnings) = import_maps(vec![(0, meter(33, 3)), (32 * 480, meter(32, 5)), (32 * 120, meter(0, 2)), (960, meter(3, 6))]);
+    assert_eq!(meters, [(0, 32, 8), (15_360, 32, 32), (19_200, 1, 4), (20_160, 3, 32)]);
+    assert_eq!(warnings, ["3 time signature(s) outside 1 to 32 beats of 1/1 to 1/32 set to the nearest (first: 33/8, now 32/8)"]);
+    // one that another replaces on its tick or in its bar is not spoken of
+    let (_, meters, warnings) = import_maps(vec![(0, meter(33, 3)), (0, meter(3, 2)), (2880, meter(99, 2)), (0, meter(5, 2))]);
+    assert_eq!((meters, warnings), (vec![(0, 3, 4), (2880, 5, 4)], vec![]));
+}
+
+#[test]
+fn a_song_export_holds_only_the_tracks_that_play() {
+    // issue #139: a soloed track changed nothing; and the controllers of a muted track's clips
+    // were written though its notes were not
+    use rawdawg_project::smf::song_note_count;
+    let mut p = song();
+    let (alone, second) = (song_note_count(&p), TrackId::new());
+    let mut clip = p.clips[0].clone();
+    (clip.id, clip.track_id, clip.start_tick) = (ClipId::new(), second, Tick(7680));
+    p.clips.push(clip);
+    p.tracks.push(Track { id: second, name: "U".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    // notes and controllers of the first track's clip (before tick 7680) and of the second's
+    let written = |p: &Project| {
+        let back = import(&export_song(p).unwrap(), "s").unwrap();
+        let count = |ticks: Vec<i64>| [ticks.iter().filter(|t| **t < 7680).count(), ticks.iter().filter(|t| **t >= 7680).count()];
+        let notes = count(back.tracks.iter().flat_map(|t| &t.notes).map(|n| n.tick.0).collect());
+        assert_eq!(song_note_count(p), notes[0] + notes[1]);
+        (notes, count(back.tracks.iter().flat_map(|t| &t.controllers).map(|c| c.tick.0).collect()))
+    };
+    assert_eq!(written(&p), ([alone, alone], [4, 4]), "both");
+    p.tracks[0].mute = true;
+    assert_eq!(written(&p), ([0, alone], [0, 4]), "the first muted");
+    p.tracks[0].mute = false;
+    p.tracks[0].solo = true;
+    assert_eq!(written(&p), ([alone, 0], [4, 0]), "the first soloed");
+    p.tracks[1].solo = true;
+    assert_eq!(written(&p), ([alone, alone], [4, 4]), "both soloed");
+    p.tracks[1].mute = true;
+    assert_eq!(written(&p), ([alone, 0], [4, 0]), "a muted track stays silent soloed");
 }
 
 #[test]

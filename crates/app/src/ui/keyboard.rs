@@ -17,14 +17,26 @@ fn is_black(p: u8) -> bool {
     matches!(p % 12, 1 | 3 | 6 | 8 | 10)
 }
 
+/// The highest MIDI pitch (G9), and the piano's last key when it is scrolled all the way up.
+const TOP_PITCH: u8 = 127;
+
+/// The keys drawn: `octaves` of them up from `low`, as far as MIDI goes.
+fn keys(low: u8, octaves: u8) -> std::ops::RangeInclusive<u8> {
+    low..=(u16::from(low) + u16::from(octaves) * 12 - 1).min(u16::from(TOP_PITCH)) as u8
+}
+
+/// The highest first key: the lowest C from which `octaves` reach the top pitch.
+fn highest_low(octaves: u8) -> u8 {
+    (u16::from(TOP_PITCH) + 1).saturating_sub(u16::from(octaves) * 12).next_multiple_of(12) as u8
+}
+
 pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.keyboard.octaves == 0 {
         app.keyboard.low_pitch = 36;
         app.keyboard.octaves = 4;
     }
-    let low = app.keyboard.low_pitch;
-    let count = u16::from(app.keyboard.octaves) * 12;
-    let whites: Vec<u8> = (0..count).map(|i| (u16::from(low) + i).min(127) as u8).filter(|p| !is_black(*p)).collect();
+    let drawn = keys(app.keyboard.low_pitch, app.keyboard.octaves);
+    let whites: Vec<u8> = drawn.clone().filter(|p| !is_black(*p)).collect();
     let height = 72.0;
     let width = ui.available_width().max(200.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
@@ -88,11 +100,11 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             app.keyboard.low_pitch = app.keyboard.low_pitch.saturating_sub(12);
         }
         ui.label(
-            egui::RichText::new(format!("{} … {}", rawdawg_types::units::Pitch(low).name(), rawdawg_types::units::Pitch((u16::from(low) + count - 1).min(127) as u8).name()))
+            egui::RichText::new(format!("{} … {}", rawdawg_types::units::Pitch(*drawn.start()).name(), rawdawg_types::units::Pitch(*drawn.end()).name()))
                 .color(theme::TEXT_SECONDARY),
         );
         if ui.small_button(">").clicked() {
-            app.keyboard.low_pitch = (app.keyboard.low_pitch + 12).min(127 - 24);
+            app.keyboard.low_pitch = (app.keyboard.low_pitch + 12).min(highest_low(app.keyboard.octaves));
         }
         ui.label(egui::RichText::new("Click or drag to play").color(theme::TEXT_SECONDARY));
     });

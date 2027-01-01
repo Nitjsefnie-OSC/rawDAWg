@@ -3,16 +3,22 @@
 //! validates entry names (no traversal, no symlinks, no duplicates), sizes and
 //! the manifest before anything is trusted.
 
+use crate::place::{Place, Unplaced};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::Path;
+
+use crate::model::{Instance, PluginFormat};
 
 pub const PRESET_SCHEMA_VERSION: u32 = 1;
 pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 /// Default cap for the sum of asset bytes inside one preset archive.
 pub const MAX_ASSET_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_ENTRIES: usize = 512;
+
+/// The files stored in a preset's `assets/`: entry name and content.
+pub type PresetAssets = Vec<(String, Vec<u8>)>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PresetAssetRef {
@@ -76,13 +82,34 @@ impl PresetManifest {
         }
     }
 
-    /// Manifest for an insert chain: `state` is `{"inserts": [{type_id, display_name, state, bypass, mix}, …]}`.
-    pub fn new_rack(name: &str, inserts: &[crate::model::Instance]) -> Self {
-        let list: Vec<Value> = inserts
-            .iter()
-            .map(|i| serde_json::json!({ "type_id": i.type_id.as_str(), "display_name": i.display_name, "state": i.state, "bypass": i.bypass, "mix": i.mix }))
-            .collect();
-        Self {
+    /// Manifest and assets for an insert chain: `state` is `{"inserts": [{format, type_id,
+    /// display_name, state_version, state, bypass, mix}, …]}`, with `vendor`, `version` and
+    /// `path_hint` for a hosted plugin. A plugin's large opaque state is an asset
+    /// ([`crate::plugin_state::to_assets`]). An error when a plugin's state cannot be read:
+    /// a preset without it would bring the plugin back with other settings.
+    pub fn new_rack(name: &str, inserts: &[Instance]) -> Result<(Self, PresetAssets), PresetError> {
+        let mut assets = PresetAssets::new();
+        let mut list = Vec::with_capacity(inserts.len());
+        for i in inserts {
+            let mut entry = serde_json::json!({
+                "format": i.format,
+                "type_id": i.type_id.as_str(),
+                "display_name": i.display_name,
+                "state_version": i.state_version,
+                "state": crate::plugin_state::to_assets(i, &mut assets)?,
+                "bypass": i.bypass,
+                "mix": i.mix,
+            });
+            if i.format != PluginFormat::Native {
+                entry["vendor"] = i.vendor.as_str().into();
+                entry["version"] = i.version.as_str().into();
+                if let Some(path) = &i.path_hint {
+                    entry["path_hint"] = path.as_str().into();
+                }
+            }
+            list.push(entry);
+        }
+        let manifest = Self {
             schema_version: PRESET_SCHEMA_VERSION,
             preset_id: rawdawg_types::PresetId::new(),
             kind: "rack".into(),
@@ -93,25 +120,11 @@ impl PresetManifest {
             tags: vec![],
             description: String::new(),
             state: serde_json::json!({ "inserts": list }),
-            assets: vec![],
+            assets: assets.iter().map(|(name, b)| PresetAssetRef { name: name.clone(), sha256: sha256_hex(b), bytes: b.len() as u64 }).collect(),
             mutation: None,
             generator: format!("{} {}", rawdawg_types::PRODUCT_NAME, rawdawg_types::VERSION),
-        }
-    }
-
-    /// Inserts described by a `rack` manifest (fresh instance ids).
-    pub fn rack_inserts(&self) -> Vec<crate::model::Instance> {
-        let Some(list) = self.state.get("inserts").and_then(|v| v.as_array()) else { return Vec::new() };
-        list.iter()
-            .filter_map(|v| {
-                let type_id = v.get("type_id")?.as_str()?;
-                let mut inst = crate::model::Instance::native(type_id, v.get("state").cloned().unwrap_or(Value::Null));
-                inst.display_name = v.get("display_name").and_then(|d| d.as_str()).unwrap_or("").to_owned();
-                inst.bypass = v.get("bypass").and_then(|b| b.as_bool()).unwrap_or(false);
-                inst.mix = v.get("mix").and_then(|m| m.as_f64()).unwrap_or(1.0).clamp(0.0, 1.0) as f32;
-                Some(inst)
-            })
-            .collect()
+        };
+        Ok((manifest, assets))
     }
 
     /// Manifest for a flagship synth patch (`state` must be the serialized patch).
@@ -185,6 +198,9 @@ pub enum PresetError {
     UnsafeEntry(String),
     #[error("{what} exceeds the limit of {limit} bytes")]
     TooLarge { what: String, limit: u64 },
+    /// [`PresetManifest::new_rack`]: a hosted plugin's saved state is not in the project's memory.
+    #[error("the saved state of {name} is in a project file that could not be read ({file}), so a preset cannot hold it")]
+    StateNotRead { name: String, file: String },
     /// [`write_preset_outside`]: the destination is the user preset library folder.
     #[error("that is the user preset library folder")]
     InLibrary,
@@ -206,6 +222,46 @@ pub struct PresetFile {
     pub assets: Vec<(String, Vec<u8>)>,
     /// The preset's revision ([`manifest_revision`] of what was read).
     pub revision: String,
+}
+
+impl PresetFile {
+    /// The inserts a `rack` preset describes, in order, with fresh instance ids and any large
+    /// plugin state read back from the preset's assets. An error, and no insert, when one of
+    /// them cannot be brought back as it was saved.
+    pub fn rack_inserts(&self) -> Result<Vec<Instance>, PresetError> {
+        let Some(list) = self.manifest.state.get("inserts").and_then(|v| v.as_array()) else { return Ok(Vec::new()) };
+        list.iter().enumerate().map(|(n, v)| self.rack_insert(v).map_err(|why| PresetError::Invalid(format!("effect {}: {why}", n + 1)))).collect()
+    }
+
+    fn rack_insert(&self, v: &Value) -> Result<Instance, String> {
+        let text = |key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+        let type_id = text("type_id");
+        if type_id.is_empty() {
+            return Err("it has no type".into());
+        }
+        let state = v.get("state").cloned().unwrap_or(Value::Null);
+        let format = match v.get("format") {
+            Some(f) => PluginFormat::deserialize(f).map_err(|_| format!("{type_id} is in a plugin format this version does not know ({f})"))?,
+            // written before the format was stored: a hosted plugin's own state still tells it
+            None => match state.get("format").map(PluginFormat::deserialize) {
+                Some(Ok(f)) if state.get("plugin_id").and_then(Value::as_str) == Some(&type_id) => f,
+                _ => PluginFormat::Native,
+            },
+        };
+        let mut inst = if format == PluginFormat::Native {
+            Instance::native(&type_id, state)
+        } else {
+            let path_hint = v.get("path_hint").and_then(Value::as_str).map(str::to_owned);
+            let mut inst = Instance::external(format, &type_id, "", &text("vendor"), &text("version"), path_hint);
+            inst.state = crate::plugin_state::from_assets(state, self)?;
+            inst
+        };
+        inst.display_name = text("display_name");
+        inst.state_version = v.get("state_version").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1).max(1);
+        inst.bypass = v.get("bypass").and_then(Value::as_bool).unwrap_or(false);
+        inst.mix = v.get("mix").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+        Ok(inst)
+    }
 }
 
 /// The bytes [`write_preset`] and [`write_preset_new`] store as `manifest.json`.
@@ -267,116 +323,6 @@ fn check_outside(folder: &Path, library: &Path) -> Result<(), PresetError> {
     if folder_at == library_at { Err(PresetError::InLibrary) } else { Ok(()) }
 }
 
-/// A folder's identity in the file system, whatever path leads to it (a link, a bind mount or a
-/// junction to a folder is that folder): device and inode on Unix, volume serial number and file
-/// index on Windows.
-#[derive(Debug, PartialEq, Eq)]
-struct FolderId {
-    volume: u64,
-    index: u64,
-}
-
-impl FolderId {
-    /// The identity of `dir`, whose metadata `md` says it is a folder. Nothing is read from it:
-    /// on Unix the metadata holds the identity; on Windows the folder is opened for its
-    /// attributes only (also a folder that may be written into but not listed).
-    #[cfg(unix)]
-    fn of(_dir: &Path, md: &std::fs::Metadata) -> std::io::Result<FolderId> {
-        use std::os::unix::fs::MetadataExt;
-        Ok(FolderId { volume: md.dev(), index: md.ino() })
-    }
-
-    #[cfg(windows)]
-    fn of(dir: &Path, _md: &std::fs::Metadata) -> std::io::Result<FolderId> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, GetFileInformationByHandle};
-        // a folder is opened as a handle only with backup semantics; attributes are all it needs
-        let folder = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir)?;
-        // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value of that plain C struct.
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: `folder` is an open handle that lives across the call, and `info` is a writable
-        // BY_HANDLE_FILE_INFORMATION the call fills in.
-        if unsafe { GetFileInformationByHandle(folder.as_raw_handle(), &mut info) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(FolderId { volume: u64::from(info.dwVolumeSerialNumber), index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow) })
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    fn of(_dir: &Path, _md: &std::fs::Metadata) -> std::io::Result<FolderId> {
-        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-    }
-}
-
-/// Where a folder is, or will be once `create_dir_all` has made what is missing of it: the
-/// nearest part that exists, by identity ([`FolderId`]), followed by the names still to be
-/// created.
-#[derive(Debug)]
-struct Place {
-    existing: FolderId,
-    missing: Vec<std::ffi::OsString>,
-}
-
-/// Why a [`Place`] could not be told.
-enum Unplaced {
-    /// A `..` among the names still to be created: it resolves through a folder not made yet
-    /// (on Windows `std::path::absolute` has already taken `..` off the path text, as Windows
-    /// does when it opens a path, so this does not happen there).
-    Unclear,
-    /// The file system's own answer: the nearest existing part is not a folder, or it cannot
-    /// be looked at.
-    Io(std::io::Error),
-}
-
-impl Place {
-    fn of(dir: &Path) -> Result<Place, Unplaced> {
-        use std::path::Component;
-        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-        let abs = std::path::absolute(dir).map_err(Unplaced::Io)?;
-        let mut existing = abs.as_path();
-        let mut missing: Vec<Component<'_>> = Vec::new();
-        loop {
-            match std::fs::metadata(existing) {
-                // only a folder is looked into: anything else (a file, a named pipe) is not
-                // opened at all (opening a pipe waits for a writer)
-                Ok(md) if !md.is_dir() => {
-                    return Err(Unplaced::Io(std::io::Error::new(std::io::ErrorKind::NotADirectory, format!("{} is not a folder", existing.display()))));
-                }
-                Ok(md) => {
-                    let id = FolderId::of(existing, &md).map_err(Unplaced::Io)?;
-                    let mut names = Vec::new();
-                    for c in missing.iter().rev() {
-                        match c {
-                            Component::Normal(name) => names.push(name.to_os_string()),
-                            Component::CurDir => {}
-                            _ => return Err(Unplaced::Unclear),
-                        }
-                    }
-                    return Ok(Place { existing: id, missing: names });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let (Some(name), Some(parent)) = (existing.components().next_back(), existing.parent()) else { return Err(Unplaced::Io(e)) };
-                    missing.push(name);
-                    existing = parent;
-                }
-                Err(e) => return Err(Unplaced::Io(e)),
-            }
-        }
-    }
-}
-
-impl PartialEq for Place {
-    /// The same existing folder, and the same names to be created below it (compared without
-    /// letter case where the file system usually ignores it).
-    fn eq(&self, other: &Place) -> bool {
-        let same_name = |a: &std::ffi::OsString, b: &std::ffi::OsString| {
-            if cfg!(any(windows, target_os = "macos")) { a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() } else { a == b }
-        };
-        self.existing == other.existing && self.missing.len() == other.missing.len() && self.missing.iter().zip(&other.missing).all(|(a, b)| same_name(a, b))
-    }
-}
-
 /// Write a preset archive at `path` only if nothing is there yet. The archive is completed and
 /// synced in a temporary file of its own, then hard-linked into place: one atomic step that
 /// fails with [`std::io::ErrorKind::AlreadyExists`] (as `PresetError::Io`) instead of
@@ -421,6 +367,8 @@ fn write_staged(
     moves: bool,
 ) -> Result<(), PresetError> {
     manifest.validate()?;
+    let manifest = manifest_bytes(manifest)?;
+    check_limits(&manifest, assets)?;
     create_parent(path)?;
     let mut owned = None;
     for attempt in 0..64 {
@@ -435,7 +383,7 @@ fn write_staged(
         }
     }
     let Some((tmp, file)) = owned else { return Err(PresetError::Io(std::io::Error::other("no free staging file name"))) };
-    let result = write_archive(file, manifest, assets).and_then(|()| publish(&tmp, path));
+    let result = write_archive(file, &manifest, assets).and_then(|()| publish(&tmp, path));
     if result.is_err() || !moves {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -459,11 +407,26 @@ fn create_parent(path: &Path) -> Result<(), PresetError> {
     Ok(())
 }
 
-fn write_archive(file: std::fs::File, manifest: &PresetManifest, assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
+/// Refuse to write what [`read_preset`] would refuse to read.
+fn check_limits(manifest: &[u8], assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
+    let too_large = |what: &str, limit: u64| Err(PresetError::TooLarge { what: what.into(), limit });
+    if manifest.len() as u64 > MAX_MANIFEST_BYTES {
+        return too_large("manifest", MAX_MANIFEST_BYTES);
+    }
+    if assets.iter().map(|(_, b)| b.len() as u64).sum::<u64>() > MAX_ASSET_TOTAL_BYTES {
+        return too_large("assets", MAX_ASSET_TOTAL_BYTES);
+    }
+    if assets.len() >= MAX_ENTRIES {
+        return Err(PresetError::Invalid(format!("more than {} files", MAX_ENTRIES - 1)));
+    }
+    Ok(())
+}
+
+fn write_archive(file: std::fs::File, manifest: &[u8], assets: &[(String, Vec<u8>)]) -> Result<(), PresetError> {
     let mut zip = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     zip.start_file("manifest.json", opts).map_err(|e| PresetError::Zip(e.to_string()))?;
-    zip.write_all(&manifest_bytes(manifest)?)?;
+    zip.write_all(manifest)?;
     for (name, bytes) in assets {
         if !is_safe_entry_name(name) || name.contains('/') {
             return Err(PresetError::UnsafeEntry(name.clone()));

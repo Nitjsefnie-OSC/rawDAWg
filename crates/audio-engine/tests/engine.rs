@@ -772,6 +772,96 @@ fn sends_pre_post_and_sidechain_route_where_declared() {
     assert!(peak(&sc) < 0.002 && peak(&sc) < peak(&pre) * 0.01, "sidechain sends never enter the audio path: {}", peak(&sc));
 }
 
+/// Another rack channel on `to`, a copy of the first, playing `notes` in the same pattern.
+fn add_channel(p: &mut Project, to: rawdawg_types::MixerChannelId, notes: &[(i64, i64, u8)]) {
+    let mut ch = p.channels[0].clone();
+    ch.id = rawdawg_types::ChannelId::new();
+    ch.instrument.id = rawdawg_types::InstanceId::new();
+    ch.mixer_id = to;
+    let notes = project_with_notes(notes).patterns[0].lanes[0].notes.clone();
+    p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: ch.id, notes, controllers: vec![] });
+    p.channels.push(ch);
+}
+
+#[test]
+fn a_solo_silences_what_shares_a_strip_with_the_soloed_channel() {
+    // issue #140: two channels on one strip, a third straight on the master, each with a beat of
+    // bar 1 to itself; and an audio clip in bar 2, on the master unless its track says otherwise
+    use rawdawg_project::{Clip, ClipContent, Track};
+    let (dir, mut p, _, _) = audio_clip_project("channel-solo");
+    let (mixer, strip) = mixer_project(vec![]);
+    p.mixer.channels.push(rawdawg_project::MixerChannel { output_id: Some(p.mixer.master_id), ..mixer.mixer_channel(strip).unwrap().clone() });
+    p.channels[0].mixer_id = strip;
+    p.patterns[0].lanes[0].notes = project_with_notes(&[(0, 240, 69)]).patterns[0].lanes[0].notes.clone();
+    add_channel(&mut p, strip, &[(960, 240, 69)]);
+    let master = p.mixer.master_id;
+    add_channel(&mut p, master, &[(1920, 240, 69)]);
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        split_from: None,
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(3840),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: false },
+    });
+    // which of the three channels and the clip are heard, with these rack channels soloed and
+    // these strips soloed in the mixer
+    let heard = |p: &Project, rack: &[usize], strips: &[rawdawg_types::MixerChannelId]| {
+        let mut q = p.clone();
+        rack.iter().for_each(|i| q.channels[*i].solo = true);
+        strips.iter().for_each(|id| q.mixer_channel_mut(*id).unwrap().solo = true);
+        let (l, _, _) = render_project(&q, &song_opts(&dir)).unwrap();
+        [0, 1, 2, 4].map(|beat| peak(&l[beat * 24_000..][..10_000]) > 0.02)
+    };
+    assert_eq!(heard(&p, &[], &[]), [true, true, true, true], "no solo");
+    assert_eq!(heard(&p, &[0], &[]), [true, false, false, false], "one of the two on the strip");
+    assert_eq!(heard(&p, &[1], &[]), [false, true, false, false], "the other one");
+    assert_eq!(heard(&p, &[2], &[]), [false, false, true, false], "the one on the master");
+    assert_eq!(heard(&p, &[0, 2], &[]), [true, false, true, false], "two channels");
+    assert_eq!(heard(&p, &[], &[strip]), [true, true, false, false], "the strip: all that plays into it");
+    assert_eq!(heard(&p, &[0], &[strip]), [true, true, false, false], "the strip and a channel on it");
+    assert_eq!(heard(&p, &[2], &[strip]), [true, true, true, false], "the strip and a channel elsewhere");
+    assert_eq!(heard(&p, &[], &[master]), [false, false, true, true], "the master: what plays straight into it");
+    let mut muted = p.clone();
+    muted.channels[0].mute = true;
+    assert_eq!(heard(&muted, &[0], &[]), [false; 4], "a muted channel stays silent soloed");
+    // the audio clip on the strip, with the two channels
+    p.tracks[0].mixer_id = Some(strip);
+    assert_eq!(heard(&p, &[0], &[]), [true, false, false, false], "a channel, not the clip on its strip");
+    assert_eq!(heard(&p, &[], &[strip]), [true, true, false, true], "the strip, with the clip on it");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+#[test]
+fn a_soloed_channel_keeps_every_channel_of_the_strip_that_keys_it() {
+    // a pad behind a gate that two drums on one strip open, in beats 2 and 3
+    use rawdawg_project::{Instance, Send, SendTap};
+    let gate = serde_json::json!({ "version": 1, "params": { "sidechain": 1.0, "attack": 0.0, "hold": 0.2, "release": 0.2 } });
+    let (mut p, pad) = mixer_project(vec![Instance::native("native.fx.gate", gate)]);
+    p.channels[0].mixer_id = pad;
+    p.patterns[0].lanes[0].notes = project_with_notes(&[(0, 3840, 57)]).patterns[0].lanes[0].notes.clone();
+    let drums = rawdawg_types::MixerChannelId::new();
+    let master = p.mixer.master_id;
+    let send = Send { target_id: pad, level_db: rawdawg_types::units::Db::UNITY, tap: SendTap::PreFader, sidechain: true };
+    p.mixer.channels.push(rawdawg_project::MixerChannel { id: drums, inserts: vec![], sends: vec![send], output_id: Some(master), ..p.mixer_channel(pad).unwrap().clone() });
+    add_channel(&mut p, drums, &[(960, 240, 69)]);
+    add_channel(&mut p, drums, &[(1920, 240, 69)]);
+    p.channels[0].solo = true;
+    let soloed = render_song_or_pattern(&p);
+    // what the pad sounds like with the drums only keying it
+    p.channels[0].solo = false;
+    p.mixer_channel_mut(drums).unwrap().mute = true;
+    let keyed = render_song_or_pattern(&p);
+    for beat in [1, 2] {
+        assert!(peak(&keyed[beat * 24_000..][..6_000]) > 0.05, "beat {beat}: the drum opens the gate");
+    }
+    assert!(peak(&keyed[..23_000]) < 0.01, "closed before the first drum");
+    assert_eq!(soloed, keyed);
+}
+
 #[test]
 fn insert_effect_processes_audio_receives_params_and_carries_over() {
     use std::collections::HashMap;
@@ -959,6 +1049,64 @@ fn audio_clips_follow_track_routing_mute_and_pattern_mode() {
 }
 
 #[test]
+fn a_soloed_track_plays_alone_with_the_automation_and_the_length_of_the_song() {
+    // issue #139: Solo on a playlist track did nothing. Bar 1: a pattern clip; bar 2: an audio
+    // clip on a track of its own; bar 3: the pattern again on a third track; and the synth's volume
+    // automated there, on a fourth; the song ends with bar 4, a clip on a fifth
+    use rawdawg_project::{AutomationCurve, AutomationMode, AutomationPoint, AutomationTarget, Clip, ClipContent, Interpolation, Track};
+    use rawdawg_types::{ClipId, CurveId, TrackId};
+    let (dir, mut p, _, _) = audio_clip_project("solo");
+    p.patterns[0].lanes[0].notes = project_with_notes(&[(0, 960, 69)]).patterns[0].lanes[0].notes.clone();
+    let target = AutomationTarget { instance_id: p.channels[0].instrument.id, param_id: rawdawg_synthesizer::params::MASTER_GAIN };
+    let point = |tick, value| AutomationPoint { id: rawdawg_types::PointId::new(), tick: Tick(tick), value, interpolation: Interpolation::Step };
+    let curve = AutomationCurve {
+        id: CurveId::new(),
+        name: "Gain".into(),
+        target,
+        points: vec![point(0, 0.0), point(960, 0.0)],
+        mode: AutomationMode::Read,
+        disabled: false,
+        pattern_id: None,
+    };
+    let mut add = |start: i64, content: ClipContent| {
+        let track = TrackId::new();
+        p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+        p.clips.push(Clip { split_from: None, id: ClipId::new(), track_id: track, start_tick: Tick(start), length_ticks: Tick(3840), muted: false, content });
+    };
+    let pattern = ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: false };
+    add(0, pattern.clone());
+    add(2 * 3840, pattern.clone());
+    add(2 * 3840, ClipContent::Automation { curve_id: curve.id, source_offset_ticks: Tick(0), looped: false });
+    add(3 * 3840, pattern);
+    p.automation.push(curve);
+    rawdawg_project::validate(&p).unwrap();
+    // (the tracks: audio, pattern in bar 1, pattern in bar 3, automation, pattern in bar 4)
+    let bars = |p: &Project| {
+        let (l, _, _) = render_project(p, &OfflineOptions { end_tick: None, ..song_opts(&dir) }).unwrap();
+        assert_eq!(l.len(), 4 * 96_000, "a solo leaves the song as long as it is");
+        [0, 1, 2].map(|bar| peak(&l[bar * 96_000 + 4_800..][..38_400]) > 0.02)
+    };
+    let soloed = |which: &[usize]| {
+        let mut q = p.clone();
+        which.iter().for_each(|i| q.tracks[*i].solo = true);
+        q
+    };
+    // in bar 3 the automation turns the synth down to silence
+    assert_eq!(bars(&soloed(&[])), [true, true, false], "no solo");
+    assert_eq!(bars(&soloed(&[0])), [false, true, false], "the audio track");
+    assert_eq!(bars(&soloed(&[1])), [true, false, false], "a pattern track");
+    assert_eq!(bars(&soloed(&[0, 1])), [true, true, false], "two tracks");
+    assert_eq!(bars(&soloed(&[2])), [false, false, false], "its automation still plays, from a track that is not soloed");
+    let mut muted = soloed(&[2]);
+    muted.tracks[3].mute = true;
+    assert_eq!(bars(&muted), [false, false, true], "unless that track is muted");
+    let mut both = soloed(&[0, 1]);
+    both.tracks[1].mute = true;
+    assert_eq!(bars(&both), [false, true, false], "a muted track stays silent soloed");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+#[test]
 fn audio_clips_restart_at_the_loop_wrap_and_render_allocation_free() {
     use rawdawg_project::LoopRange;
     let (dir, mut p, _tid, _cid) = audio_clip_project("loop");
@@ -997,7 +1145,7 @@ fn audio_clips_restart_at_the_loop_wrap_and_render_allocation_free() {
 
 #[test]
 fn flac_export_decodes_back_exactly_and_stems_share_the_render_length() {
-    use rawdawg_audio_engine::offline::{ExportFormat, export_project, export_stems, render_project_with};
+    use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, export_project, export_stems, render_project_with};
     let root = std::env::temp_dir().join(format!("rawdawg-export-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -1008,7 +1156,12 @@ fn flac_export_decodes_back_exactly_and_stems_share_the_render_length() {
         let path = root.join(format!("out-{}.{}", format.label().replace(' ', "_"), format.extension()));
         let mut calls = 0;
         let mut last = 0;
-        let st = export_project(&p, &opts, format, &path, &mut |done, total| {
+        let mut asked = Vec::new();
+        let st = export_project(&p, &opts, format, &path, &mut |step| {
+            let ExportStep::Rendering(done, total) = step else {
+                asked.push(step);
+                return true;
+            };
             calls += 1;
             assert!(done >= last && done <= total, "progress monotonic");
             last = done;
@@ -1017,6 +1170,7 @@ fn flac_export_decodes_back_exactly_and_stems_share_the_render_length() {
         .unwrap();
         assert_eq!(st.frames, stats.frames);
         assert_eq!(last, stats.frames, "progress reaches the end");
+        assert_eq!(asked, [ExportStep::Writing(0, 1), ExportStep::Publishing]);
         assert!(calls > 10);
         let decoded = rawdawg_sampler::decode::decode_file(&path).unwrap();
         assert_eq!(decoded.sample_rate, 48_000);
@@ -1056,7 +1210,7 @@ fn flac_export_decodes_back_exactly_and_stems_share_the_render_length() {
         output_id: Some(master),
     });
     let dir = root.join("stems");
-    let (files, st) = export_stems(&p2, &opts, ExportFormat::Wav(WavFormat::Float32), &dir, &mut |_, _| true).unwrap();
+    let (files, st) = export_stems(&p2, &opts, ExportFormat::Wav(WavFormat::Float32), &dir, &mut |_| true).unwrap();
     assert_eq!(files.len(), 3);
     let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
     assert!(names.iter().all(|n| !n.contains('/') && !n.contains('?')), "{names:?}");
@@ -6748,6 +6902,748 @@ fn clips_that_meet_without_a_split_keep_their_notes_to_their_own_ends() {
         p.clips = vec![left.clone(), moved.clone()];
         assert_eq!(off(&p), [480 * 25], "a right half that no longer carries on its left ({moved:?}): the note ends at 480");
     }
+}
+
+/// A copy of the song fixture in a folder of its own.
+fn song_fixture(tag: &str) -> (std::path::PathBuf, Project) {
+    let root = std::env::temp_dir().join(format!("rawdawg-render-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo-song.rawdawg");
+    let mut todo = vec![(from.clone(), root.clone())];
+    while let Some((a, b)) = todo.pop() {
+        std::fs::create_dir_all(&b).unwrap();
+        for e in std::fs::read_dir(a).unwrap().flatten() {
+            let to = b.join(e.file_name());
+            if e.path().is_dir() { todo.push((e.path(), to)) } else { std::fs::copy(e.path(), to).map(|_| ()).unwrap() }
+        }
+    }
+    let p = rawdawg_project::load_project_dir(&root).unwrap();
+    (root, p)
+}
+
+/// Issue #102: a render of the whole song stopped at the end of the loop.
+#[test]
+fn a_loop_does_not_shorten_a_render_of_the_whole_song() {
+    let (dir, mut p) = song_fixture("loop");
+    let opts = OfflineOptions { mode: TransportMode::Song, tail_seconds: 0.0, project_dir: Some(dir.clone()), ..Default::default() };
+    p.r#loop = None;
+    let whole = render_project(&p, &opts).unwrap();
+    // inside the song, and one that ends after it
+    for (start, end) in [(3840, 7680), (3840, 40_000)] {
+        p.r#loop = Some(rawdawg_project::LoopRange { start_tick: Tick(start), end_tick: Tick(end), enabled: true });
+        let looped = render_project(&p, &opts).unwrap();
+        assert_eq!((looped.2.frames, looped.0 == whole.0), (whole.2.frames, true), "loop {start}..{end}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issues #101 and #110: what a render had to leave out was not said anywhere.
+#[test]
+fn a_render_names_the_plugins_and_files_it_had_to_leave_out() {
+    let (dir, mut p) = song_fixture("left-out");
+    let opts = OfflineOptions { mode: TransportMode::Song, tail_seconds: 0.0, project_dir: Some(dir.clone()), ..Default::default() };
+    assert_eq!(render_project(&p, &opts).unwrap().2.warnings(), Vec::<String>::new());
+    let mut fx = rawdawg_project::Instance::native("clap:example.fx", serde_json::json!({}));
+    fx.format = rawdawg_project::PluginFormat::Clap;
+    fx.display_name = "Example FX".into();
+    p.mixer.channels[0].inserts.push(fx);
+    let audio = p.assets.iter().find(|a| a.kind == rawdawg_project::AssetKind::Audio).unwrap().clone();
+    let file = rawdawg_project::assets::asset_path(&dir, &audio).unwrap();
+    std::fs::write(&file, b"not a sound").unwrap();
+    let w = render_project(&p, &opts).unwrap().2.warnings();
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w[0].starts_with("plugin ") && w[0].contains("Example FX"), "{w:?}");
+    assert!(w[1].contains(&audio.source_name) && w[1].contains("could not be loaded"), "{w:?}");
+    std::fs::remove_file(&file).unwrap();
+    let w = render_project(&p, &opts).unwrap().2.warnings();
+    assert!(w.len() == 2 && w[1].contains(&audio.source_name) && w[1].contains("is missing"), "{w:?}");
+    // the project plays sounds it has no entry for: only their ids are left to say
+    let mut unknown = p.clone();
+    unknown.mixer.channels[0].inserts.clear();
+    unknown.assets.clear();
+    rawdawg_project::validate(&unknown).unwrap();
+    let gone = rawdawg_types::AssetId::from_digest(&[0xA1; 32]);
+    let sampler = serde_json::to_value(rawdawg_sampler::SamplerPatch { asset_id: Some(gone.clone()), ..Default::default() }).unwrap();
+    let font = serde_json::to_value(rawdawg_sampler::Sf2Patch { asset_id: Some(gone.clone()), ..Default::default() }).unwrap();
+    for (type_id, kind, state) in [("native.sampler", "sample", sampler), ("native.sf2", "SoundFont", font)] {
+        let mut p = unknown.clone();
+        let instrument = rawdawg_project::Instance::native(type_id, state);
+        // a channel that plays the first one's notes
+        let id = rawdawg_types::ChannelId::new();
+        p.channels.push(rawdawg_project::Channel { id, instrument, ..p.channels[0].clone() });
+        let mut lane = p.patterns[0].lanes[0].clone();
+        lane.channel_id = id;
+        lane.notes.iter_mut().for_each(|n| n.id = NoteId::new());
+        p.patterns[0].lanes.push(lane);
+        let w = render_project(&p, &opts).unwrap().2.warnings();
+        for id in [&audio.id, &gone] {
+            let said = |w: &String| w.contains(&id.as_hex()[..12]) && w.contains("is missing from the project");
+            assert_eq!(w.iter().filter(|w| said(w)).count(), 1, "{type_id}: {w:?}");
+        }
+        assert!(w.len() == 2 && w.iter().any(|w| w.starts_with(kind)), "{w:?}");
+    }
+    // a file that goes away while it streams, and the engine's own counters
+    let stats = rawdawg_audio_engine::offline::RenderStats { stream_dropouts: 7, nonfinite_blocks: 2, dropped_events: 3, left_out: vec![], ..render_project(&p, &opts).unwrap().2 };
+    let w = stats.warnings();
+    assert!(w.len() == 3 && w[0].starts_with("7 frames") && w[1].starts_with("2 blocks") && w[2].starts_with("3 notes"), "{w:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Review of 2026-12-31 (6569786974): what was missing anywhere in the project was missing from every
+/// file, also from one that never plays it.
+#[test]
+fn a_render_names_only_what_it_was_to_play() {
+    use rawdawg_audio_engine::offline::render_project_with;
+    use rawdawg_project::{Channel, ClipContent, Instance, PluginFormat, Send, SendTap};
+    let lacks = |p: &Project, opts: &OfflineOptions, stems: bool| {
+        let mut buffers = Vec::new();
+        render_project_with(p, opts, &mut |_, _| true, stems.then_some(&mut buffers)).unwrap().2.warnings()
+    };
+    let song =
+        |start: i64, end: Option<i64>| OfflineOptions { mode: TransportMode::Song, tail_seconds: 0.0, start_tick: Tick(start), end_tick: end.map(Tick), ..Default::default() };
+    let pattern = OfflineOptions { mode: TransportMode::Pattern, tail_seconds: 0.0, ..Default::default() };
+
+    // a file that is missing, of an audio clip on the playlist at beat 9 (tick 7680), two beats long
+    let (dir, mut p) = song_fixture("scope");
+    let audio = p.assets.iter().position(|a| a.kind == rawdawg_project::AssetKind::Audio).unwrap();
+    std::fs::remove_file(rawdawg_project::assets::asset_path(&dir, &p.assets[audio]).unwrap()).unwrap();
+    let clip = p.clips.iter().position(|c| matches!(c.content, ClipContent::Audio { .. })).unwrap();
+    (p.clips[clip].start_tick, p.clips[clip].length_ticks) = (Tick(7680), Tick(1920));
+    let track = p.tracks.iter().position(|t| t.id == p.clips[clip].track_id).unwrap();
+    let with_dir = |o: OfflineOptions| OfflineOptions { project_dir: Some(dir.clone()), ..o };
+    let count = |p: &Project, o: OfflineOptions| lacks(p, &with_dir(o), false).iter().filter(|w| w.contains("sine_440_48k.wav")).count();
+    assert_eq!(count(&p, song(0, None)), 1);
+    let mut early = p.clone();
+    early.clips[clip].start_tick = Tick(0);
+    assert_eq!((count(&early, song(0, Some(3840))), count(&early, pattern.clone())), (1, 0), "the pattern has no audio clips");
+    for (start, end, n) in [(0, 7680, 0), (0, 7681, 1), (9599, 11_520, 1), (9600, 11_520, 0)] {
+        assert_eq!(count(&p, song(start, Some(end))), n, "{start}..{end}");
+    }
+    // what the project knows of the file says how long it plays: half a second here
+    let mut known = p.clone();
+    (known.assets[audio].original_rate_hz, known.assets[audio].frames) = (Some(48_000), Some(24_000));
+    let (tempo, rate) = (known.tempo_map().unwrap(), known.sample_rate_hz);
+    let frames = (rate.as_f64() / 2.0) as i64;
+    let over = (7680..9600).find(|t| tempo.tick_to_frame(Tick(*t), rate) >= tempo.tick_to_frame(Tick(7680), rate) + frames).expect("before the clip's end on the playlist");
+    assert_eq!((count(&known, song(over - 1, Some(11_520))), count(&known, song(over, Some(11_520)))), (1, 0));
+    // muted: the clip, its track, the strip it plays on; or another strip has the solo
+    let muted = |edit: &dyn Fn(&mut Project)| {
+        let mut q = p.clone();
+        edit(&mut q);
+        count(&q, song(0, None))
+    };
+    let master = p.mixer.channels.iter().position(|m| m.id == p.mixer.master_id).unwrap();
+    assert_eq!(muted(&|q| q.clips[clip].muted = true), 0);
+    assert_eq!(muted(&|q| q.tracks[track].mute = true), 0);
+    assert_eq!(muted(&|q| q.mixer.channels[master].mute = true), 0);
+    let strip = p.mixer.channels.iter().position(|m| m.name == "Insert 1").unwrap();
+    let on_strip = |q: &mut Project| q.tracks[track].mixer_id = Some(q.mixer.channels[strip].id);
+    assert_eq!(muted(&|q| on_strip(q)), 1);
+    let lead = p.mixer.channels.iter().position(|m| m.name == "Lead").unwrap();
+    assert_eq!(muted(&|q| (on_strip(q), q.mixer.channels[lead].solo = true).0), 0);
+    assert_eq!(muted(&|q| (on_strip(q), q.mixer.channels[strip].solo = true).0), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // plugins, which no export has: an instrument with a note at beat 3 and one with none
+    let foreign = |name: &str| Instance { format: PluginFormat::Clap, display_name: name.into(), ..Instance::native("clap:example", serde_json::json!({})) };
+    let mut p = project_with_notes(&[(1920, 960, 69)]);
+    p.channels[0].instrument = foreign("Plays");
+    p.channels.push(Channel { id: rawdawg_types::ChannelId::new(), instrument: foreign("Idle"), name: "Idle".into(), ..p.channels[0].clone() });
+    let names = |p: &Project, opts: &OfflineOptions, stems: bool| {
+        let all = lacks(p, opts, stems);
+        ["Plays", "Idle", "OnMaster", "OnPlays", "OnBus", "OnOther"].into_iter().filter(|n| all.iter().any(|w| w.contains(&format!(": {n} (")))).collect::<Vec<_>>()
+    };
+    let range = |start: i64, end: i64| OfflineOptions { start_tick: Tick(start), end_tick: Some(Tick(end)), ..pattern.clone() };
+    assert_eq!(names(&p, &pattern, false), ["Plays"]);
+    assert_eq!(names(&p, &range(0, 1920), false), [""; 0], "before its note");
+    assert_eq!(names(&p, &range(1921, 3840), false), [""; 0], "a note that began earlier is not played");
+    assert_eq!(names(&p, &song(0, Some(3840)), false), [""; 0], "the pattern is nowhere in the song");
+    // effects: on the master, the strip that plays, a bus it sends to, and a strip with nothing on it
+    let new_strip = |p: &mut Project, name: &str, fx: &str| {
+        let like = p.mixer.channels.iter().find(|m| m.output_id.is_some()).unwrap().clone();
+        let id = rawdawg_types::MixerChannelId::new();
+        p.mixer.channels.push(rawdawg_project::MixerChannel { id, name: name.into(), inserts: vec![foreign(fx)], sends: vec![], ..like });
+        (p.mixer.channels.len() - 1, id)
+    };
+    let master = p.mixer.channels.iter().position(|m| m.id == p.mixer.master_id).unwrap();
+    p.mixer.channels[master].inserts = vec![foreign("OnMaster")];
+    let (own, own_id) = new_strip(&mut p, "Own", "OnPlays");
+    let (bus, bus_id) = new_strip(&mut p, "Bus", "OnBus");
+    let (other, _) = new_strip(&mut p, "Other", "OnOther");
+    p.channels[0].mixer_id = own_id;
+    assert_eq!(names(&p, &pattern, false), ["Plays", "OnMaster", "OnPlays"], "nothing plays into the bus yet");
+    assert_eq!(names(&p, &range(0, 1920), false), [""; 0]);
+    let send = |tap, sidechain| Send { target_id: bus_id, level_db: rawdawg_types::units::Db::UNITY, tap, sidechain };
+    p.mixer.channels[own].sends = vec![send(SendTap::PostFader, false)];
+    assert_eq!(names(&p, &pattern, false), ["Plays", "OnMaster", "OnPlays", "OnBus"]);
+    let after = |edit: &dyn Fn(&mut Project), stems: bool| {
+        let mut q = p.clone();
+        edit(&mut q);
+        names(&q, &pattern, stems)
+    };
+    assert_eq!(after(&|q| q.mixer.channels[own].inserts[0].bypass = true, false), ["Plays", "OnMaster", "OnBus"]);
+    assert_eq!(after(&|q| q.channels[0].mute = true, false), [""; 0]);
+    assert_eq!(after(&|q| q.mixer.channels[own].mute = true, false), [""; 0]);
+    // muted, it still sends what is taken before the fader
+    let pre = |q: &mut Project| (q.mixer.channels[own].mute, q.mixer.channels[own].sends) = (true, vec![send(SendTap::PreFader, false)]);
+    assert_eq!(after(&pre, false), ["Plays", "OnMaster", "OnPlays", "OnBus"]);
+    assert_eq!(after(&|q| (pre(q), q.mixer.channels[bus].mute = true).0, false), [""; 0]);
+    // solo on the strip with nothing on it: silence. On the bus: what feeds it only by a send is out
+    assert_eq!(after(&|q| q.mixer.channels[other].solo = true, false), [""; 0]);
+    assert_eq!(after(&|q| q.mixer.channels[own].solo = true, false), ["Plays", "OnMaster", "OnPlays"]);
+    // with the master muted the mix has nothing in it, but the stems do
+    let no_mix = |q: &mut Project| q.mixer.channels[master].mute = true;
+    assert_eq!(after(&no_mix, false), [""; 0]);
+    assert_eq!(after(&no_mix, true), ["Plays", "OnPlays", "OnBus"]);
+
+    // review of 2026-12-31 (6571584095): a sidechain reaches a file only through an effect that listens
+    // to it. "Plays" is muted and keys the bus, on which "Idle" plays or not
+    use rawdawg_effects::dynamics::{compressor, gate};
+    let effect = |ty: &str, switch: rawdawg_types::ParamId, on: bool| {
+        let mut fx = rawdawg_effects::make_effect(ty, None).unwrap();
+        fx.set_param(switch, f32::from(u8::from(on)));
+        Instance::native(ty, serde_json::from_slice(&fx.save_state()).unwrap())
+    };
+    let switch = rawdawg_types::ParamId(compressor::P_SIDECHAIN);
+    let ducker = |on: bool| effect(compressor::TYPE_ID, switch, on);
+    let keyed = |q: &mut Project, inserts: Vec<Instance>| {
+        q.mixer.channels[master].inserts.clear();
+        (q.mixer.channels[own].mute, q.mixer.channels[own].sends) = (true, vec![send(SendTap::PreFader, true)]);
+        q.mixer.channels[bus].inserts = inserts;
+        q.channels[1].mixer_id = bus_id;
+        let mut lane = q.patterns[0].lanes[0].clone();
+        lane.channel_id = q.channels[1].id;
+        lane.notes[0].id = NoteId::new();
+        q.patterns[0].lanes.push(lane);
+    };
+    let key = ["Plays", "Idle", "OnPlays"];
+    assert_eq!(after(&|q| keyed(q, vec![]), false), ["Idle"], "nothing listens");
+    assert_eq!(after(&|q| keyed(q, vec![ducker(false)]), false), ["Idle"], "its switch is off");
+    assert_eq!(after(&|q| keyed(q, vec![ducker(true)]), false), key);
+    assert_eq!(after(&|q| keyed(q, vec![ducker(false), effect(gate::TYPE_ID, rawdawg_types::ParamId(gate::P_SIDECHAIN), true)]), false), key);
+    assert_eq!(after(&|q| keyed(q, vec![Instance { bypass: true, ..ducker(true) }]), false), ["Idle"]);
+    assert_eq!(after(&|q| keyed(q, vec![foreign("OnBus")]), false), ["Idle", "OnBus"], "a plugin that is not there listens to nothing");
+    // nothing plays on the bus: there is nothing to duck, and nothing plays into what is on it
+    let alone = |q: &mut Project| (keyed(q, vec![ducker(true), foreign("OnBus")]), q.patterns[0].lanes.truncate(1)).1;
+    assert_eq!(after(&alone, false), [""; 0]);
+    // what is ducked is not heard
+    assert_eq!(after(&|q| (keyed(q, vec![ducker(true)]), q.mixer.channels[bus].mute = true).1, false), [""; 0]);
+    // the master, where the bus plays, is keyed as well as any
+    let on_master = |q: &mut Project, inserts: Vec<Instance>| {
+        keyed(q, vec![]);
+        q.mixer.channels[own].sends[0].target_id = q.mixer.master_id;
+        q.mixer.channels[master].inserts = inserts;
+    };
+    assert_eq!(after(&|q| on_master(q, vec![]), false), ["Idle"]);
+    assert_eq!(after(&|q| on_master(q, vec![ducker(true)]), false), key);
+    // a soloed strip is heard with what keys it
+    let solo = |q: &mut Project, on: bool| {
+        keyed(q, vec![ducker(on)]);
+        (q.mixer.channels[bus].solo, q.mixer.channels[own].mute) = (true, false);
+    };
+    assert_eq!(after(&|q| solo(q, true), false), key);
+    assert_eq!(after(&|q| solo(q, false), false), ["Idle"]);
+    // stems: each strip is written by itself, so what is on it is missing from its own
+    assert_eq!(after(&|q| (keyed(q, vec![]), q.mixer.channels[own].mute = false).1, true), key);
+    // the switch is automated: on from beat 2 (tick 960) to beat 4 (2880), the notes start at beat 3 (1920)
+    let automated = |range: OfflineOptions, points: &[(i64, f32)], on: bool| {
+        use rawdawg_project::{AutomationCurve, AutomationMode, AutomationPoint, AutomationTarget, Interpolation};
+        let mut q = p.clone();
+        keyed(&mut q, vec![ducker(on)]);
+        q.automation.push(AutomationCurve {
+            id: rawdawg_types::CurveId::new(),
+            name: "listens".into(),
+            target: AutomationTarget { instance_id: q.mixer.channels[bus].inserts[0].id, param_id: switch.0 },
+            points: points.iter().map(|&(t, value)| AutomationPoint { id: rawdawg_types::PointId::new(), tick: Tick(t), value, interpolation: Interpolation::Step }).collect(),
+            mode: AutomationMode::Read,
+            disabled: false,
+            pattern_id: Some(q.patterns[0].id),
+        });
+        names(&q, &range, false)
+    };
+    let on_then_off = [(0, 0.0), (960, 1.0), (2880, 0.0)];
+    assert_eq!(automated(range(0, 3840), &on_then_off, false), key);
+    assert_eq!(automated(range(1920, 3840), &on_then_off, false), key, "on since before the range");
+    assert_eq!(automated(range(1920, 3840), &[(0, 1.0), (960, 0.0)], true), ["Idle"], "off since before the range");
+    assert_eq!(automated(range(0, 2400), &[(0, 0.0), (2880, 1.0)], false), ["Idle"], "on after it");
+    assert_eq!(automated(range(0, 3840), &[(0, 0.0)], true), ["Idle"], "always off");
+}
+
+/// Issue #106: a cancelled or failed export had already deleted the stems of the one before.
+#[test]
+fn an_export_whose_files_would_be_one_is_refused_before_it_starts() {
+    use rawdawg_audio_engine::offline::{ExportFormat, export_stems, export_with_stems};
+    let root = std::env::temp_dir().join(format!("rawdawg-export-one-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let p = project_with_notes(&[(0, 960, 69)]);
+    let opts = OfflineOptions { tail_seconds: 0.1, ..Default::default() };
+    let format = ExportFormat::Wav(WavFormat::Pcm16);
+    // what the stems are called
+    let first = root.join("first");
+    let (stems, _) = export_stems(&p, &opts, format, &first, &mut |_| true).unwrap();
+    let name = stems[0].path.file_name().unwrap().to_str().unwrap().to_owned();
+    let left = |dir: &std::path::Path| std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>());
+    let refused = |mix: &std::path::Path, dir: &std::path::Path| {
+        let e = export_with_stems(&p, &opts, format, mix, dir, &[], &mut |s| panic!("{s:?}: started")).unwrap_err().to_string();
+        assert!(e.contains("two files of this export"), "{e}");
+    };
+    // the mix is a stem of a folder that is not there: nothing is made
+    let dir = root.join("new");
+    refused(&dir.join(&name), &dir);
+    refused(&dir.join(name.to_uppercase()), &dir);
+    assert!(!dir.exists());
+    // spelled another way, which shows once the folder is made: it goes again
+    let spelled = root.join("first").join("..").join("new").join(&name);
+    let e = export_with_stems(&p, &opts, format, &spelled, &dir, &[], &mut |_| true).unwrap_err().to_string();
+    assert!(e.contains("two files of this export") && !dir.exists(), "{e}");
+    // of one that is there
+    std::fs::create_dir(&dir).unwrap();
+    refused(&spelled, &dir);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&dir, root.join("link")).unwrap();
+        refused(&root.join("link").join(&name), &dir);
+        // or a link to a stem, which an export would write through
+        let (stem, link) = (dir.join(&name), root.join("mix.wav"));
+        std::fs::write(&stem, b"earlier").unwrap();
+        std::os::unix::fs::symlink(&stem, &link).unwrap();
+        refused(&link, &dir);
+        assert_eq!((left(&dir).unwrap(), std::fs::read(&stem).unwrap()), (vec![name.clone()], b"earlier".to_vec()));
+        std::fs::remove_file(&stem).unwrap();
+    }
+    assert!(left(&dir).unwrap().is_empty());
+    // another name in the stems' folder is fine
+    export_with_stems(&p, &opts, format, &dir.join("mix.wav"), &dir, &[], &mut |_| true).unwrap();
+    assert_eq!(left(&dir).unwrap().len(), stems.len() + 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_export_leaves_files_it_did_not_make_alone() {
+    use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, RenderError, export_project};
+    let root = std::env::temp_dir().join(format!("rawdawg-export-siblings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let p = project_with_notes(&[(0, 960, 69)]);
+    let opts = OfflineOptions { tail_seconds: 0.1, ..Default::default() };
+    let mix = root.join("mix.wav");
+    std::fs::write(&mix, b"earlier").unwrap();
+    // someone else's, with the names an export would take first (left by an export that was killed,
+    // of a process that had this one's number), and a folder
+    let pid = std::process::id();
+    let mut others: Vec<_> = ["part", "old"].iter().flat_map(|e| [format!("rawdawg-{pid}.{e}"), format!("rawdawg-{pid}-0.{e}")]).map(|n| root.join(n)).collect();
+    others.sort();
+    for o in &others {
+        std::fs::write(o, b"mine").unwrap();
+    }
+    let folders = [root.join(format!("rawdawg-{pid}-1.part")), root.join(format!("rawdawg-{pid}-1.old"))];
+    folders.iter().for_each(|f| std::fs::create_dir(f).unwrap());
+    let alone = || {
+        assert!(others.iter().all(|o| std::fs::read(o).is_ok_and(|b| b == b"mine")), "{others:?}");
+        assert!(folders.iter().all(|f| f.is_dir()));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1 + others.len() + folders.len(), "nothing else is left");
+    };
+    for at in [ExportStep::Writing(0, 1), ExportStep::Publishing] {
+        assert!(matches!(export_project(&p, &opts, ExportFormat::Flac16, &mix, &mut |s| s != at), Err(RenderError::Cancelled)), "{at:?}");
+        alone();
+        assert_eq!(std::fs::read(&mix).unwrap(), b"earlier");
+    }
+    export_project(&p, &opts, ExportFormat::Flac16, &mix, &mut |_| true).unwrap();
+    alone();
+    assert!(std::fs::read(&mix).unwrap().starts_with(b"fLaC"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_export_can_have_the_longest_name_a_file_can_have() {
+    use rawdawg_audio_engine::offline::{ExportFormat, RenderError, export_project, export_with_stems};
+    // review of 2026-12-28: the temporary names were made longer than the export's own
+    let root = std::env::temp_dir().join(format!("rawdawg-export-long-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let p = project_with_notes(&[(0, 960, 69)]);
+    let opts = OfflineOptions { tail_seconds: 0.1, ..Default::default() };
+    let mix = root.join(format!("{}.wav", "m".repeat(251)));
+    // (every file here is as long: 255 is the most a name can have on the usual file systems)
+    std::fs::write(&mix, b"earlier").unwrap();
+    let dir = root.join("stems");
+    let (files, _) = export_with_stems(&p, &opts, ExportFormat::Flac16, &root.join("short.flac"), &dir, &[], &mut |_| true).unwrap();
+    std::fs::remove_file(root.join("short.flac")).unwrap();
+    let superseded = dir.join(format!("07-{}.wav", "s".repeat(248)));
+    std::fs::write(&superseded, b"earlier").unwrap();
+    let old = [superseded.clone()];
+    // set aside, and given back when the last stem finds a folder in its place
+    let taken = &files.last().unwrap().path;
+    std::fs::remove_file(taken).unwrap();
+    std::fs::create_dir(taken).unwrap();
+    let refused = export_with_stems(&p, &opts, ExportFormat::Flac16, &mix, &dir, &old, &mut |_| true);
+    assert!(matches!(&refused, Err(RenderError::WriteOther { reason, .. }) if reason.contains("a folder has that name")), "{:?}", refused.err());
+    assert!([&mix, &superseded].iter().all(|f| std::fs::read(f).unwrap() == b"earlier"));
+    std::fs::remove_dir(taken).unwrap();
+    // replaced, alone and with stems
+    export_project(&p, &opts, ExportFormat::Flac16, &mix, &mut |_| true).unwrap();
+    assert!(std::fs::read(&mix).unwrap().starts_with(b"fLaC"));
+    export_with_stems(&p, &opts, ExportFormat::Wav(WavFormat::Pcm16), &mix, &dir, &old, &mut |_| true).unwrap();
+    assert!(std::fs::read(&mix).unwrap().starts_with(b"RIFF"));
+    assert!(!superseded.exists());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2, "nothing else is left");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn two_exports_to_the_same_files_leave_the_whole_of_one_of_them() {
+    use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, RenderError, export_with_stems};
+    use std::sync::mpsc::channel;
+    // review of 2026-12-31 (6569786974): A put its mix there, B its mix and every stem, then A its
+    // stems, and both had succeeded
+    let root = std::env::temp_dir().join(format!("rawdawg-export-two-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("stems");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = project_with_notes(&[(0, 960, 69)]);
+    let mix = root.join("mix.wav");
+    // told apart by how long they are
+    let export = |frames_of: f64, on_step: &mut dyn FnMut(ExportStep) -> bool| {
+        let opts = OfflineOptions { tail_seconds: frames_of, ..Default::default() };
+        export_with_stems(&p, &opts, ExportFormat::Wav(WavFormat::Pcm16), &mix, &dir, &[], on_step)
+    };
+    let (files, _) = export(0.1, &mut |_| true).unwrap();
+    let files: Vec<_> = std::iter::once(mix.clone()).chain(files.into_iter().map(|f| f.path)).collect();
+    let sizes = || files.iter().map(|f| std::fs::metadata(f).unwrap().len()).collect::<std::collections::BTreeSet<_>>();
+    let earlier = sizes();
+    assert_eq!(earlier.len(), 1, "a mix and its stems are as long");
+    let written = files.len() - 1;
+    // the first has its files written and is about to put them there (`go_on`: or gives up); the
+    // second, started then, gets as far as that too, and does not go on while the first is at it
+    for (go_on, first_took_its_turn) in [(true, true), (false, false)] {
+        let before = sizes();
+        let ((at_it, wait_for_it), (let_go, held), (waits, wait_for_second)) = (channel(), channel::<()>(), channel());
+        std::thread::scope(|s| {
+            let export = &export;
+            let first = s.spawn(move || {
+                export(0.2, &mut |step| {
+                    if step == ExportStep::Publishing {
+                        at_it.send(()).unwrap();
+                        // (not for ever: a test that fails has to end)
+                        let _ = held.recv_timeout(std::time::Duration::from_secs(20));
+                        return go_on;
+                    }
+                    true
+                })
+            });
+            wait_for_it.recv().unwrap();
+            let second = s.spawn(move || {
+                let mut published = false;
+                export(0.3, &mut |step| {
+                    published |= step == ExportStep::Publishing;
+                    if matches!(step, ExportStep::Writing(n, of) if n == of) || published {
+                        let _ = waits.send(published);
+                    }
+                    true
+                })
+            });
+            for _ in 0..5 {
+                assert!(!wait_for_second.recv().unwrap(), "it waits");
+            }
+            assert_eq!(sizes(), before, "nothing is replaced meanwhile");
+            // another folder has nothing to do with it; and one that waits can be cancelled
+            let elsewhere = root.join("elsewhere");
+            let opts = OfflineOptions { tail_seconds: 0.1, ..Default::default() };
+            export_with_stems(&p, &opts, ExportFormat::Wav(WavFormat::Pcm16), &elsewhere.join("mix.wav"), &elsewhere, &[], &mut |_| true).unwrap();
+            // (this one has only the stems' folder in common with them)
+            let waits = &mut |step| !matches!(step, ExportStep::Writing(n, of) if n == of);
+            let cancelled = export_with_stems(&p, &opts, ExportFormat::Wav(WavFormat::Pcm16), &elsewhere.join("second.wav"), &dir, &[], waits);
+            assert!(matches!(cancelled, Err(RenderError::Cancelled)));
+            let_go.send(()).unwrap();
+            assert_eq!(first.join().unwrap().is_ok(), first_took_its_turn);
+            let (_, stats) = second.join().unwrap().unwrap();
+            // the second is the last: all of it is there
+            assert_eq!(sizes().into_iter().collect::<Vec<_>>(), [44 + 4 * stats.frames as u64]);
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), written, "nothing else is left");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_file_with_the_name_of_the_folders_lock_outlives_every_export() {
+    use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, RenderError, export_with_stems};
+    // review of 2026-12-31 (6571584095): on Windows an export took such a file for its lock, and
+    // deleted it, also when it was cancelled
+    let root = std::env::temp_dir().join(format!("rawdawg-export-lock-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("stems");
+    std::fs::create_dir_all(&dir).unwrap();
+    let theirs = [root.join("rawdawg-export.lock"), dir.join("rawdawg-export.lock")];
+    theirs.iter().for_each(|f| std::fs::write(f, b"theirs").unwrap());
+    let p = project_with_notes(&[(0, 960, 69)]);
+    let opts = OfflineOptions { tail_seconds: 0.1, ..Default::default() };
+    let export = |on_step: &mut dyn FnMut(ExportStep) -> bool| export_with_stems(&p, &opts, ExportFormat::Wav(WavFormat::Pcm16), &root.join("mix.wav"), &dir, &[], on_step);
+    let intact = || theirs.iter().all(|f| std::fs::read(f).is_ok_and(|b| b == b"theirs"));
+    for go_on in [false, true] {
+        let mut waited = false;
+        let done = export(&mut |step| {
+            if step != ExportStep::Publishing {
+                return true;
+            }
+            // another one meanwhile waits, and is cancelled
+            let other = export(&mut |step| {
+                assert_ne!(step, ExportStep::Publishing, "both at it");
+                waited |= matches!(step, ExportStep::Writing(n, of) if n == of);
+                !waited
+            });
+            assert!(matches!(other, Err(RenderError::Cancelled)));
+            go_on
+        });
+        assert!(waited && done.is_ok() == go_on);
+        assert!(intact(), "went on: {go_on}");
+        assert_eq!(root.join("mix.wav").exists(), go_on);
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_export_names_the_earlier_stems_it_could_not_remove() {
+    use rawdawg_audio_engine::offline::{ExportFormat, export_with_stems};
+    // review of 2026-12-28 (6526474417): it reported success, with a stem of a deleted strip beside
+    // the new ones, and said nothing
+    let root = std::env::temp_dir().join(format!("rawdawg-export-stuck-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (dir, held) = (root.join("stems"), root.join("held"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&held).unwrap();
+    let p = project_with_notes(&[(0, 960, 69)]);
+    let opts = OfflineOptions { tail_seconds: 0.1, ..Default::default() };
+    let (mix, goes) = (root.join("mix.wav"), dir.join("08-gone.wav"));
+    // one that cannot be renamed: another program has it open (Windows), its folder is locked (Linux)
+    let stays = if cfg!(windows) { dir.join("07-open.wav") } else { held.join("07-open.wav") };
+    std::fs::write(&stays, b"earlier").unwrap();
+    std::fs::write(&goes, b"earlier").unwrap();
+    #[cfg(windows)]
+    let open = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // (FILE_SHARE_READ | FILE_SHARE_WRITE, not DELETE)
+        std::fs::OpenOptions::new().read(true).share_mode(3).open(&stays).unwrap()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::os::unix::fs::symlink(dir.join("01-Master.wav"), held.join("01-again.wav")).unwrap();
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(held.join("probe"), b"").is_ok() {
+            eprintln!("skipped: this user (root) may write anywhere");
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
+    }
+    let export = |old: &[std::path::PathBuf]| export_with_stems(&p, &opts, ExportFormat::Wav(WavFormat::Pcm16), &mix, &dir, old, &mut |_| true).unwrap();
+    // one that stays, but is a new stem now (here a link to it), is not left over
+    let (files, stats) = export(&[]);
+    assert!(stats.still_there.is_empty());
+    let mut old = vec![goes.clone(), stays.clone()];
+    if cfg!(unix) {
+        old.push(held.join("01-again.wav"));
+        assert_eq!(old[2].canonicalize().unwrap(), files[0].path.canonicalize().unwrap());
+    }
+    let (files, stats) = export(&old);
+    assert_eq!(stats.still_there, std::slice::from_ref(&stays));
+    assert!(stats.warnings().is_empty(), "the new files are complete");
+    assert!(!goes.exists() && std::fs::read(&stays).unwrap() == b"earlier");
+    let extra = usize::from(cfg!(windows));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files.len() + extra, "nothing else is left");
+    #[cfg(windows)]
+    drop(open);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // let go: the next export removes it, and has nothing to say
+    let old: Vec<_> = files.iter().map(|f| f.path.clone()).chain([stays.clone()]).collect();
+    let (files, stats) = export(&old);
+    assert!(stats.still_there.is_empty(), "{:?}", stats.still_there);
+    assert!(!stays.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files.len());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_export_that_does_not_finish_leaves_the_earlier_files_as_they_were() {
+    use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, RenderError, export_project, export_with_stems};
+    let root = std::env::temp_dir().join(format!("rawdawg-stems-kept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let p = project_with_notes(&[(0, 960, 69)]);
+    let opts = OfflineOptions { tail_seconds: 0.1, ..Default::default() };
+    let format = ExportFormat::Wav(WavFormat::Pcm16);
+    let (mix, dir) = (root.join("mix.wav"), root.join("mix-stems"));
+    let listing = || {
+        let mut all: Vec<_> = [&root, &dir]
+            .iter()
+            .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+            .filter(|e| e.path().is_file())
+            .map(|e| (e.path(), std::fs::read(e.path()).unwrap()))
+            .collect();
+        all.sort();
+        all
+    };
+    // a first export that fails leaves nothing: not even the folder
+    assert!(export_with_stems(&p, &opts, format, &root.join("gone").join("mix.wav"), &dir, &[], &mut |_| true).is_err());
+    assert!(listing().is_empty() && !dir.exists());
+    let (files, _) = export_with_stems(&p, &opts, format, &mix, &dir, &[], &mut |_| true).unwrap();
+    std::fs::write(dir.join("07-Gone.wav"), b"an earlier stem").unwrap();
+    std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
+    let old: Vec<_> = files.iter().map(|f| f.path.clone()).chain([dir.join("07-Gone.wav")]).collect();
+    let before = listing();
+    assert_eq!(before.len(), 1 + files.len() + 2);
+    // another sound, so that a file written by mistake shows
+    let p = project_with_notes(&[(0, 960, 50)]);
+    // cancelled while it renders, between the files it writes, and when all are written
+    let last = files.len();
+    for at in [ExportStep::Rendering(5 * 256, 0), ExportStep::Writing(0, 0), ExportStep::Writing(last, 0), ExportStep::Publishing] {
+        let go_on = |step: ExportStep| match (step, at) {
+            // (the first report from there on: which frames are reported is the renderer's business)
+            (ExportStep::Rendering(a, _), ExportStep::Rendering(b, _)) => a < b,
+            (ExportStep::Writing(a, _), ExportStep::Writing(b, _)) => a != b,
+            _ => step != at,
+        };
+        let cancelled = export_with_stems(&p, &opts, format, &mix, &dir, &old, &mut |s| go_on(s));
+        assert!(matches!(cancelled, Err(RenderError::Cancelled)), "{at:?}");
+        assert!(listing() == before, "cancelled at {at:?}");
+        if at != ExportStep::Writing(last, 0) {
+            assert!(matches!(export_project(&p, &opts, format, &mix, &mut |s| go_on(s)), Err(RenderError::Cancelled)), "{at:?}");
+            assert!(listing() == before, "the mix alone, cancelled at {at:?}");
+        }
+    }
+    // the last stem cannot be written (its name is longer than a file's may be)
+    let mut unnamable = p.clone();
+    unnamable.mixer.channels.last_mut().unwrap().name = "x".repeat(300);
+    assert!(export_with_stems(&unnamable, &opts, format, &mix, &dir, &old, &mut |_| true).is_err());
+    assert!(listing() == before, "failed");
+    // all are written, but the last cannot get its name: the user has a folder there. The mix and
+    // the other stems were replaced by then, and come back
+    let taken = files.last().unwrap().path.clone();
+    let stem = std::fs::read(&taken).unwrap();
+    std::fs::remove_file(&taken).unwrap();
+    std::fs::create_dir(&taken).unwrap();
+    std::fs::write(taken.join("mine.txt"), b"mine").unwrap();
+    // (and one that had no earlier file is not left behind)
+    std::fs::remove_file(&files[0].path).unwrap();
+    let without = listing();
+    let failed = export_with_stems(&p, &opts, format, &mix, &dir, &old, &mut |_| true).unwrap_err();
+    assert!(failed.to_string().contains("a folder has that name"), "{failed}");
+    assert!(listing() == without && taken.join("mine.txt").is_file(), "failed while the files were taking their places");
+    std::fs::remove_dir_all(&taken).unwrap();
+    std::fs::write(&taken, stem).unwrap();
+    // one that finishes replaces them all, and nothing else
+    let (new, _) = export_with_stems(&p, &opts, format, &mix, &dir, &old, &mut |_| true).unwrap();
+    let after = listing();
+    let names: Vec<_> = after.iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string()).collect();
+    assert_eq!(after.len(), 1 + new.len() + 1, "{names:?}");
+    assert!(names.contains(&"notes.txt".to_string()) && !names.contains(&"07-Gone.wav".to_string()), "{names:?}");
+    assert_ne!(after.iter().find(|(p, _)| *p == mix), before.iter().find(|(p, _)| *p == mix), "the new mix");
+    #[cfg(unix)]
+    {
+        // a link stays one, and the file it names is what is replaced, or comes back
+        let (elsewhere, link) = (root.join("elsewhere.wav"), root.join("link.wav"));
+        std::fs::write(&elsewhere, b"earlier").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        std::fs::remove_file(&taken).unwrap();
+        std::fs::create_dir(&taken).unwrap();
+        assert!(export_with_stems(&p, &opts, format, &link, &dir, &[], &mut |_| true).is_err());
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"earlier");
+        export_project(&p, &opts, format, &link, &mut |_| true).unwrap();
+        assert!(link.is_symlink() && std::fs::read(&elsewhere).unwrap().starts_with(b"RIFF"));
+        // so does a link whose file is gone
+        std::fs::remove_file(&elsewhere).unwrap();
+        assert!(export_with_stems(&p, &opts, format, &link, &dir, &[], &mut |_| true).is_err());
+        assert!(link.is_symlink() && !elsewhere.exists());
+        assert!(std::fs::read_dir(&root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".old")));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stem_that_is_a_link_is_written_through_and_stays_when_it_is_exported_again() {
+    use rawdawg_audio_engine::offline::{ExportFormat, export_with_stems};
+    use std::os::unix::fs::symlink;
+    // review of 2026-12-31 (6574466776): the app names every stem that is there as one of the earlier
+    // export; a link among them was set aside, written through all the same, and deleted
+    let root = std::env::temp_dir().join(format!("rawdawg-export-linked-stems-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (dir, disk, mix) = (root.join("mix-stems"), root.join("disk"), root.join("mix.wav"));
+    [&dir, &disk].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
+    let mut p = project_with_notes(&[(0, 960, 69)]);
+    while p.mixer.channels.len() < 5 {
+        let mut more = p.mixer.channels.last().unwrap().clone();
+        (more.id, more.name) = (rawdawg_types::MixerChannelId::new(), format!("More {}", p.mixer.channels.len()));
+        p.mixer.channels.push(more);
+    }
+    let opts = OfflineOptions { tail_seconds: 0.1, ..Default::default() };
+    let format = ExportFormat::Wav(WavFormat::Pcm16);
+    let (files, _) = export_with_stems(&p, &opts, format, &mix, &dir, &[], &mut |_| true).unwrap();
+    // one leads to another disk by another stem that is a link too, one there by a link in that folder,
+    // and one to a stem that is left over
+    let relink = |stem: &std::path::Path, to: &std::path::Path| {
+        std::fs::remove_file(stem).unwrap();
+        symlink(to, stem).unwrap();
+    };
+    for f in ["one.wav", "two.wav", "theirs.wav"] {
+        std::fs::write(disk.join(f), b"earlier").unwrap();
+    }
+    symlink(disk.join("one.wav"), dir.join("66-Way.wav")).unwrap();
+    relink(&files[0].path, "66-Way.wav".as_ref());
+    symlink("two.wav", disk.join("to two.wav")).unwrap();
+    relink(&files[1].path, "../disk/to two.wav".as_ref());
+    std::fs::write(dir.join("77-Gone.wav"), b"earlier").unwrap();
+    relink(&files[2].path, "77-Gone.wav".as_ref());
+    // and one into a folder, by links to it that are called like stems (review 6577347888: they went,
+    // and the stem led to no file). So is a link to a folder that no stem leads through
+    std::fs::create_dir(disk.join("storage")).unwrap();
+    std::fs::write(disk.join("storage/kick.wav"), b"earlier").unwrap();
+    symlink("56-Storage.wav", dir.join("55-Storage.wav")).unwrap();
+    symlink(disk.join("storage"), dir.join("56-Storage.wav")).unwrap();
+    symlink(disk.join("storage"), dir.join("57-Storage.wav")).unwrap();
+    relink(&files[3].path, "55-Storage.wav/kick.wav".as_ref());
+    // a stem that is left over goes; of one that is a link, the link
+    std::fs::write(dir.join("88-Gone.wav"), b"earlier").unwrap();
+    symlink(disk.join("theirs.wav"), dir.join("99-Gone.wav")).unwrap();
+    symlink("nowhere.wav", dir.join("98-Gone.wav")).unwrap();
+    let listing = || {
+        let all = [root.clone(), dir.clone(), disk.clone(), disk.join("storage")].into_iter().flat_map(|d| std::fs::read_dir(d).unwrap()).map(|e| e.unwrap().path());
+        all.filter(|p| !p.is_dir()).map(|p| (p.clone(), std::fs::read_link(&p).ok(), std::fs::read(&p).ok())).collect::<std::collections::BTreeSet<_>>()
+    };
+    let old: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    // one that fails at the last stem gives everything back
+    let last = files.last().unwrap().path.clone();
+    let was = std::fs::read(&last).unwrap();
+    std::fs::remove_file(&last).unwrap();
+    std::fs::create_dir(&last).unwrap();
+    let before = listing();
+    assert!(export_with_stems(&p, &opts, format, &mix, &dir, &old, &mut |_| true).is_err());
+    assert!(listing() == before, "{:?}", listing().iter().map(|(p, ..)| p).collect::<Vec<_>>());
+    std::fs::remove_dir(&last).unwrap();
+    std::fs::write(&last, was).unwrap();
+    // one that goes through, twice
+    let by_a_link: Vec<_> = old.iter().map(|stem| root.join("stems by a link").join(stem.file_name().unwrap())).collect();
+    symlink(&dir, root.join("stems by a link")).unwrap();
+    for old in [&old, &by_a_link] {
+        let (_, stats) = export_with_stems(&p, &opts, format, &mix, &dir, old, &mut |_| true).unwrap();
+        assert!(stats.still_there.is_empty());
+        for f in &files {
+            assert!(std::fs::read(&f.path).unwrap().starts_with(b"RIFF"), "{}", f.path.display());
+        }
+        assert!(files[..4].iter().all(|f| f.path.is_symlink()) && !last.is_symlink(), "the links stay");
+        assert!(["one.wav", "two.wav", "storage/kick.wav"].iter().all(|f| std::fs::read(disk.join(f)).unwrap().starts_with(b"RIFF")));
+        assert_eq!(std::fs::read(disk.join("theirs.wav")).unwrap(), b"earlier");
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        names.sort();
+        let stay = ["55-Storage.wav", "56-Storage.wav", "57-Storage.wav", "66-Way.wav", "77-Gone.wav"];
+        assert_eq!(names, files.iter().map(|f| f.path.clone()).chain(stay.map(|f| dir.join(f))).collect::<Vec<_>>());
+    }
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
