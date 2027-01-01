@@ -57,16 +57,32 @@ fn mutators_are_deterministic() {
 }
 
 #[test]
-fn deep_expression_nesting_compiles_or_is_rejected_on_a_small_stack() {
-    // recursion depth is bounded by the 4 KiB source limit and the instruction limit; a stack
-    // overflow would abort the process, so check the deepest inputs on a 2 MB thread
+fn deep_expression_nesting_is_refused_on_a_small_stack() {
+    // issue #136: the parser recurses, and a stack overflow aborts the process. Windows gives the
+    // main thread, which loads projects and presets, 1 MB; half of it is enough here for the deepest
+    // inputs that fit the 4 KiB source limit, alone and in a patch
+    use rawdawg_synthesizer::expr::{ExprError, compile};
+    use rawdawg_synthesizer::graph::{NodeKind, Scope, SubGraph};
+    use rawdawg_synthesizer::patch::Patch;
     let cases = [
         format!("{}x{}", "(".repeat(2040), ")".repeat(2040)),
-        format!("{}x", "-".repeat(4000)),
+        "(".repeat(4096),
+        format!("{}x", "-".repeat(4090)),
+        format!("{}x", "+".repeat(4090)),
+        format!("{}x", "-(".repeat(2040)),
         format!("{}x{}", "abs(".repeat(815), ")".repeat(815)),
         format!("{}x{}", "min(x,".repeat(580), ")".repeat(580)),
     ];
-    let h = std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(move || cases.iter().map(|c| rawdawg_synthesizer::expr::compile(c).is_ok()).collect::<Vec<_>>()).unwrap();
-    let results = h.join().expect("no stack overflow or panic");
-    assert_eq!(results.len(), 4);
+    let on_a_small_stack = move || {
+        for case in cases {
+            assert_eq!(compile(&case), Err(ExprError::TooNested), "{:.20}…", case);
+            let mut patch = Patch::default();
+            patch.graph.voice = SubGraph::passthrough(Scope::Voice);
+            let node = patch.graph.voice.add_node(NodeKind::Math, 0.0, 0.0);
+            patch.graph.voice.node_mut(node).unwrap().expr = case;
+            let refused = Patch::from_json(&patch.to_json()).unwrap_err();
+            assert!(refused.contains("nested too deeply"), "{refused}");
+        }
+    };
+    std::thread::Builder::new().stack_size(512 * 1024).spawn(on_a_small_stack).unwrap().join().expect("refused");
 }
