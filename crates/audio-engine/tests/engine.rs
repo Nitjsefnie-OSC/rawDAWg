@@ -5162,6 +5162,156 @@ fn a_loop_wrap_inside_a_block_restores_the_controllers_at_the_wrap() {
 }
 
 #[test]
+fn playback_past_the_loops_end_goes_on_at_the_loops_start_at_once() {
+    use EngineCommand::{Play, PlayWithCountIn, PlayWithCountInBars, SeekTick, SetLoopEnabled, SetMode, SetRecording};
+    use rawdawg_audio_engine::{Recorded, engine::Playhead};
+    use rawdawg_project::{Clip, ClipContent, ControllerEvent, ControllerKind, LoopRange, MeterPoint, TempoPoint, Track};
+    use rawdawg_types::units::UsPerQuarter;
+    // issue #156: Play with the playhead after the loop range played one buffer there first.
+    // Three bars with a sound of their own, the third with the pedal down, a bend and its own
+    // meter and tempo; the song loops bar 2. However the playhead comes to be past the loop,
+    // it must sound as if it was moved to the loop's start
+    let mut song = project_with_notes(&[(0, 1920, 45), (3840, 480, 57), (5760, 1920, 52), (7680, 960, 81), (8640, 2880, 76)]);
+    song.patterns[0].length_ticks = Tick(3840 * 3);
+    let ctl = |tick, kind| ControllerEvent { id: rawdawg_types::ControllerEventId::new(), tick: Tick(tick), channel: 0, kind };
+    song.patterns[0].lanes[0].controllers = vec![ctl(7680, ControllerKind::Cc { cc: 64, value: 1.0 }), ctl(7700, ControllerKind::PitchBend { value: 0.5 })];
+    let track = rawdawg_types::TrackId::new();
+    song.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    song.clips.push(Clip {
+        split_from: None,
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(3840 * 3),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: song.patterns[0].id, source_offset_ticks: Tick(0), looped: false },
+    });
+    song.tempo.push(TempoPoint { tick: Tick(7680), us_per_quarter: UsPerQuarter(400_000) });
+    song.meter.push(MeterPoint { tick: Tick(7680), numerator: 3, denominator: 4 });
+    let bar = |n: i64| Some(LoopRange { start_tick: Tick(3840 * (n - 1)), end_tick: Tick(3840 * n), enabled: true });
+    song.r#loop = bar(2);
+    let (mut looping_bar_3, mut no_range, mut short) = (song.clone(), song.clone(), song.clone());
+    looping_bar_3.r#loop = bar(3);
+    no_range.r#loop = None;
+    short.patterns[0].length_ticks = Tick(3840);
+    short.patterns[0].lanes[0].notes.truncate(1);
+    short.patterns[0].lanes[0].controllers.clear();
+    rawdawg_project::validate(&song).unwrap();
+
+    enum Step<'a> {
+        Do(EngineCommand),
+        Edit(&'a Project),
+    }
+    use Step::{Do, Edit};
+    const EARLY: usize = 24_000; // (frames played before the second part of a script)
+    // what is heard and where the playhead is after each block, with what was recorded
+    let play = |first: &Project, block: usize, start: &[Step], then: &[Step]| {
+        let limits = EngineLimits::DEFAULT;
+        let out = compile(first, 1, block, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
+        let live = out.fingerprints;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), block, &limits);
+        engine.install_plan(out.plan);
+        let (mut l, mut r) = (vec![0.0f32; block], vec![0.0f32; block]);
+        let (mut heard, mut at, mut recorded) = (Vec::new(), Vec::<Playhead>::new(), Vec::new());
+        for b in 0..240_000 / block {
+            let steps = if b == 0 {
+                start
+            } else if b == EARLY / block {
+                then
+            } else {
+                &[]
+            };
+            for s in steps {
+                match s {
+                    Do(c) => assert!(handle.send(c.clone()).is_ok()),
+                    Edit(p) => {
+                        let plan = compile(p, 2, block, &limits, &live, &rawdawg_audio_engine::NoAssets).unwrap().plan;
+                        assert!(handle.publish_plan(plan).is_ok());
+                    }
+                }
+            }
+            let ((), allocations) = measure_rt(|| engine.render_block(&mut l, &mut r));
+            assert_eq!(allocations, 0);
+            heard.extend_from_slice(&l);
+            at.push(handle.status.playhead());
+            recorded.extend(std::iter::from_fn(|| handle.poll_record()).filter_map(|r| if let Recorded::Start { frame, clock, .. } = r { Some((frame, clock)) } else { None }));
+        }
+        (heard, at, recorded)
+    };
+    let in_song = || Do(SetMode(TransportMode::Song));
+    let in_pattern = || Do(SetMode(TransportMode::Pattern));
+    let to = |t| Do(SeekTick(t));
+    // each way past the loop, and the same with the playhead moved to the loop's start by hand
+    type Script<'a> = (Vec<Step<'a>>, Vec<Step<'a>>);
+    let cases: Vec<(&str, &Project, Script, Script)> = vec![
+        ("Play in bar 3", &song, (vec![in_song(), to(9000), Do(Play)], vec![]), (vec![in_song(), to(3840), Do(Play)], vec![])),
+        ("Play right at the loop's end", &song, (vec![in_song(), to(7680), Do(Play)], vec![]), (vec![in_song(), to(3840), Do(Play)], vec![])),
+        ("a seek while it plays", &song, (vec![in_song(), to(3840), Do(Play)], vec![to(9000)]), (vec![in_song(), to(3840), Do(Play)], vec![to(3840)])),
+        (
+            "the loop turned on behind the playhead",
+            &song,
+            (vec![in_song(), Do(SetLoopEnabled(false)), to(7680), Do(Play)], vec![Do(SetLoopEnabled(true))]),
+            (vec![in_song(), Do(SetLoopEnabled(false)), to(7680), Do(Play)], vec![Do(SetLoopEnabled(true)), to(3840)]),
+        ),
+        (
+            "the loop range moved behind the playhead",
+            &looping_bar_3,
+            (vec![in_song(), to(7680), Do(Play)], vec![Edit(&song)]),
+            (vec![in_song(), to(7680), Do(Play)], vec![Edit(&song), to(3840)]),
+        ),
+        ("the pattern made shorter", &song, (vec![in_pattern(), to(7680), Do(Play)], vec![Edit(&short)]), (vec![in_pattern(), to(7680), Do(Play)], vec![Edit(&short), to(0)])),
+        (
+            "from the song to a shorter pattern",
+            &short,
+            (vec![in_song(), Do(SetLoopEnabled(false)), to(5000), Do(Play)], vec![in_pattern(), Do(SetLoopEnabled(true))]),
+            (vec![in_song(), Do(SetLoopEnabled(false)), to(5000), Do(Play)], vec![in_pattern(), Do(SetLoopEnabled(true)), to(0)]),
+        ),
+        (
+            "after the end of a song that loops whole",
+            &no_range,
+            (vec![in_song(), Do(SetLoopEnabled(true)), to(20_000), Do(Play)], vec![]),
+            (vec![in_song(), Do(SetLoopEnabled(true)), to(0), Do(Play)], vec![]),
+        ),
+        (
+            "a take with a bar of count-in",
+            &song,
+            (vec![in_song(), to(9000), Do(SetRecording(true)), Do(PlayWithCountInBars { bars: 1 })], vec![]),
+            (vec![in_song(), to(3840), Do(SetRecording(true)), Do(PlayWithCountInBars { bars: 1 })], vec![]),
+        ),
+        (
+            "a take with beats of count-in",
+            &song,
+            (vec![in_song(), to(9000), Do(SetRecording(true)), Do(PlayWithCountIn { beats: 2 })], vec![]),
+            (vec![in_song(), to(3840), Do(SetRecording(true)), Do(PlayWithCountIn { beats: 2 })], vec![]),
+        ),
+        ("a take without one", &song, (vec![in_song(), to(9000), Do(SetRecording(true)), Do(Play)], vec![]), (vec![in_song(), to(3840), Do(SetRecording(true)), Do(Play)], vec![])),
+    ];
+    for (what, project, past, by_hand) in &cases {
+        for block in [255, 1024] {
+            let (heard, at, recorded) = play(project, block, &past.0, &past.1);
+            let (like, like_at, like_recorded) = play(project, block, &by_hand.0, &by_hand.1);
+            assert!(peak(&like) > 0.05, "{what}: it sounds");
+            let differs = heard.iter().zip(&like).position(|(a, b)| a != b);
+            assert_eq!(differs, None, "{what}, blocks of {block}: the first frame that differs");
+            // moved there, not come round: a pass of the loop is counted only at its end
+            let passes = |at: &[Playhead]| at.iter().map(|p| (p.tick, p.loops)).collect::<Vec<_>>();
+            assert_eq!(passes(&at), passes(&like_at), "{what}");
+            let seeks = |s: &Script| s.0.iter().chain(&s.1).filter(|s| matches!(s, Do(SeekTick(_)))).count() as u16;
+            assert_eq!(at.last().unwrap().jumps, like_at.last().unwrap().jumps + 1 + seeks(past) - seeks(by_hand), "{what}");
+            assert_eq!(recorded, like_recorded, "{what}");
+            assert_eq!(recorded.len(), usize::from(what.starts_with("a take")), "{what}");
+        }
+    }
+    // with the loop off, playback goes on from where the playhead is
+    let (_, at, _) = play(&song, 256, &[in_song(), Do(SetLoopEnabled(false)), to(9000), Do(Play)], &[]);
+    assert!(at[0].tick > 9000 && at[1].tick > at[0].tick, "{:?}", &at[..2]);
+    // from before the loop it plays up to it, then round it
+    let (_, at, _) = play(&song, 256, &[in_song(), to(1920), Do(Play)], &[]);
+    assert!((1921..1940).contains(&at[0].tick), "{:?}", at[0]);
+    assert!(at.iter().all(|p| p.jumps == at[0].jumps && p.tick < 7680) && at.last().unwrap().loops == at[0].loops + 1);
+}
+
+#[test]
 fn a_controller_reset_refused_for_room_writes_its_defaults_when_restored() {
     use rawdawg_project::{ControllerEvent, ControllerKind};
     use rawdawg_types::events::EventKind;
