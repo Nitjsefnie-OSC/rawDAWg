@@ -511,7 +511,9 @@ decision 2026-12-01):
   switch or transport command it has not applied keeps project persistence refused.
 - *Tempo and mode are those of the take's start*: a Pattern take maps frames with the tempo at
   tick 0, a Song take with the tempo map when it started; tempo edits and a Pattern/Song switch
-  during a take are not followed (issue #52).
+  during a take are not followed (issue #52). Outside a take a tempo edit keeps the playhead on
+  its tick (issue #148); while one records, the playhead keeps its frame instead, which the take
+  is read by.
 - *Past 256 controllers in one schedule* (channel × MIDI channel × CC, bend or pressure), the
   rest play but are not restored at a seek or loop (counted in `Schedule::unchased_controllers`
   and logged when the plan is built).

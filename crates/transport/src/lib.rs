@@ -172,6 +172,24 @@ impl TempoMap {
         Tick(t)
     }
 
+    /// The frame on `to` that is at the same place in the music as `frame` is on this map: on the
+    /// same tick ([`Self::tick_at_frame`]), as far into it. A frame a tick starts on goes to the
+    /// frame that tick starts on, and one inside a tick never to its start: what plays at a tick
+    /// stays ahead of a playhead on its frame and behind one past it, however often the tempo
+    /// changes. Keeps the order of frames.
+    pub fn frame_on(&self, to: &TempoMap, frame: i64, rate: SampleRate) -> i64 {
+        let tick = self.tick_at_frame(frame, rate);
+        let next = Tick(tick.0 + 1);
+        let start = self.tick_to_frame(tick, rate);
+        let new_start = to.tick_to_frame(tick, rate);
+        if frame == start {
+            return new_start;
+        }
+        let len = (self.tick_to_frame(next, rate) - start).max(1);
+        let new_len = to.tick_to_frame(next, rate) - new_start;
+        new_start + ((frame - start) * new_len / len).max(1)
+    }
+
     /// The stretches of constant tempo in the `len` frames from project frame `start`, in order:
     /// `each(offset, position, bpm)` with the stretch's first frame (counted from `offset`), the
     /// song position there in quarter notes, and its tempo. A stretch starts on the frame its
@@ -404,6 +422,34 @@ mod tests {
         assert_eq!(m.tempo_at(Tick(3839)), UsPerQuarter(500_000));
         assert_eq!(m.tempo_at(Tick(3840)), UsPerQuarter(1_000_000));
         assert_eq!(m.tempo_at(Tick(-10)), UsPerQuarter(500_000));
+    }
+
+    /// Issue #148: a frame carried to another tempo map keeps its tick, its order, and whether it
+    /// is on the tick's first frame or past it.
+    #[test]
+    fn a_frame_carried_to_another_tempo_keeps_its_tick_and_its_order() {
+        let map = |bpm: &[(i64, f64)]| TempoMap::new(bpm.iter().map(|&(t, b)| TempoEntry { tick: Tick(t), us_per_quarter: UsPerQuarter::from_bpm(b).unwrap() }).collect()).unwrap();
+        let maps = [map(&[(0, 120.0)]), map(&[(0, 140.0)]), map(&[(0, 20.0)]), map(&[(0, 400.0)]), map(&[(0, 133.37), (5, 61.0), (31, 399.0)])];
+        for rate in SampleRate::SUPPORTED.map(SampleRate) {
+            for from in &maps {
+                for to in &maps {
+                    let mut last = i64::MIN;
+                    for frame in 0..3_000 {
+                        let tick = from.tick_at_frame(frame, rate);
+                        let got = from.frame_on(to, frame, rate);
+                        assert_eq!(to.tick_at_frame(got, rate), tick, "frame {frame} at {rate:?}");
+                        assert_eq!(got == to.tick_to_frame(tick, rate), frame == from.tick_to_frame(tick, rate), "frame {frame} at {rate:?}");
+                        assert!(got >= last, "frame {frame} at {rate:?}: {got} before {last}");
+                        last = got;
+                    }
+                }
+            }
+            for frame in 0..3_000 {
+                assert_eq!(maps[4].frame_on(&maps[4], frame, rate), frame, "the same map moves nothing");
+            }
+        }
+        // halfway through a tick stays halfway: 25 frames a tick at 120 BPM, 50 at 60
+        assert_eq!(maps[0].frame_on(&map(&[(0, 60.0)]), 2_512, R48), 5_024);
     }
 
     #[test]

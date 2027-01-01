@@ -3437,6 +3437,130 @@ fn pattern_mode_converts_ticks_and_frames_with_the_tempo_its_schedule_plays() {
     assert!(peak(&l[..6_000]) > 0.1, "the note plays from the start");
 }
 
+/// An engine on `p` and how to give it another tempo (the whole song's, BPM) as an edit does.
+struct TempoRig {
+    project: Project,
+    revision: u64,
+    engine: Engine,
+    handle: rawdawg_audio_engine::engine::EngineHandle,
+}
+
+impl TempoRig {
+    fn new(project: Project, mode: TransportMode) -> Self {
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &EngineLimits::DEFAULT);
+        engine.install_plan(compile(&project, 1, 256, &EngineLimits::DEFAULT, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SetMode(mode)).unwrap();
+        Self { project, revision: 1, engine, handle }
+    }
+
+    fn plan_at(&mut self, bpm: f64) -> rawdawg_audio_engine::plan::Plan {
+        self.project.tempo[0].us_per_quarter = rawdawg_types::units::UsPerQuarter::from_bpm(bpm).unwrap();
+        self.revision += 1;
+        compile(&self.project, self.revision, 256, &EngineLimits::DEFAULT, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan
+    }
+
+    fn set_tempo(&mut self, bpm: f64) {
+        let plan = self.plan_at(bpm);
+        assert!(self.handle.publish_plan(plan).is_ok());
+    }
+
+    fn render(&mut self, blocks: usize) -> f32 {
+        let heard = render_peak(&mut self.engine, 256, blocks);
+        self.handle.collect_retired();
+        heard
+    }
+
+    fn tick(&self) -> i64 {
+        self.handle.status.position_tick.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Issue #148: a tempo change leaves the playhead on its bar and beat. It kept its frame: bar 17
+/// at 120 BPM was bar 19 at 140.
+#[test]
+fn a_tempo_change_leaves_a_stopped_playhead_where_it_is_in_the_music() {
+    for mode in [TransportMode::Song, TransportMode::Pattern] {
+        let mut rig = TempoRig::new(project_with_notes(&[]), mode);
+        rig.handle.send(EngineCommand::SeekTick(16 * 3840)).unwrap();
+        rig.render(1);
+        assert_eq!((rig.tick(), rig.engine.position_frame()), (16 * 3840, 1_536_000));
+        // as the BPM box is dragged: a plan for every step of it, up and down again
+        for step in (0..=50).chain((0..50).rev()) {
+            rig.set_tempo(120.0 + f64::from(step) * 0.4);
+            let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+            let (_, allocs) = measure_rt(|| rig.engine.render_block(&mut l, &mut r));
+            assert_eq!(allocs, 0, "the swap allocates");
+            rig.handle.collect_retired();
+            assert_eq!(rig.tick(), 16 * 3840, "{mode:?}, {step} steps");
+        }
+        assert_eq!(rig.engine.position_frame(), 1_536_000, "{mode:?}: back where it was");
+        // the other way a plan gets in
+        let plan = rig.plan_at(60.0);
+        rig.engine.install_plan(plan);
+        rig.render(1);
+        assert_eq!((rig.tick(), rig.engine.position_frame()), (16 * 3840, 3_072_000), "{mode:?}");
+    }
+}
+
+/// Issue #148, the other way a plan gets in: one installed while a block was prepared and not yet
+/// rendered (an offline render waiting for a streamed clip) moves the playhead at the next block.
+#[test]
+fn a_tempo_change_deferred_to_the_next_block_keeps_the_playheads_place() {
+    let mut rig = TempoRig::new(project_with_notes(&[]), TransportMode::Song);
+    rig.handle.send(EngineCommand::SeekTick(3840)).unwrap();
+    assert!(rig.engine.streams_ready(256));
+    let plan = rig.plan_at(60.0);
+    rig.engine.install_plan(plan);
+    rig.render(1);
+    assert_eq!(rig.engine.position_frame(), 96_000, "the prepared block is the old plan's");
+    rig.render(1);
+    assert_eq!((rig.tick(), rig.engine.position_frame()), (3840, 192_000));
+}
+
+/// Issue #148: each mode keeps its place by its own tempo. A later tempo change of the song moves
+/// nothing in Pattern mode, which plays at the song's first tempo.
+#[test]
+fn a_later_tempo_change_of_the_song_moves_only_the_song_playheads_frame() {
+    // 60 BPM from bar 2, then 120: the seek is to bar 3
+    for (mode, before, after) in [(TransportMode::Pattern, 192_000, 192_000), (TransportMode::Song, 288_000, 192_000)] {
+        let mut p = project_with_notes(&[]);
+        p.tempo.push(rawdawg_project::TempoPoint { tick: Tick(3840), us_per_quarter: rawdawg_types::units::UsPerQuarter(1_000_000) });
+        let mut rig = TempoRig::new(p, mode);
+        rig.handle.send(EngineCommand::SeekTick(7680)).unwrap();
+        rig.render(1);
+        assert_eq!((rig.tick(), rig.engine.position_frame()), (7680, before), "{mode:?}");
+        rig.project.tempo[1].us_per_quarter = rawdawg_types::units::UsPerQuarter(500_000);
+        rig.set_tempo(120.0);
+        rig.render(1);
+        assert_eq!((rig.tick(), rig.engine.position_frame()), (7680, after), "{mode:?}");
+    }
+}
+
+/// Issue #148 (ADR 0010, issue #52): a take reads its frames with the tempo it started at, so the
+/// playhead keeps its frame while one records, and its bar and beat again once it has ended.
+#[test]
+fn a_take_in_progress_keeps_its_frames_through_a_tempo_change() {
+    let mut rig = TempoRig::new(project_with_notes(&[]), TransportMode::Song);
+    rig.handle.send(EngineCommand::SetRecording(true)).unwrap();
+    // armed and stopped, nothing records yet: the playhead keeps its place
+    rig.handle.send(EngineCommand::SeekTick(1920)).unwrap();
+    rig.render(1);
+    rig.set_tempo(60.0);
+    rig.render(1);
+    assert_eq!((rig.tick(), rig.engine.position_frame()), (1920, 96_000));
+    rig.handle.send(EngineCommand::Play).unwrap();
+    rig.render(4);
+    rig.set_tempo(120.0);
+    rig.render(4);
+    assert_eq!(rig.engine.position_frame(), 96_000 + 8 * 256, "the take's frames go on");
+    rig.handle.send(EngineCommand::Pause).unwrap();
+    rig.render(1);
+    let tick = rig.tick();
+    rig.set_tempo(60.0);
+    rig.render(1);
+    assert_eq!(rig.tick(), tick, "the take has ended");
+}
+
 /// A processor that keeps the transport it was last given (tests of what hosted plugins see).
 struct TransportSpy(std::sync::Arc<std::sync::Mutex<Option<rawdawg_dsp::processor::TransportView<'static>>>>);
 

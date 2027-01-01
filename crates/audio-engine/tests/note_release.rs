@@ -557,6 +557,92 @@ fn an_edit_while_playing_never_gives_a_sounding_notes_id_to_another() {
     }
 }
 
+/// Issue #148: a tempo change while the song plays goes on from the same beat, in both modes: what
+/// sounds ends at its own ticks at the new tempo, what has started does not start again, and what
+/// comes next comes on its tick. The playhead and the ends kept their frames.
+#[test]
+fn a_tempo_change_while_playing_keeps_every_note_on_its_ticks() {
+    use rawdawg_audio_engine::commands::TransportMode;
+    use rawdawg_types::units::UsPerQuarter;
+    // a note over beats 1 to 3; one released at tick 480 and choked at tick 2400; one that starts
+    // on the tick the playhead is in when the tempo changes; one on beat 4
+    let mut p = project(&[(0, 2880, 60), (0, 480, 64), (1925, 300, 72), (2880, 480, 67)]);
+    p.patterns[0].lanes[0].notes[1].choke = Some(Tick(2400));
+    let track_id = rawdawg_types::TrackId::new();
+    p.tracks.push(rawdawg_project::Track { id: track_id, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips = vec![rawdawg_project::Clip {
+        split_from: None,
+        id: rawdawg_types::ClipId::new(),
+        track_id,
+        start_tick: Tick(0),
+        length_ticks: Tick(3840),
+        muted: false,
+        content: rawdawg_project::ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: false },
+    }];
+    rawdawg_project::validate(&p).unwrap();
+    for mode in [TransportMode::Pattern, TransportMode::Song] {
+        // (frames of the new tempo a tick, the frame on it of the playhead: 3 frames of 25 into
+        // tick 1 925)
+        for (bpm, per_tick, at) in [(60.0, 50.0, 96_256), (240.0, 12.5, 24_064)] {
+            let what = format!("{mode:?}, 120 to {bpm} BPM");
+            let mut p = p.clone();
+            let mut rig = Rig::new(&p, 256);
+            rig.send(EngineCommand::SetMode(mode));
+            rig.send(EngineCommand::Play);
+            rig.run_to(48_128, &mut || 256);
+            p.tempo[0].us_per_quarter = UsPerQuarter::from_bpm(bpm).unwrap();
+            rig.install(&p);
+            let frame = |tick: i64| (48_128 + (tick as f64 * per_tick).round() as i64 - at) as u64;
+            rig.run_to(frame(3400), &mut || 256);
+            let events = rig.events(0);
+            let model = Instrument::play(&events);
+            model.assert_clean(&what);
+            assert!(model.sounding.is_empty(), "{what}: {:?}", model.sounding);
+            assert_eq!(rig.ons(0), [(0, 60), (0, 64), (48_125, 72), (frame(2880), 67)], "{what}");
+            let mut ends: Vec<(u64, &str)> = events
+                .iter()
+                .filter_map(|(t, e)| match e.kind {
+                    EventKind::NoteOff { .. } => Some((*t, "off")),
+                    EventKind::NoteChoke { .. } => Some((*t, "choke")),
+                    _ => None,
+                })
+                .collect();
+            ends.sort();
+            assert_eq!(ends, [(12_000, "off"), (frame(2225), "off"), (frame(2400), "choke"), (frame(2880), "off"), (frame(3360), "off")], "{what}");
+        }
+    }
+}
+
+/// Issue #148: what a sounding note owes after its key-up (a choke, or its press leaving the
+/// arpeggiator's latch) moves to the new tempo with it.
+#[test]
+fn a_tempo_change_before_a_notes_key_up_keeps_its_later_end_on_its_tick() {
+    for unlatch in [false, true] {
+        let mut p = project(&[(0, 480, 64)]);
+        let note = &mut p.patterns[0].lanes[0].notes[0];
+        *(if unlatch { &mut note.unlatch } else { &mut note.choke }) = Some(Tick(2400));
+        rawdawg_project::validate(&p).unwrap();
+        let mut rig = Rig::new(&p, 250);
+        rig.send(EngineCommand::Play);
+        // to tick 240 (frame 6 000), at 60 BPM from there: key-up at tick 480, the other at 2 400
+        rig.run_to(6_000, &mut || 250);
+        p.tempo[0].us_per_quarter = rawdawg_types::units::UsPerQuarter(1_000_000);
+        rig.install(&p);
+        rig.run_to(120_000, &mut || 250);
+        let ends: Vec<(u64, &str)> = rig
+            .events(0)
+            .into_iter()
+            .filter_map(|(t, e)| match e.kind {
+                EventKind::NoteOff { .. } => Some((t, "off")),
+                EventKind::NoteChoke { .. } => Some((t, "choke")),
+                EventKind::NoteUnlatch { .. } => Some((t, "unlatch")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [(18_000, "off"), (114_000, if unlatch { "unlatch" } else { "choke" })]);
+    }
+}
+
 /// Send `events` live to channel `ch`, 128 a block (the engine holds 256 live events at most; a
 /// source flooding it past that is cancelled).
 fn send_live(rig: &mut Rig, ch: rawdawg_types::ChannelId, events: impl IntoIterator<Item = TimedEvent>) {
