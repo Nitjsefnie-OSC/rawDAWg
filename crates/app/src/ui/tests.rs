@@ -3231,6 +3231,59 @@ fn armed_sample_places_an_audio_clip_and_edge_drags_trim_its_source_frames() {
     assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
 }
 
+/// Issue #149: an audio clip is drawn, and edited, as long as its recording plays at the tempo the
+/// song has now, not at the one it was placed at.
+#[test]
+fn an_audio_clip_is_drawn_as_long_as_it_plays_after_a_tempo_change() {
+    use rawdawg_project::{ClipContent, Command, Track};
+    let mut h = Harness::sampler_demo();
+    let asset = h.app.project.assets.iter().find(|a| a.kind == rawdawg_project::AssetKind::Audio).cloned().expect("the sampler demo has a WAV asset");
+    let tid = rawdawg_types::TrackId::new();
+    h.app.apply(Command::AddTrack { track: Track { id: tid, name: "Audio".into(), color: None, mute: false, solo: false, height: None, mixer_id: None }, index: None });
+    h.app.editor_view = EditorView::Rack;
+    h.frame(vec![]);
+    let id = super::playlist::place_audio_clip(&mut h.app, &asset.id, tid, 3840).expect("placed");
+    let set_tempo = |h: &mut Harness, bpm: f64| {
+        let mut tempo = h.app.project.tempo.clone();
+        tempo[0].us_per_quarter = rawdawg_types::units::UsPerQuarter::from_bpm(bpm).unwrap();
+        h.app.apply(Command::SetTempoMap { tempo });
+        h.frame(vec![]);
+    };
+    let length = |h: &Harness| super::playlist::clips_as_played(&h.app).iter().find(|c| c.id == id).unwrap().length_ticks.0;
+    let source = |h: &Harness| match &h.app.project.clips.iter().find(|c| c.id == id).unwrap().content {
+        ClipContent::Audio { source_length_frames, .. } => *source_length_frames as i64,
+        _ => unreachable!(),
+    };
+    // 2 s: a bar at 120 BPM, 5 beats at 150, 2 at 60
+    assert_eq!((length(&h), source(&h)), (3840, 96_000));
+    set_tempo(&mut h, 60.0);
+    assert_eq!(length(&h), 1920);
+    set_tempo(&mut h, 150.0);
+    assert_eq!(length(&h), 4800);
+    // its right edge is where it ends now: dragged back a beat (0.4 s), it loses a beat. At the
+    // old edge, a beat to the left, the drag moved the clip
+    let surface = h.rect(egui::Id::unique("playlist-surface"));
+    let edge = super::playlist::lane_point(&h.app.playlist, surface, 3840 + 4800, 0) - egui::vec2(3.0, 0.0);
+    let target = super::playlist::lane_point(&h.app.playlist, surface, 3840 + 3840, 0);
+    h.drag(edge, target, egui::PointerButton::Primary);
+    assert_eq!(length(&h), 3840, "a beat shorter");
+    assert!((source(&h) - 76_800).abs() <= 2, "1.6 s of the recording: {}", source(&h));
+    assert_eq!(h.app.project.clips.iter().find(|c| c.id == id).unwrap().start_tick, Tick(3840), "it did not move");
+    // split at the playhead past where it ended at 120 BPM's length
+    h.key(egui::Key::Z, egui::Modifiers::CTRL);
+    assert_eq!((length(&h), source(&h)), (4800, 96_000), "undone");
+    let clips = h.app.project.clips.len();
+    h.app.playlist.selection = [id].into();
+    h.app.offline_playhead = 3840 + 4320;
+    let right_click = super::playlist::lane_point(&h.app.playlist, surface, 3840 + 480, 0);
+    h.click_at(right_click, egui::PointerButton::Secondary);
+    h.frame(vec![]);
+    let entry = h.drawn_nodes().into_iter().find(|(t, _)| t == "Split at playhead").map(|(_, r)| r).expect("Split at playhead");
+    h.click_at(entry.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.clips.len(), clips + 1, "{}", h.app.status_line);
+    assert!((source(&h) - 86_400).abs() <= 2, "4.5 beats of 5: {}", source(&h));
+}
+
 #[test]
 fn the_export_dialog_offers_cancel_until_the_files_take_their_places() {
     use rawdawg_audio_engine::offline::ExportStep;
@@ -12514,11 +12567,24 @@ fn splitting_audio_and_automation_clips_changes_nothing_you_hear() {
     assert_eq!(before.len(), after.len());
     let worst = before.iter().zip(&after).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(worst < 1e-4, "splits are inaudible: largest difference {worst}");
-    // a split after the sample has ended (the clip runs on in silence) only trims the clip
+    // the project stores the clip longer than its sample lasts: it is drawn to where the sample
+    // ends (beat 3), and there is no clip to split after it (issue #149)
     h.app.undo();
     h.app.undo();
+    assert!(audio.length_ticks.0 > 2400, "stored as {:?}", audio.length_ticks);
+    let played = super::playlist::clips_as_played(&h.app).into_iter().find(|c| c.id == audio.id).unwrap();
+    assert_eq!(played.length_ticks.0, 1920);
+    let past = super::playlist::lane_point(&h.app.playlist, surface, 2400, audio_row);
+    h.click_at(past, egui::PointerButton::Secondary);
+    h.frame(vec![]);
+    assert!(!h.drawn_texts().iter().any(|t| t.starts_with("Split here")), "no clip there");
+    // split there as it is stored, it is only trimmed
     let clips = h.app.project.clips.len();
-    split_here(&mut h, 2400, audio_row);
+    let mut cmds = Vec::new();
+    super::playlist::split_clips_at(&mut h.app, &mut cmds, std::slice::from_ref(&audio), 2400);
+    for c in cmds {
+        h.app.apply(c);
+    }
     assert_eq!(h.app.project.clips.len(), clips, "nothing to the right but silence: no new clip");
     let trimmed = h.app.project.clips.iter().find(|c| c.id == audio.id).unwrap();
     assert_eq!(bounds(trimmed), (0, 48_000, 480, 4_800), "the whole sample, once");

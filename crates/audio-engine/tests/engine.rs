@@ -1005,6 +1005,69 @@ fn audio_clip_plays_at_its_bar_in_song_mode_with_gain_rate_and_fades() {
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
+/// Issue #149: a recording keeps its speed at any tempo, so the song (its export and its loop)
+/// lasts until the last one has finished: a raised tempo cut its end off, a lowered one added
+/// silence after it.
+#[test]
+fn the_song_lasts_until_its_last_recording_has_finished_at_any_tempo() {
+    use rawdawg_project::{ClipContent, TempoPoint};
+    use rawdawg_types::units::UsPerQuarter;
+    let (dir, mut p, _tid, _cid) = audio_clip_project("song-end");
+    let whole = OfflineOptions { end_tick: None, ..song_opts(&dir) };
+    let mut cache = rawdawg_audio_engine::ProjectAssetCache::new(Some(dir.clone()));
+    cache.sync(Some(dir.clone()), &p);
+    // the 24 000-frame recording starts at bar 2. At 150 BPM it ended after 19 200 frames
+    for bpm in [120.0, 150.0, 60.0] {
+        p.tempo[0].us_per_quarter = UsPerQuarter::from_bpm(bpm).unwrap();
+        let bar = (4.0 * 60.0 * 48_000.0 / bpm) as usize;
+        let (l, _, stats) = render_project(&p, &whole).unwrap();
+        assert_eq!(stats.frames, bar + 24_000, "{bpm} BPM");
+        assert!(peak(&l[bar + 23_800..]) > 0.4, "{bpm} BPM: it is heard to its end");
+        let plan = compile(&p, 1, 256, &EngineLimits::DEFAULT, &Default::default(), &cache).unwrap().plan;
+        assert_eq!(plan.song_schedule.loop_end_frame as usize, bar + 24_000, "{bpm} BPM: the song loops there");
+    }
+    // the same at another export rate, and played at twice the speed
+    p.tempo[0].us_per_quarter = UsPerQuarter::from_bpm(150.0).unwrap();
+    let (_, _, stats) = render_project(&p, &OfflineOptions { sample_rate: Some(SampleRate(96_000)), ..whole.clone() }).unwrap();
+    assert_eq!(stats.frames, 2 * (76_800 + 24_000));
+    let set_rate = |p: &mut Project, rate: f64| {
+        if let ClipContent::Audio { playback_rate, .. } = &mut p.clips[0].content {
+            *playback_rate = rate;
+        }
+    };
+    set_rate(&mut p, 2.0);
+    assert_eq!(render_project(&p, &whole).unwrap().2.frames, 76_800 + 12_000);
+    set_rate(&mut p, 1.0);
+    // a tempo change while it plays: 200 ms to beat 2 of the bar at 300 BPM, then 300 ms at 60
+    p.tempo[0].us_per_quarter = UsPerQuarter::from_bpm(300.0).unwrap();
+    p.tempo.push(TempoPoint { tick: Tick(3840 + 960), us_per_quarter: UsPerQuarter(1_000_000) });
+    assert_eq!(render_project(&p, &whole).unwrap().2.frames, 38_400 + 24_000);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// Issue #149: how long an audio clip plays when its file is too long for memory (measured on
+/// disk) or missing (as the project describes it; the clip's own length when it does not).
+#[test]
+fn a_clips_played_length_is_measured_on_the_file_it_has() {
+    use rawdawg_audio_engine::plan::played_length;
+    let (dir, mut p, id) = long_clip_project("played-length");
+    p.tempo[0].us_per_quarter = rawdawg_types::units::UsPerQuarter::from_bpm(150.0).unwrap();
+    let tempo = p.tempo_map().unwrap();
+    let mut cache = rawdawg_audio_engine::ProjectAssetCache::new(Some(dir.clone()));
+    cache.sync(Some(dir.clone()), &p);
+    let played = |p: &Project, assets: &dyn rawdawg_audio_engine::AssetResolver| played_length(p, &tempo, SampleRate(48_000), assets, &p.clips[1]).0;
+    // 2 s at 150 BPM: 5 beats
+    assert_eq!(played(&p, &cache), 4800, "streamed");
+    assert_eq!(played(&p, &rawdawg_audio_engine::NoAssets), 3840, "nothing known of the file");
+    let asset = p.assets.iter_mut().find(|a| a.id == id).unwrap();
+    (asset.original_rate_hz, asset.frames) = (Some(48_000), Some(150 * 48_000));
+    assert_eq!(played(&p, &rawdawg_audio_engine::NoAssets), 4800, "described by the project");
+    // the file holds only 1 s of the clip's piece
+    p.assets.iter_mut().find(|a| a.id == id).unwrap().frames = Some(101 * 48_000);
+    assert_eq!(played(&p, &rawdawg_audio_engine::NoAssets), 2400, "a shorter file");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
 #[test]
 fn audio_clips_follow_track_routing_mute_and_pattern_mode() {
     use rawdawg_project::{MixerChannel, Send, SendTap};

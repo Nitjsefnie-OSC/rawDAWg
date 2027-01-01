@@ -413,9 +413,16 @@ impl Schedule {
         total
     }
 
-    /// Song mode: pattern clips placed on tracks, using the full tempo map. Refused, before
-    /// anything is placed, when it would hold more than [`MAX_SCHEDULED_EVENTS`].
+    /// [`Self::for_song_lasting`], each clip as long as the project says.
     pub fn for_song(project: &Project, tempo: &TempoMap, rate: SampleRate) -> Result<Self, String> {
+        Self::for_song_lasting(project, tempo, rate, &|c| c.length_ticks)
+    }
+
+    /// Song mode: pattern clips placed on tracks, using the full tempo map. The song ends with
+    /// the last of its clips, each as long as `length` says (an audio clip: as long as it plays,
+    /// [`crate::plan::played_length`]). Refused, before anything is placed, when it would hold
+    /// more than [`MAX_SCHEDULED_EVENTS`].
+    pub fn for_song_lasting(project: &Project, tempo: &TempoMap, rate: SampleRate, length: &dyn Fn(&rawdawg_project::Clip) -> Tick) -> Result<Self, String> {
         let events = Self::song_events(project);
         if events > MAX_SCHEDULED_EVENTS {
             return Err(format!("the song would play {events} notes and controllers (clips repeating their patterns); at most {MAX_SCHEDULED_EVENTS} are played"));
@@ -424,7 +431,15 @@ impl Schedule {
         // each with its clip's precedence ([`SongClips::precedence`]), for controllers at one frame
         let mut tagged: Vec<((usize, usize), ScheduledController)> = Vec::new();
         let unmuted = rawdawg_project::arrangement::unmuted_clips(project);
-        let end_tick = project.clips.iter().zip(&unmuted).filter(|(_, unmuted)| **unmuted).map(|(c, _)| c.end_tick()).max().unwrap_or(Tick::ZERO).max(Tick::ZERO);
+        let end_tick = project
+            .clips
+            .iter()
+            .zip(&unmuted)
+            .filter(|(_, unmuted)| **unmuted)
+            .map(|(c, _)| Tick(c.start_tick.0.saturating_add(length(c).0)))
+            .max()
+            .unwrap_or(Tick::ZERO)
+            .max(Tick::ZERO);
         let index = SongClips::of(project);
         for (i, clip) in project.clips.iter().enumerate().filter(|(i, _)| index.plays[*i]) {
             let precedence = index.precedence[i];

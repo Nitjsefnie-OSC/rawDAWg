@@ -499,6 +499,29 @@ pub fn attach_effect_assets(p: &mut dyn Processor, assets: &dyn AssetResolver) {
     }
 }
 
+/// The ticks `clip` lasts from its start. An audio clip plays its piece of the recording at the
+/// recording's own speed, whatever the tempo, so its length in ticks follows from that piece and
+/// the tempo where it lies; the length the project keeps is only what that was when the clip was
+/// last edited (issue #149: a raised tempo ended the song, and its export, before its last
+/// recording had finished). To the nearest tick, as an edit sets it: a loop a few samples longer
+/// than its bars does not push the song's end off the bar. The project's length where nothing is
+/// known of the file, and for the other clips, whose length is in ticks.
+pub fn played_length(project: &Project, tempo: &TempoMap, rate: SampleRate, assets: &dyn AssetResolver, clip: &rawdawg_project::Clip) -> rawdawg_types::units::Tick {
+    let ClipContent::Audio { asset_id, source_offset_frames, source_length_frames, playback_rate, .. } = &clip.content else { return clip.length_ticks };
+    // the file as the engine plays it, else as the project describes it
+    let file = assets
+        .sample(asset_id)
+        .map(|s| (s.sample_rate, s.frames() as u64))
+        .or_else(|| assets.stream_info(asset_id).map(|i| (i.sample_rate, i.frames)))
+        .or_else(|| project.assets.iter().find(|a| a.id == *asset_id).and_then(|a| Some((a.original_rate_hz?, a.frames?))))
+        .filter(|(file_rate, frames)| *file_rate > 0 && *frames > 0);
+    let Some((file_rate, frames)) = file else { return clip.length_ticks };
+    let step = (playback_rate * f64::from(file_rate) / rate.as_f64()).max(1e-6);
+    let source = (*source_length_frames).min(frames.saturating_sub(*source_offset_frames)).max(1);
+    let end = tempo.tick_to_frame(clip.start_tick, rate).saturating_add((source as f64 / step).ceil() as i64);
+    rawdawg_types::units::Tick(((tempo.frame_to_tick_f64(end, rate) - clip.start_tick.0 as f64).round() as i64).max(1))
+}
+
 /// Compile and prepare. Allocates; never called on the RT thread.
 ///
 /// `live` maps instance ids to the fingerprint of the state the currently running
@@ -921,7 +944,7 @@ pub fn compile_with(
     let meter = project.meter_map().map_err(|e| CompileError::Invalid(e.to_string()))?;
     let pattern_schedule =
         project.selected_pattern.or_else(|| project.patterns.first().map(|p| p.id)).map(|pid| Schedule::for_pattern(project, pid, &tempo, rate)).unwrap_or_default();
-    let song_schedule = Schedule::for_song(project, &tempo, rate).map_err(CompileError::Invalid)?;
+    let song_schedule = Schedule::for_song_lasting(project, &tempo, rate, &|c| played_length(project, &tempo, rate, assets, c)).map_err(CompileError::Invalid)?;
     let loop_frames = (song_schedule.loop_start_frame, song_schedule.loop_end_frame);
     let (audio_clips, stream_worker) = audio_clip_nodes(project, &tempo, rate, master_index, assets, loop_frames);
     let _ = Db::UNITY;
