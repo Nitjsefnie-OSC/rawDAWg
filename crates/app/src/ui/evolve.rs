@@ -515,7 +515,7 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                         }
                         // a click or a long still press (a drag to egui) only auditions a spot, and a
                         // refused one not even that: the movement recorded before it stays
-                        Some(_) => evolve.morph_start = Some(point),
+                        Some(_) => {}
                         None if playing => evolve.morph_recording.push(point),
                         None => {}
                     }
