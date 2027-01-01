@@ -606,20 +606,32 @@ fn monitoring_keeps_what_the_devices_rhythms_need() {
         }
         assert_eq!(rig.breaks(0), 0, "{capture} frames captured at once, {play} played");
     }
-    // an input that is 2 048 frames late once a second: the first time is a gap, after that there
-    // is a rest for it
-    let mut rig = MonitorRig::new();
-    let mut owed = 0;
-    for i in 1..=20 * 188 {
-        owed += 256;
-        if i % 188 >= 8 {
-            rig.capture(owed);
-            owed = 0;
+}
+
+/// An input that is late now and then is heard as one gap, the first time: after it there is a
+/// rest for the next times, and skipping that made a new gap each time the input was late less
+/// often than the engine watches for a rest nobody needs (review 6581905308).
+#[test]
+fn monitoring_has_no_gap_each_time_a_late_input_is_late() {
+    for block in [256, 512] {
+        for late_by in [block, 2048, 6144] {
+            for every in [1, 3, 5, 10] {
+                let mut rig = MonitorRig::new();
+                let (period, mut owed, mut gaps) = (every * 48_000 / block, 0, 0);
+                for i in 1..=100 * 48_000 / block {
+                    owed += block;
+                    if i % period >= late_by / block {
+                        rig.capture(owed);
+                        owed = 0;
+                    }
+                    let from = rig.out.len().max(1) - 1;
+                    rig.play(block);
+                    gaps += usize::from(rig.out[from..].windows(2).any(|w| w[0] != 0.0 && w[1] == 0.0));
+                }
+                assert_eq!(gaps, 1, "{late_by} frames late every {every} s, blocks of {block}");
+            }
         }
-        rig.play(256);
     }
-    assert!(rig.breaks(0) > 0);
-    assert_eq!(rig.breaks(2 * 48_000), 0, "a gap each second");
 }
 
 /// An input clock that is a little faster than the output's makes the same delay, slowly.
