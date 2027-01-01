@@ -390,6 +390,45 @@ fn sf2_loops_sustain_and_release_works_and_unknown_program_falls_back() {
     assert_eq!(peak(&run(&mut q, 2048, 256, &[(0, on(1, 60))])), 0.0);
 }
 
+/// Issue #168: a sample marked as having no pitch (original key 255) was played as if it sounded
+/// at key 127, 67 semitones too low.
+#[test]
+fn a_sample_with_no_pitch_sounds_as_recorded_at_key_60() {
+    // the sample is a 441 Hz tone
+    let recorded = 441.0;
+    for (original, override_key, played, expected) in [
+        (255, None, 60, recorded),
+        (255, None, 72, recorded * 2.0),
+        // not allowed by the format
+        (128, None, 60, recorded),
+        (254, None, 60, recorded),
+        // the zone's own root key is used instead, unless it is -1, which means none
+        (255, Some(72), 72, recorded),
+        (255, Some(-1), 60, recorded),
+        // the original keys there are
+        (0, None, 0, recorded),
+        (60, None, 60, recorded),
+        (127, None, 127, recorded),
+        (127, None, 115, recorded / 2.0),
+    ] {
+        let extra = override_key.map(|key| (Gen::OverridingRootKey as u16, key)).into_iter().collect();
+        let bytes = sf2::build_fixture(
+            "Unpitched",
+            0,
+            0,
+            &[FixtureSample { name: "hit", data: sine_i16(44_100, 100), rate: 44_100, root: original, loop_start: 0, loop_end: 44_100 }],
+            &[FixtureZone { sample: 0, key_lo: 0, key_hi: 127, vel_lo: 0, vel_hi: 127, loop_mode: 1, extra }],
+        );
+        let mut p = Sf2Player::new(Sf2Patch::default(), Some(Arc::new(sf2::parse(&bytes).unwrap())));
+        p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        let buf = run(&mut p, 24_000, 256, &[(0, on(1, played))]);
+        let whole = f64::from(rms(&buf[4_000..])) * std::f64::consts::SQRT_2;
+        assert!(whole > 0.05, "original key {original}, root {override_key:?}, key {played}: silent");
+        let share = tone(&buf[4_000..], expected) / whole;
+        assert!(share > 0.95, "original key {original}, root {override_key:?}, key {played}: {share:.3} of the sound is at {expected} Hz");
+    }
+}
+
 #[test]
 fn sf2_unsupported_generators_and_malformed_files_are_surfaced() {
     let bytes = sf2::build_fixture(
