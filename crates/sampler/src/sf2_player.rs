@@ -90,70 +90,66 @@ fn timecents(v: i16) -> f32 {
     2f32.powf(f32::from(v) / 1200.0)
 }
 
-fn region_for(sf: &SoundFont, preset: &crate::sf2::Preset, key: u8, vel: u8) -> Vec<Region> {
-    let mut out = Vec::new();
-    let pglobal = preset.global.as_ref();
-    for pz in &preset.zones {
-        let (klo, khi) = pz.key_range();
-        let (vlo, vhi) = pz.vel_range();
-        if key < klo || key > khi || vel < vlo || vel > vhi {
-            continue;
-        }
-        let Some(inst_idx) = pz.get(Gen::Instrument) else { continue };
-        let Some(inst) = sf.instruments.get(inst_idx as usize) else { continue };
-        let iglobal = inst.global.as_ref();
-        for iz in &inst.zones {
-            let (klo, khi) = iz.key_range();
-            let (vlo, vhi) = iz.vel_range();
-            if key < klo || key > khi || vel < vlo || vel > vhi {
-                continue;
-            }
-            let Some(sample_idx) = iz.get(Gen::SampleId) else { continue };
-            let Some(sh) = sf.samples.get(sample_idx as usize) else { continue };
-            // instrument-level value: local overrides global; preset-level values are added
-            let ig = |g: Gen, default: i16| -> i16 { iz.get(g).or_else(|| iglobal.and_then(|z| z.get(g))).unwrap_or(default) };
-            let pg = |g: Gen| -> i16 { pz.get(g).or_else(|| pglobal.and_then(|z: &Zone| z.get(g))).unwrap_or(0) };
-            let add = |g: Gen, default: i16| -> i16 { ig(g, default).saturating_add(pg(g)) };
-            let start = (sh.start as i64 + i64::from(ig(Gen::StartAddrsOffset, 0)) + 32768 * i64::from(ig(Gen::StartAddrsCoarseOffset, 0))).max(0) as usize;
-            let end = (sh.end as i64 + i64::from(ig(Gen::EndAddrsOffset, 0)) + 32768 * i64::from(ig(Gen::EndAddrsCoarseOffset, 0))).max(start as i64 + 1) as usize;
-            let loop_start = (sh.loop_start as i64 + i64::from(ig(Gen::StartloopAddrsOffset, 0)) + 32768 * i64::from(ig(Gen::StartloopAddrsCoarseOffset, 0))).max(0) as usize;
-            let loop_end =
-                (sh.loop_end as i64 + i64::from(ig(Gen::EndloopAddrsOffset, 0)) + 32768 * i64::from(ig(Gen::EndloopAddrsCoarseOffset, 0))).max(loop_start as i64 + 1) as usize;
-            let modes = ig(Gen::SampleModes, 0);
-            let root_key = match ig(Gen::OverridingRootKey, -1) {
-                v if (0..=127).contains(&v) => v as u8,
-                _ => sh.original_pitch.min(127),
-            };
-            let sustain_cb = add(Gen::SustainVolEnv, 0).clamp(0, 1440);
-            let env = AdsrParams {
-                attack_s: timecents(add(Gen::AttackVolEnv, -12000)),
-                decay_s: timecents(add(Gen::DecayVolEnv, -12000)) + timecents(add(Gen::HoldVolEnv, -12000)),
-                sustain: db_to_lin(-f32::from(sustain_cb) / 10.0),
-                release_s: timecents(add(Gen::ReleaseVolEnv, -12000)),
-            };
-            out.push(Region {
-                sample: sample_idx as usize,
-                start: start.min(sf.sample_data.len()),
-                end: end.min(sf.sample_data.len()),
-                loop_start: loop_start.min(sf.sample_data.len()),
-                loop_end: loop_end.min(sf.sample_data.len()),
-                looped: modes & 3 == 1 || modes & 3 == 3,
-                root_key,
-                coarse: add(Gen::CoarseTune, 0),
-                fine: add(Gen::FineTune, 0),
-                scale_tuning: ig(Gen::ScaleTuning, 100),
-                attenuation_cb: add(Gen::InitialAttenuation, 0).clamp(0, 1440),
-                pan: add(Gen::Pan, 0).clamp(-500, 500),
-                env: env.clamped(),
-                filter_fc_cents: add(Gen::InitialFilterFc, 13500).clamp(1500, 13500),
-                filter_q_cb: add(Gen::InitialFilterQ, 0).clamp(0, 960),
-                exclusive_class: ig(Gen::ExclusiveClass, 0),
-                pitch_correction: sh.pitch_correction,
-                sample_rate: sh.sample_rate.max(1000),
-            });
-        }
-    }
-    out
+/// What the preset plays for `key` at velocity `vel`, one [`Region`] a layer, in the font's order.
+/// Found as it is walked: a note-on runs on the audio thread, where nothing may be allocated.
+fn regions<'a>(sf: &'a SoundFont, preset: &'a crate::sf2::Preset, key: u8, vel: u8) -> impl Iterator<Item = Region> + Clone + 'a {
+    let plays = move |z: &Zone| {
+        let (klo, khi) = z.key_range();
+        let (vlo, vhi) = z.vel_range();
+        (klo..=khi).contains(&key) && (vlo..=vhi).contains(&vel)
+    };
+    let instrument = |pz: &Zone| sf.instruments.get(pz.get(Gen::Instrument)? as usize);
+    preset.zones.iter().filter(move |pz| plays(pz)).filter_map(move |pz| Some((pz, instrument(pz)?))).flat_map(move |(pz, inst)| {
+        let layer = move |iz| region(sf, preset.global.as_ref(), pz, inst.global.as_ref(), iz);
+        inst.zones.iter().filter(move |iz| plays(iz)).filter_map(layer)
+    })
+}
+
+/// The effective values of instrument zone `iz`, played through preset zone `pz`; `None` when it
+/// has no sample.
+fn region(sf: &SoundFont, pglobal: Option<&Zone>, pz: &Zone, iglobal: Option<&Zone>, iz: &Zone) -> Option<Region> {
+    let sample_idx = iz.get(Gen::SampleId)?;
+    let sh = sf.samples.get(sample_idx as usize)?;
+    // instrument-level value: local overrides global; preset-level values are added
+    let ig = |g: Gen, default: i16| -> i16 { iz.get(g).or_else(|| iglobal.and_then(|z| z.get(g))).unwrap_or(default) };
+    let pg = |g: Gen| -> i16 { pz.get(g).or_else(|| pglobal.and_then(|z: &Zone| z.get(g))).unwrap_or(0) };
+    let add = |g: Gen, default: i16| -> i16 { ig(g, default).saturating_add(pg(g)) };
+    let start = (sh.start as i64 + i64::from(ig(Gen::StartAddrsOffset, 0)) + 32768 * i64::from(ig(Gen::StartAddrsCoarseOffset, 0))).max(0) as usize;
+    let end = (sh.end as i64 + i64::from(ig(Gen::EndAddrsOffset, 0)) + 32768 * i64::from(ig(Gen::EndAddrsCoarseOffset, 0))).max(start as i64 + 1) as usize;
+    let loop_start = (sh.loop_start as i64 + i64::from(ig(Gen::StartloopAddrsOffset, 0)) + 32768 * i64::from(ig(Gen::StartloopAddrsCoarseOffset, 0))).max(0) as usize;
+    let loop_end = (sh.loop_end as i64 + i64::from(ig(Gen::EndloopAddrsOffset, 0)) + 32768 * i64::from(ig(Gen::EndloopAddrsCoarseOffset, 0))).max(loop_start as i64 + 1) as usize;
+    let modes = ig(Gen::SampleModes, 0);
+    let root_key = match ig(Gen::OverridingRootKey, -1) {
+        v if (0..=127).contains(&v) => v as u8,
+        _ => sh.original_pitch.min(127),
+    };
+    let sustain_cb = add(Gen::SustainVolEnv, 0).clamp(0, 1440);
+    let env = AdsrParams {
+        attack_s: timecents(add(Gen::AttackVolEnv, -12000)),
+        decay_s: timecents(add(Gen::DecayVolEnv, -12000)) + timecents(add(Gen::HoldVolEnv, -12000)),
+        sustain: db_to_lin(-f32::from(sustain_cb) / 10.0),
+        release_s: timecents(add(Gen::ReleaseVolEnv, -12000)),
+    };
+    Some(Region {
+        sample: sample_idx as usize,
+        start: start.min(sf.sample_data.len()),
+        end: end.min(sf.sample_data.len()),
+        loop_start: loop_start.min(sf.sample_data.len()),
+        loop_end: loop_end.min(sf.sample_data.len()),
+        looped: modes & 3 == 1 || modes & 3 == 3,
+        root_key,
+        coarse: add(Gen::CoarseTune, 0),
+        fine: add(Gen::FineTune, 0),
+        scale_tuning: ig(Gen::ScaleTuning, 100),
+        attenuation_cb: add(Gen::InitialAttenuation, 0).clamp(0, 1440),
+        pan: add(Gen::Pan, 0).clamp(-500, 500),
+        env: env.clamped(),
+        filter_fc_cents: add(Gen::InitialFilterFc, 13500).clamp(1500, 13500),
+        filter_q_cb: add(Gen::InitialFilterQ, 0).clamp(0, 960),
+        exclusive_class: ig(Gen::ExclusiveClass, 0),
+        pitch_correction: sh.pitch_correction,
+        sample_rate: sh.sample_rate.max(1000),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -286,21 +282,25 @@ impl Sf2Player {
         let Some(font) = self.font.clone() else { return };
         let Some(preset) = font.find_preset(self.patch.bank, self.patch.preset).or_else(|| font.presets.first()) else { return };
         let vel = (velocity * 127.0).round().clamp(1.0, 127.0) as u8;
-        let regions = region_for(&font, preset, key.pitch, vel);
-        if regions.is_empty() {
+        let regions = regions(&font, preset, key.pitch, vel);
+        // exclusive class: the note ends the other notes of its classes, before any of its own
+        // layers starts, as these sound together (a stereo hi-hat is two; SoundFont 2.04, 8.1.2,
+        // generator 57)
+        let mut layers = 0;
+        for r in regions.clone() {
+            layers += 1;
+            for v in &mut self.voices {
+                if v.key.is_some() && v.exclusive_class != 0 && v.exclusive_class == r.exclusive_class {
+                    v.env.fade_out();
+                    v.released = true;
+                }
+            }
+        }
+        if layers == 0 {
             self.unmapped_notes += 1;
             return;
         }
         let bend = self.bend[usize::from(key.channel) % 16] * self.patch.bend_range;
-        // exclusive class: the note ends the other notes of its classes, before any of its own
-        // layers starts, as these sound together (a stereo hi-hat is two; SoundFont 2.04, 8.1.2,
-        // generator 57)
-        for v in &mut self.voices {
-            if v.key.is_some() && v.exclusive_class != 0 && regions.iter().any(|r| r.exclusive_class == v.exclusive_class) {
-                v.env.fade_out();
-                v.released = true;
-            }
-        }
         for r in regions {
             self.age += 1;
             let i = self.allocate();
