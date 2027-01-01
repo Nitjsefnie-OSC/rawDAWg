@@ -96,7 +96,9 @@ engine, the recorder, the recorded files, the alignment of takes, the project fo
      saved project, also read-only while another window holds it, and that one could import and record into it
      (review 6580609466). Now a window that does not hold such a folder imports, records, autosaves and saves
      nothing there, and says to use Save As. Nor does it clear up there when it is done: its own takes and
-     autosaves stay when another window has taken the folder over (`ProjectLock::clear_up`).
+     autosaves stay when another window has taken the folder over (`ProjectLock::clear_up`), also
+     when that happens while this one opens the same project again. A project that Save As puts into the area is
+     treated like the others there (`ProjectLock::guarded_in`, review 6580925238).
    - A saved project that is mounted in the area still opens as a saved one by its own
      path. While another window holds it, it takes nothing in, as above.
    - The folder is deleted only when it is certain that no recording is in it
@@ -190,7 +192,7 @@ capture writer, fed by a mock input.
 | `a_recording_that_does_not_get_into_the_copy_is_offered_at_the_next_start` | design 5: the copy of the take fails |
 | `a_never_saved_project_that_another_window_holds_is_left_as_it_is` | every file of the folder before and after an import, a recording, an autosave and then Save As, New, Open, a close, giving up the work and recovering another project, with a take in it and without; the same after the folder was taken over, with an autosave and a placed take of this window in it; a recording under way then; Discard after another window took the offered project; all of it also for a folder without the mark, opened by a link, where Save changes nothing either |
 | `a_never_saved_project_is_let_go_and_deleted_in_one_step_for_every_other_window` | another window that is just taking the folder over, or only looks, for each way to leave; Recover, Discard and Open of a project that another window discarded; a folder opened or taken over, which goes with that window, or is gone by then, by its path, a link to it, to its `project.json` or to the area, also at startup; saved projects by a link |
-| `a_folder_of_the_never_saved_area_is_taken_the_same_way_however_it_is_reached` | a folder with the mark and without it, opened by another path, also at startup, taken over, and chosen for Replace, while another window is at it |
+| `a_folder_of_the_never_saved_area_is_taken_the_same_way_however_it_is_reached` | a folder with the mark and without it, opened by another path, also at startup, taken over, and chosen for Replace, while another window is at it; the same project opened again, and one that Save As put there, taken over by another window |
 | `a_saved_project_stays_one_by_whichever_link_it_is_opened` | a saved project with a recording that a crash left, opened by its path, a link, a link in the area, a link to that, and a folder in a linked one; left by New, Open, a close and Save As: the project, that recording and its journal stay (Save As takes them along); a link in the area is not offered at the start |
 | `a_saved_project_that_the_never_saved_area_shows_too_is_never_deleted` | a saved project with a recording that a crash left, that is also a folder of the area, under a name of its own or one like a never-saved project's; or a backup of one with a copy of the mark; opened by either path, also at startup, and offered; left by New, Open, a close, Save As, Recover then New, and Discard: every file of the project stays, and the recording unless it was saved or discarded |
 | `a_saved_project_mounted_in_the_never_saved_area_is_never_deleted` | the same with a real bind mount (HL-15) |
@@ -249,7 +251,8 @@ a case was added (the autosaves of a project that is discarded).
 
 After review 6578706738 (a backup with a copy of the mark), 9 mutations, all caught.
 
-After reviews 6580571279 and 6580609466 (a folder without the mark, by another path), 16 mutations, all caught.
+After reviews 6580571279, 6580609466 and 6580925238 (a folder without the mark, by another path; what goes by
+where a folder lies), 18 mutations, all caught.
 
 Not run: such a folder through a link or a mount on Windows.
 

@@ -671,7 +671,9 @@ impl App {
         let take_stays = match left_never_saved {
             Some(project) => Self::end_never_saved(left_lock, left_takes, left_autosaves, Some(&project)),
             None => {
-                Self::forget_in_saved(left_lock.as_ref(), left_takes, left_autosaves, left_saved);
+                // (the same project again: under the lock it still has, which may be another window's by now)
+                let lock = if reopen { self.files.lock.as_ref() } else { left_lock.as_ref() };
+                Self::forget_in_saved(lock, left_takes, left_autosaves, left_saved);
                 false
             }
         };
@@ -1101,7 +1103,7 @@ impl App {
                 }
                 // the new folder was ours from before its manifest existed (no other rawDAWg could
                 // open it first); the old folder's lock is let go here
-                let old_lock = self.files.lock.replace(lock);
+                let old_lock = self.files.lock.replace(lock.guarded_in(self.unsaved_root.as_deref()));
                 self.files.read_only = None;
                 self.files.last_autosave_note = None;
                 // saved for real now: this session's autosaves (in the old folder) are not a crash,

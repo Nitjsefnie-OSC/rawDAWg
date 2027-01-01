@@ -4140,14 +4140,15 @@ fn a_folder_of_the_never_saved_area_is_taken_the_same_way_however_it_is_reached(
     for marked in [true, false] {
         for how in ["open", "at start", "take over", "replace"] {
             let case = format!("{how}, marked: {marked}");
-            let unsaved = root.join(format!("unsaved {case}"));
+            // (Windows takes no colon in a name)
+            let unsaved = root.join(format!("unsaved {how} {marked}"));
             let (a, working, ..) = never_saved_with_a_left_take(&unsaved);
             crash(a);
             if !marked {
                 let _ = std::fs::remove_file(working.join(rawdawg_project::lock::WORKING_MARK));
             }
             // (on Windows no link: that needs a right of its own)
-            let by_another = if cfg!(unix) { linked_to(&working, &root.join(format!("link {case}"))) } else { working.clone() };
+            let by_another = if cfg!(unix) { linked_to(&working, &root.join(format!("link {how} {marked}"))) } else { working.clone() };
             let mut b = Harness::with_recovery_dir(None, None, unsaved.clone());
             if how == "take over" {
                 foreign_lock(&working);
@@ -4185,6 +4186,39 @@ fn a_folder_of_the_never_saved_area_is_taken_the_same_way_however_it_is_reached(
             assert!(at_start.as_ref().is_none_or(|s| matches!(s.lock, Some(Ok(_)))), "{case}");
             assert!(std::fs::read(lock_file(&working)).ok() != before && b.app.files.read_only.is_none(), "{case}: it is ours then: {}", b.app.status_line);
         }
+    }
+    // review of 2027-01-01 (6580925238): what a session made there stays when another window takes the folder
+    // over while this one opens it again, or has it from a Save As into the area
+    for how in ["open again", "saved there"] {
+        let unsaved = root.join(how);
+        let (mut a, mut dir, ..) = never_saved_with_a_left_take(&unsaved);
+        if how == "saved there" {
+            dir = unsaved.join("Mine.rawdawg");
+            a.app.start_save(dir.clone(), None);
+            a.settle_workers();
+            assert_eq!(a.app.project_path.as_ref(), Some(&dir), "{}", a.app.status_line);
+        }
+        let track = add_track(&mut a, "Guitar");
+        let (_, placed) = record_audio(&mut a, track);
+        a.app.autosave_now(&dir);
+        let autosave = a.app.files.session_autosaves.last().unwrap().clone();
+        assert!(placed.starts_with(&dir) && placed.is_file() && autosave.is_file(), "{how}");
+        if how == "saved there" {
+            foreign_lock(&dir);
+            assert!(!a.app.give_up_session_work());
+        } else {
+            let guard = std::fs::File::options().write(true).open(unsaved.join(rawdawg_project::lock::WORKING_GUARD)).unwrap();
+            guard.lock().unwrap();
+            let theirs = dir.clone();
+            let window = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                foreign_lock(&theirs);
+                drop(guard);
+            });
+            a.app.open_project_checked(dir.clone());
+            window.join().unwrap();
+        }
+        assert!(placed.is_file() && autosave.is_file(), "{how}: {}", a.app.status_line);
     }
     let _ = std::fs::remove_dir_all(&root);
 }

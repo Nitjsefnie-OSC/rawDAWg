@@ -335,6 +335,13 @@ impl ProjectLock {
         self
     }
 
+    /// This lock, of a project that was just put in its place: it changes hands like those of the other
+    /// folders in the per-user `area`, if that place is in there ([`Self::acquire_beside`]).
+    pub fn guarded_in(mut self, area: Option<&Path>) -> Self {
+        self.guarded = area.zip(self.path.parent().and_then(Path::parent)).and_then(|(area, dir)| folder_in(area, dir));
+        self
+    }
+
     /// Clear up in the folder (`clear`), unless another window has taken it over. In one that lies in the
     /// per-user area nobody can take it meanwhile; a saved project's elsewhere is not asked about, as its lock
     /// has no such guard.
