@@ -505,11 +505,12 @@ fn count_in_clicks_then_starts_and_recording_echoes_live_events_with_frames() {
     count_in.extend_from_slice(&l);
     assert!(engine.status().playing.load(std::sync::atomic::Ordering::Relaxed), "count-in finished");
     assert_eq!(engine.position_frame(), 0);
-    // clicks at each beat (frames 0, 24000, 48000, 72000), silence between them
+    // clicks at each beat (frames 0, 24000, 48000, 72000), ringing for about 12 300 frames, and
+    // silence between them
     for beat in 0..4 {
         let at = beat * 24_000;
         assert!(peak(&count_in[at..at + 500]) > 0.1, "click at beat {beat}");
-        assert_eq!(peak(&count_in[at + 6_000..at + 23_000]), 0.0, "no transport notes during the count-in");
+        assert_eq!(peak(&count_in[at + 13_000..at + 23_000]), 0.0, "no transport notes during the count-in");
     }
     // next block: playing, the scheduled A4 starts at frame 0
     l.fill(0.0);
@@ -3534,6 +3535,52 @@ fn the_metronome_starts_with_the_first_block_played_after_a_count_in() {
     let start = &out[delay + 96_000..delay + 96_000 + 1500];
     let worst = start.iter().zip(&downbeat[delay..]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(worst < 1e-6, "one downbeat, where playback starts (difference {worst})");
+}
+
+#[test]
+fn count_in_clicks_sound_like_the_metronomes_at_any_buffer_size() {
+    // issue #145: a count-in click ended with the audio buffer it started in
+    let limits = EngineLimits::DEFAULT;
+    let clicks = |bpm: f64, metronome: bool, start: EngineCommand, block: usize, frames: usize| {
+        let mut p = Project::new_default("t", serde_json::json!({}));
+        p.tempo[0].us_per_quarter = rawdawg_types::units::UsPerQuarter::from_bpm(bpm).unwrap();
+        p.patterns[0].length_ticks = Tick(3840 * 4);
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), block, &limits);
+        engine.install_plan(compile(&p, 1, block, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        handle.send(EngineCommand::SetMetronome(metronome)).unwrap();
+        handle.send(start).unwrap();
+        let mut out = Vec::new();
+        let (mut l, mut r) = (vec![0.0f32; block], vec![0.0f32; block]);
+        while out.len() < frames {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render_block(&mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        // (the output is later by the master limiter's look-ahead)
+        out.split_off(48)
+    };
+    let same = |what: &str, a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        let worst = a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-6, "{what}: difference {worst}");
+    };
+    // at 120 BPM a bar of 96 000 frames, counted in or played with the metronome
+    let metronome = clicks(120.0, true, EngineCommand::Play, 256, 97_000);
+    let rings = |from: usize| metronome[from..from + 24_000].iter().rposition(|v| *v != 0.0).unwrap();
+    assert!(rings(0) > 12_000 && rings(24_000) > 12_000, "a click rings for a quarter of a second");
+    for block in [64, 256, 1024, 4096] {
+        let count_in = clicks(120.0, false, EngineCommand::PlayWithCountIn { beats: 4 }, block, 97_000);
+        same(&format!("buffer {block}"), &count_in[..96_000], &metronome[..96_000]);
+        // at 300 BPM a beat is 9 600 frames, shorter than a click: the fourth rings on over the
+        // start of playback, which is the next buffer after the count-in's 38 400 frames
+        let starts = 38_400usize.next_multiple_of(block);
+        let count_in = |metronome| clicks(300.0, metronome, EngineCommand::PlayWithCountIn { beats: 4 }, block, 60_000);
+        same(&format!("buffer {block}, into playback"), &count_in(false)[28_800..][..24_000], &metronome[24_000..][..24_000]);
+        let with_metronome = count_in(true);
+        same(&format!("buffer {block}, up to the downbeat"), &with_metronome[28_800..starts], &metronome[24_000..][..starts - 28_800]);
+        same(&format!("buffer {block}, the downbeat"), &with_metronome[starts..][..9_600], &metronome[..9_600]);
+    }
 }
 
 #[test]

@@ -3440,11 +3440,18 @@ impl Engine {
         }
     }
 
+    /// The clicks of this block: the count-in's while it runs, also after its end in the block it
+    /// ends in (which plays nothing of the song), else the metronome's.
+    fn click_block(&mut self, l: &mut [f32], r: &mut [f32]) {
+        if self.count_in_left > 0 {
+            self.count_in_block(l, r);
+        } else {
+            self.metronome_block(l, r);
+        }
+    }
+
     /// Count-in clicks before playback starts (forced on, independent of the metronome toggle).
     fn count_in_block(&mut self, l: &mut [f32], r: &mut [f32]) {
-        if self.count_in_left <= 0 {
-            return;
-        }
         let frames = l.len();
         let decay = (-1.0 / (0.03 * self.sample_rate.as_f64() as f32)).exp();
         let beat = self.count_in_beat_frames.max(1);
@@ -3452,6 +3459,7 @@ impl Engine {
         let meter_beats = i64::from(self.plan.meter.meter_at(rawdawg_types::units::Tick(self.current_tick())).numerator.max(1));
         for i in 0..frames {
             if self.count_in_left <= 0 {
+                self.metronome_ring(l, r, i, frames, decay);
                 break;
             }
             let elapsed = self.count_in_total - self.count_in_left;
@@ -3462,12 +3470,7 @@ impl Engine {
                 self.metronome.reset_phase(0.0);
                 self.metronome_env = 0.5;
             }
-            if self.metronome_env > 1e-4 {
-                let s = self.metronome.next() * self.metronome_env;
-                self.metronome_env *= decay;
-                l[i] += s;
-                r[i] += s;
-            }
+            self.metronome_ring(l, r, i, i + 1, decay);
             self.count_in_left -= 1;
             if self.count_in_left == 0 {
                 self.playing = true;
@@ -3489,12 +3492,17 @@ impl Engine {
     }
 
     fn metronome_block(&mut self, l: &mut [f32], r: &mut [f32]) {
-        if !self.metronome_enabled || !self.playing {
+        if !self.playing {
             self.metronome_env = 0.0;
             return;
         }
         let frames = l.len();
         let decay = (-1.0 / (0.03 * self.sample_rate.as_f64() as f32)).exp();
+        if !self.metronome_enabled {
+            // no new click, but the last one (the count-in's, where playback starts) rings out
+            self.metronome_ring(l, r, 0, frames, decay);
+            return;
+        }
         // the beats of the transport spans this block played: the first, then each pass of the
         // loop after a wrap inside the block (BlockMap), so a beat before or after the wrap
         // clicks where it was played. Each click is rendered as it is found: as many as the
@@ -3978,8 +3986,7 @@ impl Engine {
         let mut scratch = std::mem::replace(&mut self.plan.scratch, AudioBuffer::new(0, 0));
         scratch.clear(frames);
         let (cl, cr) = scratch.stereo_mut(frames);
-        self.count_in_block(cl, cr);
-        self.metronome_block(cl, cr);
+        self.click_block(cl, cr);
         self.plan.click_comp.delay_block(cl, self.plan.output_latency as usize);
         for i in 0..frames {
             out_l[i] += cl[i];
