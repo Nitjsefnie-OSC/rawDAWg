@@ -6,7 +6,7 @@
 use super::{App, TransportMode};
 use crate::theme;
 use rawdawg_audio_engine::offline::{ExportFormat, ExportStep, OfflineOptions, RenderStats, StemFile, export_project, export_with_stems, is_stem_file};
-use rawdawg_project::Project;
+use rawdawg_project::{LoopRange, Project};
 use rawdawg_types::units::Tick;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -163,11 +163,16 @@ struct Job {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+/// The part of the song an audio or MIDI export covers: the loop when it is chosen (and set), else
+/// all of it (`None`). The loop is in the song's time, so a pattern is always exported whole
+/// (issue #103).
+fn loop_range(app: &App, st: &ExportState) -> Option<LoopRange> {
+    app.project.r#loop.filter(|_| st.song && st.range == ExportRange::LoopRange)
+}
+
 pub(crate) fn options_for(app: &App, st: &ExportState) -> OfflineOptions {
-    let (start_tick, end_tick) = match (st.range, app.project.r#loop) {
-        (ExportRange::LoopRange, Some(l)) => (l.start_tick, Some(l.end_tick)),
-        _ => (Tick::ZERO, None),
-    };
+    let range = loop_range(app, st);
+    let (start_tick, end_tick) = (range.map_or(Tick::ZERO, |l| l.start_tick), range.map(|l| l.end_tick));
     OfflineOptions {
         mode: if st.song { TransportMode::Song } else { TransportMode::Pattern },
         start_tick,
@@ -288,9 +293,9 @@ fn existing_targets(app: &App, pending: Pending) -> Vec<PathBuf> {
 /// The range a MIDI export covers: the loop range when chosen (and set), else everything.
 fn midi_view(app: &App) -> Option<Project> {
     let view = if app.export.song { app.project.clone() } else { rawdawg_project::smf::pattern_project(&app.project, app.project.selected_pattern?)? };
-    Some(match (app.export.range, app.project.r#loop) {
-        (ExportRange::LoopRange, Some(l)) if app.export.song => rawdawg_project::smf::range_view(&view, l.start_tick.0, l.end_tick.0),
-        _ => view,
+    Some(match loop_range(app, &app.export) {
+        Some(l) => rawdawg_project::smf::range_view(&view, l.start_tick.0, l.end_tick.0),
+        None => view,
     })
 }
 
@@ -316,7 +321,7 @@ pub(crate) fn request_midi(app: &mut App) {
     };
     let notes = midi_view(app).map_or(0, |v| rawdawg_project::smf::song_note_count(&v));
     if notes == 0 {
-        let in_range = matches!(app.export.range, ExportRange::LoopRange) && app.project.r#loop.is_some() && app.export.song;
+        let in_range = loop_range(app, &app.export).is_some();
         app.export.last_result = Some(if !app.export.song && app.project.selected_pattern.is_none() {
             "Nothing to export: select a pattern first.".into()
         } else if !app.export.song {
@@ -457,10 +462,16 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                 ui.selectable_value(&mut app.export.song, false, "Pattern");
                 ui.separator();
                 ui.label("Range");
-                ui.selectable_value(&mut app.export.range, ExportRange::Whole, "Whole");
-                ui.add_enabled_ui(app.project.r#loop.is_some(), |ui| {
-                    ui.selectable_value(&mut app.export.range, ExportRange::LoopRange, "Loop range");
-                });
+                // what will be exported is what shows as chosen; the choice itself is kept
+                let looped = loop_range(app, &app.export).is_some();
+                for (range, label, can) in [(ExportRange::Whole, "Whole", true), (ExportRange::LoopRange, "Loop range", app.project.r#loop.is_some())] {
+                    let chosen = looped == (range == ExportRange::LoopRange);
+                    let r = ui.add_enabled(app.export.song && can, egui::Button::selectable(chosen, label));
+                    let why = if app.export.song { "No loop is set: drag on the playlist's ruler to set one" } else { "The loop belongs to the song: a pattern is exported whole" };
+                    if r.on_disabled_hover_text(why).clicked() {
+                        app.export.range = range;
+                    }
+                }
             });
             ui.horizontal(|ui| {
                 ui.label("Format");

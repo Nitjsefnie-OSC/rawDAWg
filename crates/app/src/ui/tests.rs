@@ -3264,6 +3264,66 @@ fn the_export_dialog_offers_cancel_until_the_files_take_their_places() {
     assert!(!progress.on_step(ExportStep::Publishing), "nothing is replaced");
 }
 
+/// Issue #103: the song's loop, chosen as the range, was applied to the pattern too: a loop after
+/// the pattern's end exported silence.
+#[test]
+fn a_pattern_is_exported_whole_whatever_loop_range_the_song_has() {
+    let (root, dir) = song_copy("export-pattern-range");
+    let mut h = Harness::new(Some(dir.to_str().unwrap()));
+    // bar 3 of the song: after the end of the pattern
+    h.app.project.r#loop = Some(rawdawg_project::LoopRange { start_tick: Tick(7680), end_tick: Tick(11_520), enabled: true });
+    h.app.export.open = true;
+    h.app.export.tail_seconds = 0.0;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    // (the toolbar has a Song and a Pattern of its own)
+    let click = |h: &mut Harness, label: &str| {
+        let row = h.node("Scope").expect("the dialog").center().y;
+        let r = h.drawn_nodes().into_iter().find(|(t, r)| t == label && (r.center().y - row).abs() < 6.0).unwrap_or_else(|| panic!("no {label}")).1;
+        h.click_at(r.center(), egui::PointerButton::Primary);
+        h.frame(vec![]);
+    };
+    let export = |h: &mut Harness, name: &str| {
+        h.app.export.path = root.join(name).display().to_string();
+        h.app.export.path_custom_for_tests();
+        h.frame(vec![]);
+        let at = h.node("Export MIDI (type 1)").expect("the MIDI button").center();
+        h.click_at(at, egui::PointerButton::Primary);
+        super::export::request_audio(&mut h.app);
+        let started = std::time::Instant::now();
+        while h.app.export.running() && started.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frame(vec![]);
+        }
+        let result = h.app.export.last_result.clone().expect("a result");
+        assert!(result.starts_with("Exported"), "{result}");
+        let audio = rawdawg_sampler::decode::decode_file(&root.join(format!("{name}.wav"))).unwrap();
+        (audio.channels.clone(), std::fs::read(root.join(format!("{name}.mid"))).unwrap())
+    };
+    let chosen = |h: &mut Harness| {
+        let nodes = h.accessibility_nodes();
+        ["Whole", "Loop range"].map(|label| nodes.iter().any(|n| n.label() == Some(label) && n.toggled() == Some(egui::accesskit::Toggled::True)))
+    };
+    click(&mut h, "Pattern");
+    let whole = export(&mut h, "whole");
+    assert!(whole.0[0].iter().any(|s| s.abs() > 0.05), "the pattern is heard");
+    click(&mut h, "Song");
+    let song = export(&mut h, "song");
+    click(&mut h, "Loop range");
+    let looped = export(&mut h, "looped");
+    assert!(looped.0[0].len() * 3 < song.0[0].len() && looped.1 != song.1, "one bar of the four");
+    click(&mut h, "Pattern");
+    assert_eq!((drawn_disabled(&mut h, "Whole"), drawn_disabled(&mut h, "Loop range")), (Some(true), Some(true)), "a pattern has no range to choose");
+    assert_eq!(chosen(&mut h), [true, false]);
+    assert!(export(&mut h, "pattern") == whole, "the whole pattern, not the song's bar 3 of it");
+    // the choice is kept for the song
+    click(&mut h, "Song");
+    assert_eq!((drawn_disabled(&mut h, "Whole"), drawn_disabled(&mut h, "Loop range")), (Some(false), Some(false)));
+    assert_eq!(chosen(&mut h), [false, true]);
+    assert!(export(&mut h, "again") == looped);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn export_dialog_renders_on_a_worker_with_progress_and_midi_import_round_trips() {
     use rawdawg_audio_engine::offline::{ExportFormat, WavFormat};
