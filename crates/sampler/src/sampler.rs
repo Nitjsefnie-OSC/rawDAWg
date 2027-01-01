@@ -30,7 +30,8 @@ pub struct SamplerPatch {
     pub fine_cents: f32,
     /// `true`: the note plays to the end regardless of note-off.
     pub one_shot: bool,
-    /// Playback bounds as fractions of the sample 0..1.
+    /// Playback bounds as fractions of the sample 0..1; the loop stays within them
+    /// ([`Sampler`] plays a note once when no part of its loop lies between them).
     pub start: f32,
     pub end: f32,
     pub loop_mode: LoopMode,
@@ -268,13 +269,28 @@ impl Sampler {
         self.voices.iter().filter(|v| v.key.is_some()).count()
     }
 
-    fn bounds(&self, asset: &SampleAsset) -> (f64, f64, usize, usize) {
+    /// The frames a note plays, and the frames it loops over: the part of the loop between
+    /// Start and End, at least two frames. `None`: the note plays once, because Loop is off or
+    /// no part of the loop lies between them.
+    fn bounds(&self, asset: &SampleAsset) -> (f64, f64, Option<(usize, usize)>) {
         let n = asset.frames() as f64;
         let start = (f64::from(self.patch.start) * n).floor();
         let end = (f64::from(self.patch.end) * n).ceil().min(n).max(start + 1.0);
-        let ls = (f64::from(self.patch.loop_start) * n).floor() as usize;
-        let le = ((f64::from(self.patch.loop_end) * n).ceil() as usize).min(asset.frames()).max(ls + 2);
-        (start, end, ls, le)
+        // compared as they are set: in frames, rounded outwards, a loop that ends where the
+        // note starts would share a frame with it
+        let (from, to) = (self.patch.loop_start.max(self.patch.start), self.patch.loop_end.min(self.patch.end));
+        let loops = self.patch.loop_mode == LoopMode::Forward && from < to && end - start >= 2.0;
+        let region = loops.then(|| {
+            let ls = (f64::from(from) * n).floor().min(end - 2.0);
+            let le = (f64::from(to) * n).ceil().max(ls + 2.0);
+            (ls as usize, le as usize)
+        });
+        (start, end, region)
+    }
+
+    /// Whether a note goes round its loop until it is released.
+    fn loops(&self) -> bool {
+        self.asset.as_ref().is_some_and(|a| self.bounds(a).2.is_some())
     }
 
     fn increment(&self, pitch: u8, bend: f32, asset: &SampleAsset) -> f64 {
@@ -301,7 +317,7 @@ impl Sampler {
     fn note_on(&mut self, key: NoteKey, velocity: f32) {
         let Some(asset) = self.asset.clone() else { return };
         self.age += 1;
-        let (start, _, _, _) = self.bounds(&asset);
+        let (start, _, _) = self.bounds(&asset);
         let bend = self.bend[usize::from(key.channel) % 16] * 2.0;
         let i = self.allocate();
         let inc = self.increment(key.pitch, bend, &asset);
@@ -327,7 +343,7 @@ impl Sampler {
     /// one-shot sample.
     fn note_off(&mut self, key: NoteKey, choke: bool) {
         let pedal = !choke && self.sustain.is_down(key.channel);
-        let looped = self.patch.loop_mode == LoopMode::Forward;
+        let looped = self.loops();
         for v in &mut self.voices {
             // a choke stops the note at once, with no release, held or in its release already
             // (`EventKind::NoteChoke`, review 6426295402)
@@ -383,7 +399,7 @@ impl Sampler {
             // review 6165370230)
             Some(s) => {
                 // a one-shot plays out, as after a note off, unless it loops (`plays_out`)
-                let looped = self.patch.loop_mode == LoopMode::Forward;
+                let looped = self.loops();
                 for v in &mut self.voices {
                     if let Some(k) = v.key
                         && v.sender == s
@@ -421,7 +437,7 @@ impl Sampler {
     /// them until it lifts (MIDI 1.0, All Notes Off under the Hold pedal) and a one-shot plays out unless it loops.
     fn notes_off_channel(&mut self, sender: EventSource, channel: u8) {
         let pedal = self.sustain.is_down(channel);
-        let looped = self.patch.loop_mode == LoopMode::Forward;
+        let looped = self.loops();
         for v in &mut self.voices {
             if v.key.is_some_and(|k| k.channel == channel) && v.sender == sender && !v.released && (!v.one_shot || looped) {
                 if pedal {
@@ -524,9 +540,8 @@ impl Sampler {
 
     fn render(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
         let Some(asset) = self.asset.as_ref() else { return };
-        let (start, end, ls, le) = self.bounds(asset);
-        let looped = self.patch.loop_mode == LoopMode::Forward;
-        let xfade = (f64::from(self.patch.loop_crossfade_ms) * 0.001 * f64::from(asset.sample_rate)).min((le - ls) as f64 * 0.5);
+        let (start, end, region) = self.bounds(asset);
+        let xfade_frames = f64::from(self.patch.loop_crossfade_ms) * 0.001 * f64::from(asset.sample_rate);
         let stereo = asset.is_stereo();
         let sens = self.patch.velocity_sensitivity;
         for v in self.voices.iter_mut() {
@@ -540,12 +555,15 @@ impl Sampler {
                     v.key = None;
                     break;
                 }
-                let (l, r) = if looped && v.pos >= ls as f64 {
+                let (l, r) = if let Some((ls, le)) = region.filter(|(ls, _)| v.pos >= *ls as f64) {
                     // forward loop with crossfade near the loop end
                     let mut rel = v.pos - ls as f64;
                     let len = (le - ls) as f64;
+                    let xfade = xfade_frames.min(len * 0.5);
                     if rel >= len {
-                        rel -= len;
+                        // however far past the loop: a high note may step over a short loop
+                        // several times, and an edit may move the loop away from the note
+                        rel %= len;
                         v.pos = ls as f64 + rel;
                     }
                     let p = ls as f64 + rel;

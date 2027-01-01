@@ -126,6 +126,148 @@ fn start_end_bounds_and_envelope_apply() {
     assert!(peak(&buf2[..2000]) < peak(&buf2[9000..11_000]) * 0.6, "attack ramps");
 }
 
+/// One second at 48 kHz that peaks at 0.5: 440 Hz in the first half, 1760 Hz in the second.
+fn two_halves() -> Arc<SampleAsset> {
+    let n = SR as usize;
+    let wave = |i: usize| {
+        let freq = if i < n / 2 { 440.0 } else { 1760.0 };
+        (std::f64::consts::TAU * freq * i as f64 / SR).sin() as f32 * 0.5
+    };
+    SampleAsset::mono("halves", SR as u32, (0..n).map(wave).collect())
+}
+
+/// A patch that plays key 60 at the sample's own pitch, with Loop on.
+fn looping(start: f32, end: f32, loop_start: f32, loop_end: f32) -> SamplerPatch {
+    SamplerPatch {
+        start,
+        end,
+        loop_mode: rawdawg_sampler::sampler::LoopMode::Forward,
+        loop_start,
+        loop_end,
+        env: rawdawg_dsp::envelope::AdsrParams { attack_s: 0.0, decay_s: 0.0, sustain: 1.0, release_s: 0.001 },
+        ..SamplerPatch::default()
+    }
+}
+
+/// Issue #159: with Loop on, a note played the part of the sample that Start and End cut off.
+#[test]
+fn start_and_end_limit_what_a_loop_plays() {
+    // (Start, End, Loop Start, Loop End), the half that is heard and the one that is cut off
+    for (bounds, heard, cut) in
+        [((0.0, 0.5, 0.0, 1.0), 440.0, 1760.0), ((0.0, 0.5, 0.25, 1.0), 440.0, 1760.0), ((0.5, 1.0, 0.0, 1.0), 1760.0, 440.0), ((0.5, 1.0, 0.0, 0.75), 1760.0, 440.0)]
+    {
+        let (start, end, ls, le) = bounds;
+        let buf = run(&mut sampler(looping(start, end, ls, le), two_halves()), 144_000, 256, &[(0, on(1, 60))]);
+        // three seconds of a sample of which half a second is left
+        for (at, part) in buf.chunks(4_800).enumerate() {
+            assert!(tone(part, heard) > 0.3, "{bounds:?}: {heard} Hz at {at}: {}", tone(part, heard));
+            assert!(tone(part, cut) < 0.02, "{bounds:?}: {cut} Hz at {at}: {}", tone(part, cut));
+        }
+    }
+}
+
+/// A loop inside Start and End is played as it is set: the note reaches it, then stays in it.
+#[test]
+fn a_loop_within_start_and_end_keeps_its_own_bounds() {
+    // 440 Hz up to the middle, then a loop over 1760 Hz only
+    let buf = run(&mut sampler(looping(0.25, 1.0, 0.5, 0.75), two_halves()), 96_000, 256, &[(0, on(1, 60))]);
+    assert!(tone(&buf[..11_000], 440.0) > 0.4);
+    assert!(tone(&buf[13_000..], 1760.0) > 0.4);
+    assert!(tone(&buf[13_000..], 440.0) < 0.01);
+    // and from the start a loop over the first quarter never gets to the 1760 Hz
+    let buf = run(&mut sampler(looping(0.0, 1.0, 0.0, 0.25), two_halves()), 96_000, 256, &[(0, on(1, 60))]);
+    assert!(tone(&buf, 440.0) > 0.4);
+    assert!(tone(&buf, 1760.0) < 0.01);
+}
+
+/// A loop that lies wholly outside Start and End has nothing to repeat: the note plays once,
+/// and a one-shot plays out as without a loop.
+#[test]
+fn a_loop_outside_start_and_end_plays_the_note_once() {
+    for (bounds, heard) in [((0.5, 1.0, 0.0, 0.2), 1760.0), ((0.5, 1.0, 0.0, 0.5), 1760.0), ((0.0, 0.5, 0.6, 1.0), 440.0), ((0.0, 0.5, 0.5, 1.0), 440.0)] {
+        let (start, end, ls, le) = bounds;
+        let patch = looping(start, end, ls, le);
+        let held = run(&mut sampler(patch.clone(), two_halves()), 48_000, 256, &[(0, on(1, 60))]);
+        assert!(tone(&held[..23_900], heard) > 0.45, "{bounds:?}: {}", tone(&held[..23_900], heard));
+        assert_eq!(peak(&held[24_010..]), 0.0, "{bounds:?}: it ends at End");
+        let device = EventSource::TypingKeyboard;
+        for end in
+            [off(1, 60), TimedEvent::new(0, device, 0, EventKind::Control { cc: 123, value: 0.0 }), TimedEvent::new(0, device, 0, EventKind::AllNotesOff { source: Some(device) })]
+        {
+            let one_shot = run(&mut sampler(SamplerPatch { one_shot: true, ..patch.clone() }, two_halves()), 48_000, 256, &[(0, on(1, 60)), (4_800, end)]);
+            assert_eq!(one_shot, held, "{bounds:?}: a one-shot plays out after {:?}", end.kind);
+        }
+    }
+}
+
+/// Issue #161: a note that stepped far past the loop's end mixed the loop's crossfade far
+/// beyond its two samples, up to 100 dB over them.
+#[test]
+fn a_note_far_past_its_loop_stays_within_the_samples_level() {
+    for (bounds, pitch) in [((0.5, 1.0, 0.0, 0.2), 60), ((0.5, 1.0, 0.0, 0.01), 60), ((0.0, 0.01, 0.0, 1.0), 127), ((0.0, 1.0, 0.0, 0.001), 127)] {
+        let (start, end, ls, le) = bounds;
+        let buf = run(&mut sampler(looping(start, end, ls, le), two_halves()), 48_000, 256, &[(0, on(1, pitch))]);
+        assert!((0.1..0.6).contains(&peak(&buf)), "{bounds:?}, key {pitch}: {}", peak(&buf));
+    }
+    // a single cycle of 64 frames, played up to far more than its length per frame
+    let cycle = SampleAsset::mono("cycle", SR as u32, (0..64).map(|i| (std::f64::consts::TAU * f64::from(i) / 64.0).sin() as f32 * 0.5).collect());
+    for pitch in [60, 97, 110, 127] {
+        let buf = run(&mut sampler(SamplerPatch { root_pitch: 36, ..looping(0.0, 1.0, 0.0, 1.0) }, cycle.clone()), 48_000, 256, &[(0, on(1, pitch))]);
+        assert!((0.1..0.6).contains(&peak(&buf)), "a cycle on key {pitch}: {}", peak(&buf));
+    }
+}
+
+/// End moved to before the place a looping note has reached: the note goes on in what is left.
+#[test]
+fn moving_end_while_a_note_loops_keeps_it_in_the_loop() {
+    let end_at = |v: f32| TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: rawdawg_types::ParamId(rawdawg_sampler::sampler::P_END), value: v });
+    let buf = run(&mut sampler(looping(0.0, 1.0, 0.0, 1.0), two_halves()), 96_000, 256, &[(0, on(1, 60)), (40_000, end_at(0.1))]);
+    assert!(peak(&buf) < 0.6, "{}", peak(&buf));
+    assert!(tone(&buf[30_000..40_000], 1760.0) > 0.45, "it had reached the second half");
+    for part in buf[40_000..].chunks(4_800) {
+        assert!(tone(part, 440.0) > 0.3, "{}", tone(part, 440.0));
+        assert!(tone(part, 1760.0) < 0.02, "{}", tone(part, 1760.0));
+    }
+}
+
+/// Loop turned off after some rounds: the note plays on from where it is, to End.
+#[test]
+fn a_looping_note_plays_on_to_end_when_loop_is_turned_off() {
+    let id = rawdawg_types::ParamId(rawdawg_sampler::sampler::P_LOOP_MODE);
+    let loop_off = TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id, value: 0.0 });
+    // two rounds and a quarter of a second of the third
+    let buf = run(&mut sampler(looping(0.0, 1.0, 0.0, 1.0), two_halves()), 192_000, 256, &[(0, on(1, 60)), (108_000, loop_off)]);
+    assert!(tone(&buf[108_000..119_900], 440.0) > 0.45, "the rest of the first half");
+    assert!(tone(&buf[120_100..143_900], 1760.0) > 0.45, "then the second");
+    assert_eq!(peak(&buf[144_010..]), 0.0, "and it ends at End");
+}
+
+/// A loop shorter than two frames is widened to two, within Start and End: a sample of a few
+/// frames is the one place where the smallest loop the controls allow is that short.
+#[test]
+fn the_shortest_loop_is_two_frames_within_start_and_end() {
+    // the frames' values tell which of them are heard
+    let steps = SampleAsset::mono("steps", SR as u32, (0..100).map(|i| i as f32 / 200.0).collect());
+    for (bounds, lowest, highest) in [((0.0, 1.0, 0.5, 0.505), 50, 51), ((0.0, 1.0, 0.995, 1.0), 98, 99), ((0.3, 0.59, 0.585, 1.0), 57, 58), ((0.3, 0.59, 0.0, 0.305), 30, 31)] {
+        let (start, end, ls, le) = bounds;
+        let patch = SamplerPatch { loop_crossfade_ms: 0.0, ..looping(start, end, ls, le) };
+        let buf = run(&mut sampler(patch, steps.clone()), 2_400, 256, &[(0, on(1, 60))]);
+        let (lo, hi) = buf[1_000..].iter().fold((f32::MAX, f32::MIN), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
+        assert!((lo * 200.0 - lowest as f32).abs() < 0.01 && (hi * 200.0 - highest as f32).abs() < 0.01, "{bounds:?}: {} to {}", lo * 200.0, hi * 200.0);
+    }
+    // a loop that only touches Start or End has nothing between them, also where the percentage
+    // is not a whole number of frames
+    for (start, end, ls, le) in [(0.3, 1.0, 0.0, 0.3), (0.0, 0.6, 0.6, 1.0)] {
+        let buf = run(&mut sampler(looping(start, end, ls, le), steps.clone()), 2_400, 256, &[(0, on(1, 60))]);
+        assert!(peak(&buf[..100]) > 0.25);
+        assert_eq!(peak(&buf[100..]), 0.0, "Start {start}, End {end}, a loop from {ls} to {le}");
+    }
+    // a single frame between Start and End cannot loop
+    let buf = run(&mut sampler(looping(0.5, 0.505, 0.0, 1.0), steps), 2_400, 256, &[(0, on(1, 60))]);
+    assert!(peak(&buf[..1]) > 0.2);
+    assert_eq!(peak(&buf[1..]), 0.0);
+}
+
 #[test]
 fn sampler_without_asset_is_silent_and_state_round_trips() {
     let mut s = Sampler::new(SamplerPatch::default(), None);
