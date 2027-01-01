@@ -355,6 +355,29 @@ fn sf2_key_and_velocity_zones_select_samples_and_pitch_tracks() {
     assert!((dominant_frequency(&buf3[2000..24_000], SR) - 441.0).abs() < 3.0, "soft zone pitch");
 }
 
+/// Issue #167: velocity had half the effect the format's default modulator gives it.
+#[test]
+fn sf2_velocity_follows_the_formats_default_curve() {
+    let sample = FixtureSample { name: "a4", data: sine_i16(44_100, 100), rate: 44_100, root: 69, loop_start: 100, loop_end: 44_000 };
+    // (the zone's own attenuation, in centibels, adds to the velocity's)
+    for (attenuation, own_db) in [(0, 0.0), (60, -6.0)] {
+        let zone = FixtureZone { sample: 0, key_lo: 0, key_hi: 127, vel_lo: 0, vel_hi: 127, loop_mode: 1, extra: vec![(Gen::InitialAttenuation as u16, attenuation)] };
+        let font = Arc::new(sf2::parse(&sf2::build_fixture("Velocity", 0, 0, std::slice::from_ref(&sample), &[zone])).unwrap());
+        let level = |velocity: u8| {
+            let mut p = Sf2Player::new(Sf2Patch::default(), Some(font.clone()));
+            p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+            let on = TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 69, f32::from(velocity) / 127.0);
+            20.0 * rms(&run(&mut p, 24_000, 256, &[(0, on)])[4_800..]).log10()
+        };
+        // the sample's own level: a sine of 16,000 of 32,768
+        let full = 20.0 * (16_000.0f32 / 32_768.0 / 2f32.sqrt()).log10() + own_db;
+        for (velocity, db) in [(127, 0.0), (100, -4.15), (64, -11.9), (32, -23.95), (16, -35.99), (1, -84.15)] {
+            let got = level(velocity) - full;
+            assert!((got - db).abs() < 0.1, "velocity {velocity}, zone at {own_db} dB: {got} dB, not {db}");
+        }
+    }
+}
+
 #[test]
 fn sf2_loops_sustain_and_release_works_and_unknown_program_falls_back() {
     let mut p = Sf2Player::new(Sf2Patch { bank: 5, preset: 77, ..Sf2Patch::default() }, Some(fixture_font()));

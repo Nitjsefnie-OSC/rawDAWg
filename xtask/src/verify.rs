@@ -212,14 +212,24 @@ fn headless_checks(root: &Path, out: &Path) -> Vec<Check> {
         if stats.nonfinite_blocks > 0 {
             bail!("nonfinite blocks");
         }
-        let f = dominant_frequency(&l[2000..20_000], 48_000.0);
-        if (f - 440.0).abs() > 1.5 {
-            bail!("expected the sample and SF2 zone at 440 Hz on beat 1, measured {f:.2} Hz");
-        }
         if rawdawg_dsp::math::rms(&l[2000..20_000]) < 0.05 {
             bail!("render too quiet");
         }
-        Ok((format!("{} frames, beat 1 fundamental {f:.2} Hz, peak {:.3}", stats.frames, stats.peak), Some(dir.display().to_string())))
+        // each instrument alone: its first note, at its own pitch (together, only the louder of
+        // the two could be told). The sample's root is A4 and plays C4; the font plays A4
+        let mut heard = Vec::new();
+        for (i, what, pitch) in [(0, "the sample", 261.63), (1, "the SoundFont", 440.0)] {
+            let mut alone = p.clone();
+            alone.channels[i].solo = true;
+            let (l, _, _) = render_project(&alone, &opts)?;
+            let note = &l[2000..11_000];
+            let (f, level) = (dominant_frequency(note, 48_000.0), rawdawg_dsp::math::rms(note));
+            if (f - pitch).abs() > 1.5 || level < 0.05 {
+                bail!("expected {what} at {pitch} Hz on beat 1, measured {f:.2} Hz at rms {level:.3}");
+            }
+            heard.push(format!("{what} {f:.2} Hz at rms {level:.3}"));
+        }
+        Ok((format!("{} frames, beat 1: {}, peak {:.3}", stats.frames, heard.join(", "), stats.peak), Some(dir.display().to_string())))
     }));
     checks.push(check("HL-09 modular graph demo (delayed feedback, expression node) renders finite and audible", &["SYN-07", "QUAL-02"], || {
         let dir = root.join("fixtures/demo-graph.rawdawg");
