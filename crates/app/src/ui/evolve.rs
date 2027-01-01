@@ -505,6 +505,7 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                     let evolve = &mut app.synth_panel.evolve;
                     let point = (nx, ny, t);
                     if resp.drag_started() {
+                        evolve.morph_recording.clear();
                         evolve.morph_start = Some(point);
                     }
                     match evolve.morph_start {
