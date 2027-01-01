@@ -444,7 +444,8 @@ decision 2026-12-01):
   is not ended, as playback sends a tick's controllers before its note-ons); a device's CC 123
   also sends note-offs to the rack channels its notes on that MIDI channel went to before
   another was selected, and its notes on the selected channel stay known there for their own
-  note-offs; the live route remembers the rack channels a device's sustain pedal went down on
+  note-offs, which the MIDI parser sends right after the message, for a CC 120 too (a device may
+  send none, and one it sends later must not end the key's next note; issue #163); the live route remembers the rack channels a device's sustain pedal went down on
   per MIDI channel and sends a pedal-up to each when the pedal lifts or a CC 121 comes (a
   pedal-up only: a forwarded CC 121 would also reset what that channel plays on the MIDI
   channel), so notes a pedal holds on a channel selected before do not sound on; the take keeps
