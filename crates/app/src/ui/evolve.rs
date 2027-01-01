@@ -440,7 +440,10 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             return;
         }
         let size = egui::vec2(220.0, 220.0);
-        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+        // an id of its own: the first move starts the audition, which adds widgets above the pad, and
+        // an automatic id would change with them and end the drag
+        let (_, rect) = ui.allocate_space(size);
+        let resp = ui.interact(rect, morph_pad_id(instance), egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, theme::BACKGROUND);
         let (x, y) = app.synth_panel.evolve.morph_xy;
@@ -450,6 +453,10 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             let pos = [rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()][i];
             let anchor = [egui::Align2::LEFT_TOP, egui::Align2::RIGHT_TOP, egui::Align2::LEFT_BOTTOM, egui::Align2::RIGHT_BOTTOM][i];
             painter.text(pos, anchor, *corner, egui::FontId::proportional(12.0), theme::TEXT_SECONDARY);
+        }
+        // each movement is a recording of its own: what was tried before is not part of it
+        if resp.drag_started() {
+            app.synth_panel.evolve.morph_recording.clear();
         }
         if (resp.dragged() || resp.clicked())
             && let Some(pos) = resp.interact_pointer_pos()
@@ -491,8 +498,11 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                 }
                 if playing {
                     app.synth_panel.evolve.morph_last = Some(m);
-                    let t = ui.input(|i| i.time);
-                    app.synth_panel.evolve.morph_recording.push((nx, ny, t));
+                    // a click only auditions a spot: the movement recorded before it stays
+                    if resp.dragged() {
+                        let t = ui.input(|i| i.time);
+                        app.synth_panel.evolve.morph_recording.push((nx, ny, t));
+                    }
                 }
             }
         }
@@ -515,13 +525,25 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             }
             let n = app.synth_panel.evolve.morph_recording.len();
             ui.label(egui::RichText::new(format!("x {:.2} · y {:.2} · {n} gesture points recorded", x, y)).color(theme::TEXT_SECONDARY));
-            if n > 1 && ui.button("Write gesture as automation").on_hover_text("Bakes the recorded pad movement into automation curves for every parameter it changed (Automation track, Song mode)").clicked() {
+            if n > 1 && ui.button("Write gesture as automation").on_hover_text("Bakes your last movement on the pad into automation curves for every parameter it changed (Automation track, Song mode)").clicked() {
                 let gesture = app.synth_panel.evolve.morph_recording.clone();
-                let written = super::automation::bake_morph_gesture(app, instance, refs, &gesture);
-                app.status_line = if written == 0 { "The gesture changed no continuous parameter".into() } else { format!("Wrote {written} automation curve(s) from the morph gesture") };
+                match super::automation::bake_morph_gesture(app, instance, refs, &gesture) {
+                    Some(0) => app.status_line = "The gesture changed no continuous parameter".into(),
+                    Some(written) => {
+                        app.synth_panel.evolve.morph_recording.clear();
+                        app.status_line = format!("Wrote {written} automation curve(s) from the morph gesture");
+                    }
+                    // refused: the recording stays, to be written again
+                    None => {}
+                }
             }
         });
     });
+}
+
+/// The widget id of the XY Morph pad (tests drive it with pointer events).
+pub(crate) fn morph_pad_id(instance: InstanceId) -> egui::Id {
+    egui::Id::unique(("morph-pad", instance))
 }
 
 /// Replace the synth on `instance`'s channel with a morph rack holding the four corners at the
