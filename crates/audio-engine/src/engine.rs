@@ -1477,6 +1477,9 @@ impl Engine {
         self.deferred_plan = None;
         plan.migrate_from(&mut self.plan);
         move_scheduled(&self.plan, &mut self.active, &mut self.releasing, &mut self.owed_pedal_lifts);
+        if !self.recording_open {
+            keep_musical_place(&self.plan, &plan, self.mode, self.sample_rate, &mut self.position, &mut self.active);
+        }
         self.recount_later_chokes();
         let old = std::mem::replace(&mut self.plan, plan);
         self.on_plan_changed();
@@ -3548,15 +3551,22 @@ impl Engine {
         if let Some(mut plan) = self.deferred_plan.take() {
             plan.migrate_from(&mut self.plan);
             move_scheduled(&self.plan, &mut self.active, &mut self.releasing, &mut self.owed_pedal_lifts);
+            if !self.recording_open {
+                keep_musical_place(&self.plan, &plan, self.mode, self.sample_rate, &mut self.position, &mut self.active);
+            }
             self.recount_later_chokes();
             self.replaced_plan = Some(std::mem::replace(&mut self.plan, plan));
             self.on_plan_changed();
         }
         // 1. plan swap at block boundary (refused when retirement is full)
         let (active, releasing, owed) = (&mut self.active, &mut self.releasing, &mut self.owed_pedal_lifts);
+        let (position, taking, mode, rate) = (&mut self.position, self.recording_open, self.mode, self.sample_rate);
         if self.plans.try_swap_with(&mut self.plan, |new, old| {
             new.migrate_from(old);
             move_scheduled(old, active, releasing, owed);
+            if !taking {
+                keep_musical_place(old, new, mode, rate, position, active);
+            }
         }) {
             self.recount_later_chokes();
             self.on_plan_changed();
@@ -4071,6 +4081,24 @@ fn delay_sidechain(sidechain: &mut AudioBuffer, ins: &mut crate::plan::InsertNod
         let (l, r) = sidechain.stereo_mut(frames);
         ins.sidechain_comp[0].delay_block(l, ins.sidechain_frames);
         ins.sidechain_comp[1].delay_block(r, ins.sidechain_frames);
+    }
+}
+
+/// RT-safe, bounded, no allocation: at a plan swap, move the playhead and the ends of the
+/// sounding scheduled notes to the frames the new plan's tempo has their place in the music at
+/// (issue #148: both stayed at their frames, and a tempo change threw the playhead to another
+/// bar). Nothing moves where the tempo is the same. Not for a take in progress: its frames are
+/// read with the tempo it started at, so they go on from where they are (ADR 0010, issue #52).
+fn keep_musical_place(old: &Plan, new: &Plan, mode: TransportMode, rate: SampleRate, position: &mut i64, active: &mut [ScheduledNote]) {
+    let (from, to) = (old.tempo_for(mode), new.tempo_for(mode));
+    *position = from.frame_on(to, *position, rate);
+    for n in active {
+        n.off_frame = from.frame_on(to, n.off_frame, rate);
+        n.owes = match n.owes {
+            Owes::ReleaseThenChoke(at) => Owes::ReleaseThenChoke(from.frame_on(to, at, rate)),
+            Owes::ReleaseThenUnlatch(at) => Owes::ReleaseThenUnlatch(from.frame_on(to, at, rate)),
+            owes @ (Owes::Release | Owes::Choke | Owes::Unlatch) => owes,
+        };
     }
 }
 
