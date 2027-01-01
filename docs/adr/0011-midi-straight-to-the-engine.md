@@ -229,7 +229,9 @@ finding can be judged against it.
   before it that the UI still has: the route lifts the pedal first, so the notes it held end (review
   6574531672). A pedal-up that a mapping uses does not play, but it still lifts what its device holds
   down, at once, so a mapping made or removed meanwhile leaves no note behind (review 6577347832).
-  That lift is not played a second time when the message comes back (review 6578706743).
+  That lift is not played a second time when the message comes back (review 6578706743). Where the
+  queue took only a part of it, what was refused counts for nothing: it replaces no other device's
+  message, and a pedal it was to lift is still to be lifted (review 6580571299).
 - *Ending a device releases its notes*, in rawDAWg's instruments and in hosted plugins.
   Disabling and unplugging queue a note-off for each note the device holds, on the MIDI
   channel it was played on, before the device's cancellation, so a plugin gets the same
