@@ -22,6 +22,7 @@ use clack_extensions::latency::PluginLatency;
 use clack_extensions::note_ports::{NoteDialects, NotePortInfoBuffer, PluginNotePorts};
 use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
 use clack_extensions::state::PluginState;
+use clack_extensions::tail::PluginTail;
 use clack_host::events::event_types::{
     MidiEvent, NoteChokeEvent, NoteExpressionEvent, NoteExpressionType, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent, TransportFlags,
 };
@@ -601,6 +602,7 @@ impl ClapInstance {
                 pending: crate::hosted::QueuedParams::new(this.descriptors.len()),
                 steady_time: 0,
                 latency: this.latency,
+                tail: this.with_handle(|h| h.get_extension::<PluginTail>()).flatten(),
                 sample_rate: spec.sample_rate,
                 max_frames: spec.max_frames,
                 problems: this.problems.clone(),
@@ -818,6 +820,8 @@ pub struct ClapProcessor {
     pending: crate::hosted::QueuedParams,
     steady_time: u64,
     latency: u32,
+    /// Its tail extension, which the audio thread may ask ([`Processor::holds_sound`]).
+    tail: Option<PluginTail>,
     sample_rate: f64,
     max_frames: usize,
     problems: Arc<std::sync::atomic::AtomicU32>,
@@ -1198,6 +1202,13 @@ impl Processor for ClapProcessor {
     fn silence(&mut self) {
         // (CLAP's reset keeps the parameters; the queued writes are the next block's)
         self.reset_plugin();
+    }
+    fn holds_sound(&mut self) -> bool {
+        // (`tail()` says unknown for every plugin; this is what the plugin itself says)
+        match (self.tail, self.audio.as_mut()) {
+            (Some(tail), Some(audio)) => tail.get(&audio.plugin_handle()).is_infinite(),
+            _ => false,
+        }
     }
     fn latency_frames(&self) -> u32 {
         self.latency

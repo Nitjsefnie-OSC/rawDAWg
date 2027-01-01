@@ -1491,6 +1491,9 @@ pub struct Vst3Processor {
     values: Vec<f32>,
     steady_frame: i64,
     latency: u32,
+    /// The plugin's tail was infinite when this half was made, asked on the main thread for the
+    /// plan it is in ([`Processor::holds_sound`]): not handed over with the running plugin.
+    endless: bool,
     sample_rate: f64,
     max_frames: usize,
     problems: Arc<std::sync::atomic::AtomicU32>,
@@ -1563,6 +1566,9 @@ impl Vst3Processor {
             values: inst.values.clone(),
             steady_frame: 0,
             latency: inst.latency,
+            // SAFETY: the instance's own component, on its main thread (the cell gives it nowhere
+            // else); reading the tail changes nothing
+            endless: inst.cell.get().is_some_and(|m| unsafe { m.processor.getTailSamples() } == kInfiniteTail),
             sample_rate: spec.sample_rate,
             max_frames: n,
             problems: inst.problems.clone(),
@@ -1965,6 +1971,9 @@ impl Processor for Vst3Processor {
     fn silence(&mut self) {
         // best effort, as at a panic; the queued writes are the next block's
         self.restart_processing();
+    }
+    fn holds_sound(&mut self) -> bool {
+        self.endless
     }
     fn latency_frames(&self) -> u32 {
         self.latency

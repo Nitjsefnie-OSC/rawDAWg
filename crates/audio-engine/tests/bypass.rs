@@ -6,8 +6,8 @@ use rawdawg_audio_engine::engine::{Engine, EngineHandle};
 use rawdawg_audio_engine::externals::{ExternalPlugins, PluginRole};
 use rawdawg_audio_engine::plan::compile_with;
 use rawdawg_dsp::math::peak;
-use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor};
-use rawdawg_effects::{delay, testfx};
+use rawdawg_dsp::processor::{PrepareError, PrepareSpec, ProcessContext, Processor, Tail};
+use rawdawg_effects::{delay, granular, spectral, testfx};
 use rawdawg_project::{Instance, PluginFormat, Project};
 use rawdawg_rt::alloc_guard::{GuardAllocator, measure_rt};
 use rawdawg_types::events::{EventSource, TimedEvent};
@@ -59,6 +59,9 @@ impl Processor for Hosted {
     fn silence(&mut self) {
         self.audio.as_mut().expect("the running half").reset();
     }
+    fn tail(&self) -> Tail {
+        self.audio.as_ref().map_or(Tail::Unknown, |a| a.tail())
+    }
     fn param(&self, id: ParamId) -> Option<f32> {
         self.audio.as_ref()?.param(id)
     }
@@ -77,7 +80,7 @@ struct Host;
 
 impl ExternalPlugins for Host {
     fn instantiate(&mut self, inst: &Instance, _: PluginRole, spec: &PrepareSpec) -> Result<Option<Box<dyn Processor>>, String> {
-        let mut audio = rawdawg_effects::make_effect(delay::TYPE_ID, Some(inst.state.to_string().as_bytes()))?;
+        let mut audio = rawdawg_effects::make_effect(inst.type_id.as_str(), Some(inst.state.to_string().as_bytes()))?;
         audio.prepare(spec).map_err(|e| e.to_string())?;
         Ok(Some(Box::new(Hosted { audio: Some(audio) })))
     }
@@ -306,6 +309,43 @@ fn an_effect_turned_on_again_has_the_parameters_set_meanwhile() {
         rig.switch(true);
         rig.play(BLOCK);
         assert_eq!((rig.param(delay::P_MIX), rig.param(delay::P_DAMP)), (0.25, 0.125), "{what}: on again");
+    }
+}
+
+/// What Freeze holds is the effect, not a leftover: it is there when the effect is on again
+/// (review 6582579920). Once Freeze was switched off meanwhile, what it held is old sound.
+#[test]
+fn a_frozen_sound_stays_through_a_bypass() {
+    for (type_id, freeze) in [(granular::TYPE_ID, granular::P_FREEZE), (spectral::TYPE_ID, spectral::P_FREEZE)] {
+        for format in [PluginFormat::Native, PluginFormat::Clap] {
+            for thawed in [false, true] {
+                let what = format!("{type_id} {format:?}, switched off meanwhile {thawed}");
+                let insert = Instance::native(type_id, serde_json::json!({ "version": 1, "params": {} }));
+                let mut rig = Rig::new(Instance { format, ..insert });
+                rig.note(true);
+                rig.play(2 * SECOND);
+                rig.set(freeze, 1.0);
+                rig.note(false);
+                rig.play(2 * SECOND);
+                let frozen = peak(&rig.play(SECOND));
+                assert!(frozen > 0.01, "{what}: {frozen}");
+                rig.switch(false);
+                rig.play(FADE);
+                assert!(peak(&rig.play(SECOND)) < 1e-6, "{what}: bypassed");
+                if thawed {
+                    rig.set(freeze, 0.0);
+                    rig.play(BLOCK);
+                }
+                rig.switch(true);
+                rig.play(SECOND / 2);
+                let level = peak(&rig.play(SECOND));
+                if thawed {
+                    assert!(level < 1e-6, "{what}: {level}, {frozen} before");
+                } else {
+                    assert!(level > 0.5 * frozen, "{what}: {level}, {frozen} before");
+                }
+            }
+        }
     }
 }
 

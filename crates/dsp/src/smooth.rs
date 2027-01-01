@@ -155,6 +155,11 @@ impl BypassSwitch {
     pub fn is_resting(&self) -> bool {
         self.heard.target == 0.0 && self.heard.is_done()
     }
+    /// Frames until an effect that is switched off rests; the whole fade when it has not been
+    /// turned off yet.
+    pub fn frames_to_rest(&self) -> u32 {
+        if self.heard.target == 0.0 { self.heard.remaining } else { self.fade }
+    }
     /// On, and the fade has ended: only the effect is heard.
     pub fn is_on(&self) -> bool {
         self.heard.target == 1.0 && self.heard.is_done()
@@ -193,15 +198,16 @@ mod tests {
         assert!(!s.turn(true, 100), "it is on already");
         assert!(s.is_on());
         // off: down in 10 ms, without a step
+        assert_eq!(s.frames_to_rest(), 480);
         assert!(!s.turn(false, 100));
         let mut last = 1.0;
         for i in 0..480 {
-            assert!(!s.is_resting(), "frame {i} still fades");
+            assert!(!s.is_resting() && s.frames_to_rest() == 480 - i, "frame {i} still fades");
             let x = s.next();
             assert!(x < last && last - x < 0.003, "{last} to {x}");
             last = x;
         }
-        assert!(s.is_resting() && last == 0.0);
+        assert!(s.is_resting() && s.frames_to_rest() == 0 && last == 0.0);
         // on again after the rest: from silence, once its first sound has come
         assert!(s.turn(true, 100), "what it held is old");
         assert!(!s.turn(true, 100), "once");

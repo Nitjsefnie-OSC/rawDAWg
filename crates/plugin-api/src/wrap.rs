@@ -151,7 +151,7 @@ impl EffectWrapper {
         let [in_l, in_r] = inputs;
         let (on, sample_rate) = (!self.bypass, self.sample_rate);
         let switch = self.switch.get_or_insert_with(|| BypassSwitch::new(on, sample_rate));
-        if switch.turn(on, self.latency as u32) {
+        if switch.turn(on, self.latency as u32) && !processor.holds_sound() {
             // on again after resting: what it still held is from before the bypass
             processor.silence();
         }
@@ -215,7 +215,8 @@ impl EffectWrapper {
     /// Tail the host should expect after input stops: `Some(frames)` or `None` for unbounded.
     pub fn tail_frames(&self, processor: &dyn Processor) -> Option<u32> {
         if self.bypass {
-            return Some(0);
+            // (a host that stopped it during the fade would leave it holding its old sound)
+            return Some(self.switch.map_or(0, |s| s.frames_to_rest()));
         }
         match processor.tail() {
             Tail::None => Some(0),

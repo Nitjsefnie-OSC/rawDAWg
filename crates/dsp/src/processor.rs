@@ -261,6 +261,11 @@ pub trait Processor: Send + std::any::Any {
     fn silence(&mut self) {
         self.reset();
     }
+    /// RT-safe: the sound it holds is there on purpose and does not end by itself (Freeze), so it
+    /// is no leftover to drop after a bypass. Default: its tail is [`Tail::Infinite`].
+    fn holds_sound(&mut self) -> bool {
+        self.tail() == Tail::Infinite
+    }
     fn latency_frames(&self) -> u32 {
         0
     }

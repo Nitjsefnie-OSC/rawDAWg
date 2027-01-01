@@ -1452,6 +1452,53 @@ fn vst3_silence_drops_the_echoes_and_keeps_queued_writes() {
     a_silenced_delay_drops_its_echoes_and_keeps_queued_writes("VST3", &mut fx.activate_for_rt(&spec()).expect("activate"));
 }
 
+/// Review 6582579920: a hosted plugin whose sound never ends by itself (our Granular, frozen)
+/// says so to the plan that takes it over, which then keeps the sound; with Freeze off it does not.
+fn a_frozen_plugin_holds_its_sound(format: &str, mut audio_half: impl FnMut() -> Box<dyn Processor>) {
+    let transport = TransportView::stopped(SR);
+    let mut running = audio_half();
+    for (freeze, holds) in [(0.0, false), (1.0, true), (0.0, false)] {
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        let inputs: [&[f32]; 2] = [&[0.0; BLOCK], &[0.0; BLOCK]];
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        let events = [TimedEvent::new(0, EventSource::Transport, 0, EventKind::Param { id: ParamId(rawdawg_effects::granular::P_FREEZE), value: freeze })];
+        running.process(&mut ProcessContext { audio: AudioBlock { frames: BLOCK, inputs: &inputs, outputs: &mut outs, sidechain: &[] }, events: &events, transport: &transport });
+        let mut next = audio_half();
+        let (held, allocs) = rawdawg_rt::alloc_guard::measure_rt(|| {
+            next.migrate_from(running.as_mut());
+            next.holds_sound()
+        });
+        assert_eq!((held, allocs), (holds, 0), "{format}: Freeze at {freeze}");
+        running = next;
+    }
+}
+
+#[test]
+fn a_frozen_clap_plugin_holds_its_sound() {
+    let module = built_module("rawdawg-plugin-clap", "rawdawg_clap");
+    // SAFETY: our own freshly built module.
+    let library = unsafe { rawdawg_plugin_host::describe::describe_clap_library(&module) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.plugin_id == "rawdawg.fx.granular").expect("granular").clone();
+    let mut cache = ModuleCache::default();
+    // SAFETY: the module passed the description above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut fx = ClapInstance::new(loaded, &desc).expect("instantiate");
+    a_frozen_plugin_holds_its_sound("CLAP", || Box::new(fx.activate_for_rt(&spec()).expect("activate")));
+}
+
+#[test]
+fn a_frozen_vst3_plugin_holds_its_sound() {
+    let bundle = vst3_bundle();
+    // SAFETY: our own freshly built module.
+    let library = unsafe { describe_vst3_module(&bundle) }.expect("describe");
+    let desc = library.plugins.iter().find(|p| p.name == "rawDAWg Granular").expect("granular").clone();
+    let mut cache = Vst3ModuleCache::default();
+    // SAFETY: the module was described above.
+    let loaded = unsafe { cache.load(&library.path) }.expect("load");
+    let mut fx = Vst3Instance::new(loaded, &desc).expect("instantiate");
+    a_frozen_plugin_holds_its_sound("VST3", || Box::new(fx.activate_for_rt(&spec()).expect("activate")));
+}
+
 /// Review 6366749168 (3): a held C4 through a note stage, then a choke of it sent live, then its
 /// key-up. The stage takes the choke as the key's end (the key-up reaches nothing after it), so
 /// the plugin must get it: as a choke in CLAP, which cuts the note at once, as a note-off in VST3,

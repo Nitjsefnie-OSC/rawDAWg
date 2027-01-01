@@ -4,7 +4,7 @@
 use rawdawg_dsp::BusLayout;
 use rawdawg_dsp::math::peak;
 use rawdawg_dsp::processor::{PrepareSpec, Processor, TransportView};
-use rawdawg_effects::{delay, testfx};
+use rawdawg_effects::{delay, granular, spectral, testfx};
 use rawdawg_plugin_api::wrap::{EffectWrapper, WRAP_BYPASS};
 use rawdawg_rt::alloc_guard::{GuardAllocator, measure_rt};
 use rawdawg_types::ParamId;
@@ -70,6 +70,45 @@ fn every_exported_effect_comes_back_silent() {
         let level = peak(&rig.play(SECOND, 0.0, &[]));
         assert!(level < 1e-6, "{}: {level} on again, with nothing playing", info.name);
     }
+}
+
+/// What Freeze holds is the effect, not a leftover (review 6582579920).
+#[test]
+fn a_frozen_sound_stays_through_a_bypass() {
+    for (type_id, freeze) in [(granular::TYPE_ID, granular::P_FREEZE), (spectral::TYPE_ID, spectral::P_FREEZE)] {
+        for thawed in [false, true] {
+            let set = |on: f32| [TimedEvent::new(0, EventSource::Host, 0, EventKind::Param { id: ParamId(freeze), value: on })];
+            let mut rig = Rig::new(type_id, serde_json::json!({}));
+            rig.play(2 * SECOND, 0.5, &[]);
+            rig.play(BLOCK, 0.5, &set(1.0));
+            rig.play(2 * SECOND, 0.0, &[]);
+            let frozen = peak(&rig.play(SECOND, 0.0, &[]));
+            assert!(frozen > 0.05, "{type_id}: {frozen}");
+            rig.switch(false);
+            rig.play(SECOND / 10, 0.0, &[]);
+            assert_eq!(peak(&rig.play(SECOND, 0.0, &set(if thawed { 0.0 } else { 1.0 }))), 0.0, "{type_id}: bypassed");
+            rig.switch(true);
+            rig.play(SECOND / 2, 0.0, &[]);
+            let level = peak(&rig.play(SECOND, 0.0, &[]));
+            assert!(if thawed { level < 1e-6 } else { level > 0.5 * frozen }, "{type_id}, thawed {thawed}: {level}, {frozen} before");
+        }
+    }
+}
+
+/// A host may stop a plugin that has no tail: until the fade has ended, it still has one, or the
+/// old sound would wait in it (review 6582579920).
+#[test]
+fn a_bypassed_plugin_has_a_tail_until_its_fade_ends() {
+    let mut rig = echoes(1.0, 0.5);
+    rig.play(SECOND, 0.5, &[]);
+    assert_eq!(rig.wrapper.tail_frames(rig.processor.as_ref()), None, "its echoes never end");
+    rig.switch(false);
+    for left in [480, 480 - BLOCK as u32, 0, 0] {
+        assert_eq!(rig.wrapper.tail_frames(rig.processor.as_ref()), Some(left));
+        rig.play(BLOCK, 0.0, &[]);
+    }
+    rig.switch(true);
+    assert_eq!(peak(&rig.play(SECOND, 0.0, &[])), 0.0, "stopped then, it comes back silent");
 }
 
 #[test]

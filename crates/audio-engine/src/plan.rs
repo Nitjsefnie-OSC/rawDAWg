@@ -251,13 +251,17 @@ fn carry_processor(new: &mut Box<dyn Processor>, old: &mut Box<dyn Processor>) {
 }
 
 /// Turn an effect that rested while bypassed on again in the new plan: with the parameter values
-/// it has by now, without the sound it still held (echoes and tails from before the bypass).
-/// The new plan's own native processor is silent already, so it takes the values over; emptying
+/// it has by now, without the sound it still held (echoes and tails from before the bypass),
+/// unless it holds it on purpose ([`Processor::holds_sound`]: Freeze). The new plan's own native processor is silent already, so it takes the values over; emptying
 /// the old one's buffers here would take too long (a long impulse response has tens of MB).
 fn start_processor(new: &mut Box<dyn Processor>, old: &mut Box<dyn Processor>) {
     if new.carries_live_state() {
         carry_processor(new, old);
-        new.silence();
+        if !new.holds_sound() {
+            new.silence();
+        }
+    } else if old.holds_sound() {
+        carry_processor(new, old);
     } else if Processor::type_id(new.as_ref()) == Processor::type_id(old.as_ref()) {
         for d in old.descriptors() {
             if let Some(value) = old.param(d.id)
@@ -1136,7 +1140,7 @@ impl Plan {
     ///   this plan was compiled with: an edited volume glides to the new value, an unchanged
     ///   one stays where it is.
     /// - An insert's bypass fades from where it is heard. One that is on again after resting
-    ///   starts from silence, with the parameter values of the running one.
+    ///   starts from silence, with the parameter values of the running one; what Freeze holds stays.
     /// - The master limiter keeps its envelope and lookahead.
     /// - A channel's note stage goes on with the instrument that got its attacks: only when the
     ///   instrument carries over on the same channel. In `old`, [`ChannelNode::moved_to`] then
