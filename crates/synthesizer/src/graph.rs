@@ -381,7 +381,7 @@ impl NodeKind {
         }
     }
 
-    pub fn params(self) -> &'static [ParamSpec] {
+    pub const fn params(self) -> &'static [ParamSpec] {
         use ParamCategory::*;
         match self {
             NodeKind::Osc => {
@@ -471,6 +471,17 @@ impl NodeKind {
         }
     }
 
+    /// [`NodeKind::params`] with the ranges the node has in `scope`: a voice's delay line is
+    /// shorter than the global one. To be used wherever a value is shown or made.
+    pub fn params_in(self, scope: Scope) -> &'static [ParamSpec] {
+        const DELAY: &[ParamSpec] = NodeKind::Delay.params();
+        const VOICE_DELAY: &[ParamSpec] = &[ParamSpec { max: MAX_DELAY_S_VOICE * 1000.0, ..DELAY[0] }, DELAY[1], DELAY[2]];
+        match (self, scope) {
+            (NodeKind::Delay, Scope::Voice) => VOICE_DELAY,
+            _ => self.params(),
+        }
+    }
+
     /// Approximate processing cost in abstract units per sub-block.
     pub fn cost(self) -> u32 {
         match self {
@@ -518,7 +529,15 @@ impl Node {
     }
 
     pub fn param(&self, i: usize) -> f32 {
-        let spec = self.kind.params();
+        self.param_of(self.kind.params(), i)
+    }
+
+    /// The value the node plays in `scope` (a file may hold a longer voice delay).
+    pub fn param_in(&self, scope: Scope, i: usize) -> f32 {
+        self.param_of(self.kind.params_in(scope), i)
+    }
+
+    fn param_of(&self, spec: &[ParamSpec], i: usize) -> f32 {
         match (self.params.get(i), spec.get(i)) {
             (Some(v), Some(s)) if v.is_finite() => v.clamp(s.min, s.max),
             (_, Some(s)) => s.default,
@@ -1124,12 +1143,34 @@ impl Workspace {
 enum NodeState {
     None,
     Osc(BasicOscillator),
-    Noise { rng: DeterministicRng, lp: f32 },
-    Env { env: Adsr, prev_gate: f32 },
-    Lfo { phase: f64, held: f32, rng: DeterministicRng },
-    Math { eval: Evaluator, phase: f64, samples: u64 },
+    Noise {
+        rng: DeterministicRng,
+        lp: f32,
+    },
+    Env {
+        env: Adsr,
+        prev_gate: f32,
+    },
+    Lfo {
+        phase: f64,
+        held: f32,
+        rng: DeterministicRng,
+    },
+    Math {
+        eval: Evaluator,
+        phase: f64,
+        samples: u64,
+    },
     Filter(Svf),
-    Delay { buf: Vec<f32>, head: usize, last: f32 },
+    /// `time_mod`: the time modulation in ms at the start and the end of the next sub-block. The
+    /// read half has no inputs (it may come before what feeds them), so it plays the modulation
+    /// the write half read one sub-block earlier.
+    Delay {
+        buf: Vec<f32>,
+        head: usize,
+        last: f32,
+        time_mod: [f32; 2],
+    },
     Z1(f32),
     Ramp(f32),
 }
@@ -1161,7 +1202,7 @@ impl GraphState {
                 NodeKind::Filter => NodeState::Filter(Svf::new(sample_rate)),
                 NodeKind::Delay => {
                     let len = ((max_delay_s * sample_rate) as usize + FEEDBACK_QUANTUM + SUB_BLOCK).next_power_of_two();
-                    NodeState::Delay { buf: vec![0.0; len], head: 0, last: 0.0 }
+                    NodeState::Delay { buf: vec![0.0; len], head: 0, last: 0.0, time_mod: [0.0; 2] }
                 }
                 NodeKind::Z1 => NodeState::Z1(0.0),
                 NodeKind::ControlToAudio => NodeState::Ramp(0.0),
@@ -1191,10 +1232,11 @@ impl GraphState {
                     *samples = 0;
                 }
                 NodeState::Filter(f) => f.reset(),
-                NodeState::Delay { buf, head, last } => {
+                NodeState::Delay { buf, head, last, time_mod } => {
                     buf.fill(0.0);
                     *head = 0;
                     *last = 0.0;
+                    *time_mod = [0.0; 2];
                 }
                 NodeState::Z1(v) | NodeState::Ramp(v) => *v = 0.0,
                 NodeState::None => {}
@@ -1213,6 +1255,44 @@ impl GraphState {
             }
         }
         d
+    }
+}
+
+/// The delay in samples of a `Delay` node set to `time_ms`, modulation included.
+#[inline(always)]
+fn delay_samples(time_ms: f32, scope: Scope, sr: f32) -> f32 {
+    let max_s = match scope {
+        Scope::Voice => MAX_DELAY_S_VOICE,
+        Scope::Global => MAX_DELAY_S_GLOBAL,
+    };
+    ((time_ms * 0.001).clamp(0.0, max_s) * sr).max(FEEDBACK_QUANTUM as f32)
+}
+
+/// What a `Delay` node plays in a sub-block: `out` from the ring `buf` (a power of two long),
+/// whose first new sample goes to `head`. A moving time glides from one end of `time_mod` to the
+/// other: a step would click.
+#[inline(always)]
+fn read_delay(buf: &[f32], head: usize, time_ms: f32, time_mod: [f32; 2], scope: Scope, sr: f32, out: &mut [f32]) {
+    let mask = buf.len() - 1;
+    let tap = |k: usize, d0: usize, frac: f32| {
+        let pos = (head + k).wrapping_sub(d0);
+        let (a, b) = (buf[pos & mask], buf[pos.wrapping_sub(1) & mask]);
+        a + (b - a) * frac
+    };
+    let [from, to] = time_mod;
+    if from == to {
+        let delay = delay_samples(time_ms + to, scope, sr);
+        let d0 = delay as usize;
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = tap(k, d0, delay - d0 as f32);
+        }
+    } else {
+        let step = (to - from) / out.len() as f32;
+        for (k, o) in out.iter_mut().enumerate() {
+            let delay = delay_samples(time_ms + from + step * (k + 1) as f32, scope, sr);
+            let d0 = delay as usize;
+            *o = tap(k, d0, delay - d0 as f32);
+        }
     }
 }
 
@@ -1536,45 +1616,39 @@ fn exec_step(g: &CompiledGraph, step: &Step, state: &mut GraphState, ws: &mut Wo
         }
         (NodeKind::Delay, StepKind::Node) => {
             // read: at least FEEDBACK_QUANTUM samples behind the head
-            let NodeState::Delay { buf, head, .. } = &state.nodes[step.node] else { return };
-            let mask = buf.len() - 1;
-            let max_s = match g.scope {
-                Scope::Voice => MAX_DELAY_S_VOICE,
-                Scope::Global => MAX_DELAY_S_GLOBAL,
-            };
-            let time_s = (node.param(0) * 0.001).clamp(0.0, max_s);
-            let delay = (time_s * sr).max(FEEDBACK_QUANTUM as f32).min((buf.len() - SUB_BLOCK - 1) as f32);
+            let NodeState::Delay { buf, head, time_mod, .. } = &state.nodes[step.node] else { return };
             if let Some(o) = out_audio!(0) {
-                let d0 = delay.floor() as usize;
-                let frac = delay - d0 as f32;
-                for k in 0..n {
-                    let pos = (*head + k).wrapping_sub(d0);
-                    let a = buf[pos & mask];
-                    let b = buf[pos.wrapping_sub(1) & mask];
-                    ws.audio[o][k] = a + (b - a) * frac;
-                }
+                read_delay(buf, *head, node.param_in(g.scope, 0), *time_mod, g.scope, sr, &mut ws.audio[o][..n]);
             }
         }
         (NodeKind::Delay, StepKind::DelayWrite) => {
+            let time_in = ctrl_value(step.inputs[1], ws, node);
             let fb_mod = ctrl_value(step.inputs[2], ws, node);
             audio_into(step.inputs[0], ws, &mut tmp, n);
-            let NodeState::Delay { buf, head, last } = &mut state.nodes[step.node] else { return };
+            let NodeState::Delay { buf, head, last, time_mod } = &mut state.nodes[step.node] else { return };
             let mask = buf.len() - 1;
             let fb = (node.param(1) + fb_mod * 0.5).clamp(0.0, MAX_FEEDBACK);
-            let max_s = match g.scope {
-                Scope::Voice => MAX_DELAY_S_VOICE,
-                Scope::Global => MAX_DELAY_S_GLOBAL,
-            };
-            let delay = ((node.param(0) * 0.001).clamp(0.0, max_s) * sr).max(FEEDBACK_QUANTUM as f32) as usize;
+            let (time_ms, depth_ms) = (node.param_in(g.scope, 0), node.param_in(g.scope, 2));
+            let modulated = depth_ms > 0.0 && matches!(step.inputs[1], Src::Ctrl(_));
+            // internal feedback repeats what the output produced (all of it older than this
+            // sub-block); without modulation at whole samples, as interpolating dulls each repeat
+            if modulated {
+                read_delay(buf, *head, time_ms, *time_mod, g.scope, sr, &mut tmp2[..n]);
+            } else {
+                let delay = delay_samples(time_ms, g.scope, sr) as usize;
+                for (k, back) in tmp2.iter_mut().enumerate().take(n) {
+                    *back = buf[(*head + k).wrapping_sub(delay) & mask];
+                }
+            }
             for k in 0..n {
-                // internal feedback reads the same delayed sample the output produced
-                let delayed = buf[(*head + k).wrapping_sub(delay) & mask];
-                let v = tmp[k] + fb * fast_tanh(delayed);
+                let v = tmp[k] + fb * fast_tanh(tmp2[k]);
                 let v = if v.is_finite() { v.clamp(-8.0, 8.0) } else { 0.0 };
                 buf[(*head + k) & mask] = v;
                 *last = v;
             }
             *head = (*head + n) & mask;
+            let next = if modulated { time_in * depth_ms } else { 0.0 };
+            *time_mod = [time_mod[1], if next.is_finite() { next } else { 0.0 }];
         }
         (NodeKind::Shaper, _) => {
             let dmod = ctrl_value(step.inputs[1], ws, node);
@@ -1675,13 +1749,13 @@ fn exec_step(g: &CompiledGraph, step: &Step, state: &mut GraphState, ws: &mut Wo
 
 /// Perturb node parameters in their perceptual domain, honouring category locks.
 pub fn mutate_params(g: &mut Graph, amount: f32, rng: &mut DeterministicRng, locked: &dyn Fn(ParamCategory) -> bool) {
-    for sub in [&mut g.voice, &mut g.global] {
+    for (scope, sub) in [(Scope::Voice, &mut g.voice), (Scope::Global, &mut g.global)] {
         for node in &mut sub.nodes {
-            for (i, spec) in node.kind.params().iter().enumerate() {
+            for (i, spec) in node.kind.params_in(scope).iter().enumerate() {
                 if locked(spec.category) || !rng.chance(f64::from(amount) * 0.6) {
                     continue;
                 }
-                let cur = node.param(i);
+                let cur = node.param_in(scope, i);
                 let v = if !spec.labels.is_empty() {
                     if amount > 0.5 && rng.chance(0.3) { rng.below(spec.labels.len() as u32) as f32 } else { cur }
                 } else if spec.log {
@@ -1704,11 +1778,11 @@ pub fn keep_params(g: &mut Graph, from: Option<&Graph>, kept: &dyn Fn(ParamCateg
     for (scope, sub) in [(Scope::Voice, &mut g.voice), (Scope::Global, &mut g.global)] {
         for (ni, node) in sub.nodes.iter_mut().enumerate() {
             let own = from.and_then(|f| f.sub(scope).nodes.get(ni));
-            let specs = node.kind.params();
+            let specs = node.kind.params_in(scope);
             // values the node does not store read as their defaults: keep it so
             node.params.extend(specs.iter().skip(node.params.len()).map(|spec| spec.default));
             for (pi, spec) in specs.iter().enumerate().filter(|(_, spec)| kept(spec.category)) {
-                node.params[pi] = own.map_or(spec.default, |n| n.param(pi));
+                node.params[pi] = own.map_or(spec.default, |n| n.param_in(scope, pi));
             }
         }
     }
@@ -1722,8 +1796,8 @@ fn spec_len(kind: NodeKind) -> usize {
 pub fn morph_params(corners: &[&Graph], weights: &[f32], out: &mut Graph) {
     for (scope, sub) in [(Scope::Voice, &mut out.voice), (Scope::Global, &mut out.global)] {
         for (ni, node) in sub.nodes.iter_mut().enumerate() {
-            for (pi, spec) in node.kind.params().iter().enumerate() {
-                let values: Vec<f32> = corners.iter().map(|c| c.sub(scope).nodes.get(ni).map(|n| n.param(pi)).unwrap_or(spec.default)).collect();
+            for (pi, spec) in node.kind.params_in(scope).iter().enumerate() {
+                let values: Vec<f32> = corners.iter().map(|c| c.sub(scope).nodes.get(ni).map(|n| n.param_in(scope, pi)).unwrap_or(spec.default)).collect();
                 let v = if !spec.labels.is_empty() {
                     let (mut best, mut bw) = (values[0], -1.0);
                     for (v, w) in values.iter().zip(weights) {
