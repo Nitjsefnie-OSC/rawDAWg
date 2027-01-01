@@ -54,10 +54,12 @@ pub struct ChannelNode {
     /// `built_at` stay the old instrument's (review 6404863106).
     pub releases_from: u64,
     pub gain: Smoother,
-    pub pan_l: f32,
-    pub pan_r: f32,
+    pub pan_l: Smoother,
+    pub pan_r: Smoother,
     pub mute: bool,
     pub solo: bool,
+    /// 1 while mute and solo let the channel play, else 0 ([`gate`]).
+    pub gate: Smoother,
     pub mixer_index: usize,
     /// Peak meter of the last block (copied to status).
     pub peak: f32,
@@ -86,9 +88,16 @@ pub struct MixerNode {
     pub id: MixerChannelId,
     pub name: String,
     pub gain: Smoother,
-    pub pan_l: f32,
-    pub pan_r: f32,
+    pub pan_l: Smoother,
+    pub pan_r: Smoother,
     pub mute: bool,
+    /// 1 while mute and solo let the strip play, else 0 ([`gate`]).
+    pub gate: Smoother,
+    /// The same for what reaches its output: a strip that only feeds a soloed one's sidechain
+    /// plays, but not into the mix.
+    pub output_gate: Smoother,
+    /// The same for the audio clips playing into it ([`Plan::plays_all`]).
+    pub clip_gate: Smoother,
     pub output_index: Option<usize>,
     pub buffer: AudioBuffer,
     pub peak_l: f32,
@@ -224,6 +233,8 @@ pub struct SendNode {
     /// What makes this send the same edge in another plan (indices may differ between plans).
     pub key: SendKey,
     pub gain: Smoother,
+    /// 1 while solo lets the send deliver, else 0 ([`gate`]).
+    pub gate: Smoother,
     pub pre_fader: bool,
     pub sidechain: bool,
     pub comp_frames: usize,
@@ -362,8 +373,21 @@ pub fn slot_layout(project: &Project) -> Vec<InstanceId> {
     v
 }
 
-fn pan_gains(pan: rawdawg_types::units::Pan) -> (f32, f32) {
-    pan.equal_power_gains()
+/// The left and right gain of a pan position; a changed one is glided to, as a fader's.
+fn pan_gains(pan: rawdawg_types::units::Pan, sample_rate: f64) -> (Smoother, Smoother) {
+    let (l, r) = pan.equal_power_gains();
+    (Smoother::new(l, 0.01, sample_rate as f32), Smoother::new(r, 0.01, sample_rate as f32))
+}
+
+/// What mute or solo opens and shuts, as a gain that glides between 0 and 1 when a plan changes
+/// it: cut in the middle of a wave, the sound would click.
+fn gate(open: bool, sample_rate: f64) -> Smoother {
+    Smoother::new(if open { 1.0 } else { 0.0 }, 0.01, sample_rate as f32)
+}
+
+/// The gate lets nothing through, and no fade is running.
+pub(crate) fn is_shut(gate: &Smoother) -> bool {
+    gate.is_settled() && gate.target() == 0.0
 }
 
 /// Stable in-process fingerprint of an instance's committed state.
@@ -698,7 +722,7 @@ pub fn compile_with(
     let mut slot_instances: Vec<InstanceId> = project.channels.iter().map(|c| c.instrument.id).collect();
     let mut mixer = Vec::with_capacity(project.mixer.channels.len());
     for (mi, m) in project.mixer.channels.iter().enumerate() {
-        let (pl, pr) = pan_gains(m.pan);
+        let (pl, pr) = pan_gains(m.pan, sr);
         let mut inserts = Vec::with_capacity(m.inserts.len());
         for (ii, inst) in m.inserts.iter().enumerate() {
             let owner = format!("{} / {}", m.name, inst.display_name);
@@ -759,6 +783,7 @@ pub fn compile_with(
                     target_index,
                     key,
                     gain: Smoother::new(snd.level_db.to_linear() as f32, 0.01, sr as f32),
+                    gate: gate(true, sr),
                     pre_fader: snd.tap == rawdawg_project::SendTap::PreFader,
                     sidechain: snd.sidechain,
                     comp_frames: 0,
@@ -775,6 +800,9 @@ pub fn compile_with(
             pan_l: pl,
             pan_r: pr,
             mute: m.mute,
+            gate: gate(true, sr),
+            output_gate: gate(true, sr),
+            clip_gate: gate(true, sr),
             output_index: m.output_id.and_then(|o| project.mixer.channels.iter().position(|c| c.id == o)),
             buffer: AudioBuffer::new(2, max_frames),
             peak_l: 0.0,
@@ -844,7 +872,7 @@ pub fn compile_with(
         if !carry_over && let Some(s) = sender {
             table_senders.push((c.instrument.id, s));
         }
-        let (pl, pr) = pan_gains(c.pan);
+        let (pl, pr) = pan_gains(c.pan, sr);
         let mixer_index = project.mixer.channels.iter().position(|m| m.id == c.mixer_id).ok_or_else(|| CompileError::Invalid("channel routed to missing mixer channel".into()))?;
         channels.push(ChannelNode {
             id: c.id,
@@ -860,6 +888,7 @@ pub fn compile_with(
             pan_r: pr,
             mute: c.mute,
             solo: c.solo,
+            gate: gate(true, sr),
             mixer_index,
             peak: 0.0,
             latency: 0,
@@ -965,7 +994,25 @@ pub fn compile_with(
             }
         }
     }
-    let plays_all = project.mixer.channels.iter().zip(&solo_feed).map(|(m, feed)| !any_solo || m.solo || *feed).collect();
+    let plays_all: Vec<bool> = project.mixer.channels.iter().zip(&solo_feed).map(|(m, feed)| !any_solo || m.solo || *feed).collect();
+    // what mute and solo let through
+    for ch in channels.iter_mut() {
+        ch.gate = gate(!ch.mute && (ch.solo || plays_all[ch.mixer_index]), sr);
+    }
+    for (mi, node) in mixer.iter_mut().enumerate() {
+        let audible = !any_solo || solo_mixer[mi];
+        // a sidechain dependency of a soloed node keeps running; only its deliveries are gated:
+        // its sidechain sends reach soloed and feeding nodes, all else feeding nodes only, never
+        // the mix
+        let feed = !audible && solo_feed[mi];
+        node.gate = gate(!node.mute && (audible || feed), sr);
+        node.output_gate = gate(audible || (feed && node.output_index.is_some_and(|o| solo_feed[o])), sr);
+        node.clip_gate = gate(plays_all[mi], sr);
+        for snd in node.sends.iter_mut() {
+            let t = snd.target_index;
+            snd.gate = gate(audible || (feed && (solo_feed[t] || (snd.sidechain && solo_mixer[t]))), sr);
+        }
+    }
     let tempo = project.tempo_map().map_err(|e| CompileError::Invalid(e.to_string()))?;
     let meter = project.meter_map().map_err(|e| CompileError::Invalid(e.to_string()))?;
     let pattern_schedule =
@@ -1048,7 +1095,8 @@ impl Plan {
 
     /// An empty plan (no channels) used before the first compile and in no-project states.
     pub fn empty(rate: SampleRate, max_frames: usize) -> Self {
-        let sr = rate.as_f64() as f32;
+        let sr = rate.as_f64();
+        let (pan_l, pan_r) = pan_gains(rawdawg_types::units::Pan::CENTER, sr);
         Self {
             revision: 0,
             commands_before: 0,
@@ -1058,10 +1106,13 @@ impl Plan {
             mixer: vec![MixerNode {
                 id: MixerChannelId::nil(),
                 name: "Master".into(),
-                gain: Smoother::new(1.0, 0.01, sr),
-                pan_l: std::f32::consts::FRAC_1_SQRT_2,
-                pan_r: std::f32::consts::FRAC_1_SQRT_2,
+                gain: Smoother::new(1.0, 0.01, sr as f32),
+                pan_l,
+                pan_r,
                 mute: false,
+                gate: gate(true, sr),
+                output_gate: gate(true, sr),
+                clip_gate: gate(true, sr),
                 output_index: None,
                 buffer: AudioBuffer::new(2, max_frames),
                 peak_l: 0.0,
@@ -1079,7 +1130,7 @@ impl Plan {
             }],
             mixer_order: vec![0],
             master_index: 0,
-            master_limiter: PeakLimiter::new(sr, 0.001, 0.05, rawdawg_dsp::math::db_to_lin(-0.3)),
+            master_limiter: PeakLimiter::new(sr as f32, 0.001, 0.05, rawdawg_dsp::math::db_to_lin(-0.3)),
             master_protection: true,
             scratch: AudioBuffer::new(2, max_frames),
             pattern_schedule: Schedule::default(),
@@ -1165,6 +1216,7 @@ impl Plan {
     /// - An insert's bypass fades from where it is heard. One that is on again after resting
     ///   starts from silence, with the parameter values of the running one; what Freeze holds stays.
     /// - The master limiter keeps its envelope and lookahead.
+    /// - Pan and the gates of mute and solo glide on as the gains do.
     /// - A channel's note stage goes on with the instrument that got its attacks: only when the
     ///   instrument carries over on the same channel. In `old`, [`ChannelNode::moved_to`] then
     ///   names the channel's index here (`u16::MAX` for every other), so the engine keeps the
@@ -1202,6 +1254,9 @@ impl Plan {
                 prev.moved_to = ni as u16;
             }
             node.gain.continue_from(&prev.gain);
+            node.pan_l.continue_from(&prev.pan_l);
+            node.pan_r.continue_from(&prev.pan_r);
+            node.gate.continue_from(&prev.gate);
             if node.comp_frames == prev.comp_frames {
                 std::mem::swap(&mut node.comp, &mut prev.comp);
             }
@@ -1211,9 +1266,14 @@ impl Plan {
             let Some(pi) = old.mixer.iter().position(|o| o.id == id) else { continue };
             let (node, prev) = (&mut self.mixer[mi], &mut old.mixer[pi]);
             node.gain.continue_from(&prev.gain);
+            node.pan_l.continue_from(&prev.pan_l);
+            node.pan_r.continue_from(&prev.pan_r);
+            node.gate.continue_from(&prev.gate);
             if node.comp_frames == prev.comp_frames {
                 std::mem::swap(&mut node.comp, &mut prev.comp);
             }
+            node.output_gate.continue_from(&prev.output_gate);
+            node.clip_gate.continue_from(&prev.clip_gate);
             if let (Some(c), Some(p)) = (&mut node.clips, &mut prev.clips)
                 && c.comp_frames == p.comp_frames
             {
@@ -1252,6 +1312,7 @@ impl Plan {
                     std::cmp::Ordering::Equal => {
                         let (send, p) = (&mut node.sends[k], &mut prev.sends[j]);
                         send.gain.continue_from(&p.gain);
+                        send.gate.continue_from(&p.gate);
                         if send.comp_frames == p.comp_frames {
                             std::mem::swap(&mut send.comp, &mut p.comp);
                         }
