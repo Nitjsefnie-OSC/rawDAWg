@@ -715,6 +715,93 @@ fn stereo_kit(keys: &[(u8, usize, i16, i16)]) -> Arc<sf2::SoundFont> {
     Arc::new(sf2::parse(&sf2::build_fixture("Kit", 0, 0, &samples, &zones)).unwrap())
 }
 
+/// A preset gives each of its instruments the keys and velocities it plays, within the
+/// instrument's own.
+#[test]
+fn a_presets_zones_choose_the_instruments_by_key_and_velocity() {
+    // the fixture's preset plays one instrument: A4 and A5 at a velocity of 64 and more, another
+    // sample below it. Here two zones play it, each over a part of the keyboard or of the velocities
+    let range = |lo: u8, hi: u8| i16::from_le_bytes([lo, hi]);
+    let layers = |zones: &[&[(Gen, i16)]], pitch: u8, velocity: f32| {
+        let mut font = (*fixture_font()).clone();
+        let zone = font.presets[0].zones[0].clone();
+        font.presets[0].zones = zones
+            .iter()
+            .map(|ranges| {
+                let mut z = zone.clone();
+                z.generators.retain(|(g, _)| *g != Gen::KeyRange as u16 && *g != Gen::VelRange as u16);
+                z.generators.extend(ranges.iter().map(|(g, v)| (*g as u16, *v)));
+                z
+            })
+            .collect();
+        let mut p = Sf2Player::new(Sf2Patch::default(), Some(Arc::new(font)));
+        p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        run(&mut p, 256, 256, &[(0, TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, pitch, velocity))]);
+        (p.active_voice_count(), p.unmapped_notes)
+    };
+    // keys 0 to 60, and 60 to 72: one plays below the overlap, two in it, none above
+    let keys: &[&[(Gen, i16)]] = &[&[(Gen::KeyRange, range(0, 60))], &[(Gen::KeyRange, range(60, 72))]];
+    assert_eq!([0, 59, 60, 61, 72, 73, 127].map(|k| layers(keys, k, 1.0)), [(1, 0), (1, 0), (2, 0), (1, 0), (1, 0), (0, 1), (0, 1)]);
+    // velocities 80 to 100, and 100 to 127
+    let velocities: &[&[(Gen, i16)]] = &[&[(Gen::VelRange, range(80, 100))], &[(Gen::VelRange, range(100, 127))]];
+    assert_eq!([1, 79, 80, 100, 101, 127].map(|v| layers(velocities, 69, v as f32 / 127.0)), [(0, 1), (0, 1), (1, 0), (2, 0), (1, 0), (1, 0)]);
+}
+
+/// Issue #164: every note-on allocated its list of layers on the audio thread.
+#[test]
+fn the_sf2_player_allocates_nothing_whatever_it_is_sent() {
+    // twelve layers on one key, of an exclusive class; the keys below play one, those above none
+    let layer = |key_lo, key_hi, class| FixtureZone {
+        sample: 0,
+        key_lo,
+        key_hi,
+        vel_lo: 0,
+        vel_hi: 127,
+        loop_mode: 1,
+        extra: vec![(Gen::ExclusiveClass as u16, class), (Gen::ReleaseVolEnv as u16, 1200)],
+    };
+    let zones: Vec<FixtureZone> = (0..12).map(|_| layer(69, 69, 1)).chain([layer(0, 68, 0)]).collect();
+    let sample = FixtureSample { name: "a4", data: sine_i16(44_100, 100), rate: 44_100, root: 69, loop_start: 100, loop_end: 44_000 };
+    let font = Arc::new(sf2::parse(&sf2::build_fixture("Layers", 0, 0, &[sample], &zones)).unwrap());
+    let key = EventSource::TypingKeyboard;
+    let ev = |kind| TimedEvent::new(0, key, 0, kind);
+    let cc = |cc, value| ev(EventKind::Control { cc, value });
+    let param = |id, value| ev(EventKind::Param { id: rawdawg_types::ParamId(id), value });
+    use rawdawg_sampler::sf2_player::{P_BEND, P_GAIN, P_PRESET};
+    // (more voices than one note's layers, and fewer)
+    for (max_voices, layers) in [(32, 12), (4, 8)] {
+        let mut p = Sf2Player::new(Sf2Patch { max_voices, ..Sf2Patch::default() }, Some(font.clone()));
+        p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+        let transport = TransportView::stopped(SR);
+        // (every step plays a block of its own, and says which one allocated)
+        let steps: [(&str, Vec<TimedEvent>); 12] = [
+            ("nothing", vec![]),
+            ("a note of many layers", vec![on(1, 69)]),
+            ("the same key again, which ends them", vec![on(2, 69)]),
+            ("notes of one layer", vec![on(3, 60), on(4, 64)]),
+            ("a key with no zone", vec![on(5, 100)]),
+            ("its release, a choke", vec![off(3, 60), ev(EventKind::NoteChoke { note_id: 4, pitch: 64 })]),
+            ("the pedal, and a release under it", vec![cc(64, 1.0), off(2, 69), cc(64, 0.0)]),
+            ("bend and parameters", vec![ev(EventKind::PitchBend { value: 0.5 }), param(P_GAIN, 0.5), param(P_BEND, 0.5), param(P_PRESET, 1.0)]),
+            ("a program the font does not have", vec![on(6, 69)]),
+            ("All Notes Off, All Sound Off, Reset All Controllers", vec![cc(123, 0.0), on(7, 69), cc(120, 0.0), cc(121, 0.0)]),
+            ("the engine's cancellations", vec![on(8, 69), ev(EventKind::AllNotesOff { source: Some(key) }), on(9, 69), ev(EventKind::AllNotesOff { source: None })]),
+            ("a reset, and a last note", vec![ev(EventKind::Reset), on(10, 69)]),
+        ];
+        for (what, events) in &steps {
+            let (_, allocs) = measure_rt(|| {
+                let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+                p.process(&mut ProcessContext { audio: AudioBlock::output_only(256, &mut outs), events, transport: &transport });
+            });
+            assert_eq!(allocs, 0, "{max_voices} voices, {what}");
+        }
+        assert_eq!(p.unmapped_notes, 1);
+        assert_eq!(p.active_voice_count(), layers, "{max_voices} voices: the last note's layers");
+        assert!(peak(&l) > 0.05, "and they sound");
+    }
+}
+
 /// Issue #160: each layer of a note ended the ones before it when they share an exclusive class,
 /// so a stereo hi-hat sounded on one side only.
 #[test]
