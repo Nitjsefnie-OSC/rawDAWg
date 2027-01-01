@@ -19,6 +19,11 @@ impl FolderId {
         Self::of(dir, &md).ok()
     }
 
+    /// The file system the folder is on. (On Unix its device number, which can change with a restart.)
+    pub(crate) fn volume(&self) -> u64 {
+        self.volume
+    }
+
     /// The identity of `dir`, whose metadata `md` says it is a folder. Nothing is read from it:
     /// on Unix the metadata holds the identity; on Windows the folder is opened for its
     /// attributes only (also a folder that may be written into but not listed).
@@ -48,6 +53,29 @@ impl FolderId {
     #[cfg(not(any(unix, windows)))]
     fn of(_dir: &Path, _md: &std::fs::Metadata) -> std::io::Result<FolderId> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+/// What tells a folder from every other one, whatever its name and what is in it: a copy of it, its restored
+/// backup or a file system's snapshot is another folder. It stays the same when the computer restarts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Born {
+    /// The file system it is on. (A device number can change with a restart: only for comparing now.)
+    pub volume: u64,
+    /// Its number there. One that is deleted gives its number to a later one, so it does not do alone.
+    pub index: u64,
+    /// When it was made (ns since 1970), which no copy takes along on Unix, and on Windows not with the
+    /// number.
+    pub made_ns: u128,
+}
+
+impl Born {
+    /// `None` when there is no folder at `dir`, or the file system does not tell.
+    pub(crate) fn of(dir: &Path) -> Option<Born> {
+        let md = std::fs::metadata(dir).ok().filter(std::fs::Metadata::is_dir)?;
+        let FolderId { volume, index } = FolderId::of(dir, &md).ok()?;
+        let made_ns = md.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        Some(Born { volume, index, made_ns })
     }
 }
 

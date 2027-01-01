@@ -518,7 +518,8 @@ impl App {
         let project_to_open = opts.open.clone().filter(|_| preset_to_import.is_none()).map(|p| crate::prefs::absolute(&p));
         // locked first, then read under that lock (as File › Open does): what this session edits is
         // the project in the folder it holds
-        let (project, project_path, mut status_line, startup_lock) = match project_to_open.as_deref().map(|p| open_at_start(p, &|| {})) {
+        let unsaved_root = opts.recovery_dir.clone().or_else(|| directories::ProjectDirs::from("", "", rawdawg_types::PACKAGE_NAME).map(|d| d.data_dir().join("unsaved")));
+        let (project, project_path, mut status_line, startup_lock) = match project_to_open.as_deref().map(|p| open_at_start(p, unsaved_root.as_deref(), &|| {})) {
             Some(StartupOpen { project, dir: Some(dir), status, lock }) => {
                 prefs.remember_project(dir.clone());
                 (project, Some(dir), status, lock)
@@ -529,7 +530,6 @@ impl App {
         // edits of an opened project are numbered after its saved revision and its autosaves (crash recovery)
         let start_revision = project.revision.max(project_path.as_deref().map_or(0, rawdawg_project::persist::highest_autosave_revision));
         let autosave_enabled = opts.ui_preset.is_none() && opts.screenshot.is_none();
-        let unsaved_root = opts.recovery_dir.clone().or_else(|| directories::ProjectDirs::from("", "", rawdawg_types::PACKAGE_NAME).map(|d| d.data_dir().join("unsaved")));
         let device_id = opts.device.clone().or(prefs.audio_device_id.clone());
         // ASIO drivers are third-party code loaded just to be listed: only when ASIO is in use
         // (otherwise when the user chooses ASIO or presses Rescan in Settings)
@@ -757,6 +757,9 @@ impl App {
             }
             app.notice_leftovers(&dir);
             app.files.last_autosave = Some(std::time::Instant::now());
+            // its takes that a crash left out, as when it is opened later
+            app.files.takes_owed = app.files.lock.is_some() && app.files.read_only.is_none() && app.autosave_enabled;
+            app.settle_takes();
         }
         // never-saved projects of an earlier session that ended without closing: now, or once
         // the opened project's own offer is answered
@@ -1219,8 +1222,12 @@ impl App {
     /// Folder that holds this project's managed assets; unsaved projects get a
     /// per-user working folder so imports never depend on naming the project first.
     pub(crate) fn working_dir(&mut self) -> Option<PathBuf> {
-        if let Some(p) = &self.project_path {
-            return Some(p.clone());
+        if let Some(p) = self.project_path.clone() {
+            if let Some(why) = self.not_ours(&p) {
+                self.status_line = why;
+                return None;
+            }
+            return Some(p);
         }
         // a never-saved project keeps its media in its per-user folder (Save still asks where)
         let dir = self.unsaved_dir()?;
@@ -1234,15 +1241,25 @@ impl App {
                 }
             }
         }
+        if let Some(why) = self.not_ours(&dir) {
+            self.status_line = why;
+            return None;
+        }
         // the committed project, as an autosave (`History::committed`): an open gesture's preview
         // is no edit, and this manifest is offered for recovery like one
         let committed = self.history.committed(&self.project);
-        if rawdawg_project::save_project_dir(&dir, &committed).is_err() {
+        if let Err(e) = rawdawg_project::save_project_dir(&dir, &committed) {
+            self.status_line = format!("The working folder {} cannot be written ({e}); use Save As", dir.display());
             return None;
         }
         self.project_path = Some(dir.clone());
         self.status_line = format!("Working folder {}", dir.display());
         Some(dir)
+    }
+
+    /// What to say when [`Self::working_dir`] had no folder: its own reason, if it gave one.
+    pub(crate) fn why_no_folder(&self, for_what: &str) -> String {
+        if self.status_line.is_empty() { format!("No writable folder for {for_what}") } else { self.status_line.clone() }
     }
 
     /// Import a WAV/FLAC/MP3 as a sampler channel or an .sf2 as a SoundFont channel.
@@ -1411,7 +1428,8 @@ impl App {
         if self.held_for_saving() || self.import_waits_for_an_edit() {
             return Err(self.status_line.clone());
         }
-        let dir = self.working_dir().ok_or("No writable folder for assets")?;
+        self.status_line.clear();
+        let Some(dir) = self.working_dir() else { return Err(self.why_no_folder("assets")) };
         let asset = self.import_media(&dir, path).map_err(|e| format!("Import failed: {e}"))?;
         let id = asset.id.to_string();
         if self.project.assets.iter().all(|a| a.id != asset.id) {
@@ -1424,8 +1442,9 @@ impl App {
         if self.held_for_saving() || self.import_waits_for_an_edit() {
             return;
         }
+        self.status_line.clear();
         let Some(dir) = self.working_dir() else {
-            self.status_line = "No writable folder for assets".into();
+            self.status_line = self.why_no_folder("assets");
             return;
         };
         let asset = match self.import_media(&dir, path) {
@@ -3318,14 +3337,14 @@ struct StartupOpen {
 /// Open the project at `p` (its folder, `project.json` or marker) at startup: its lock is taken
 /// first and the project read under it, so a writable session edits the project in the folder
 /// it holds (no other rawDAWg can replace it once locked). `before_load` runs in between (tests).
-fn open_at_start(p: &std::path::Path, before_load: &dyn Fn()) -> StartupOpen {
+fn open_at_start(p: &std::path::Path, unsaved_root: Option<&std::path::Path>, before_load: &dyn Fn()) -> StartupOpen {
     let failed = |e: &dyn std::fmt::Display| StartupOpen { project: default_project(), dir: None, status: format!("Could not open {}: {e}", p.display()), lock: None };
     // the folder, also when started on its project.json or project.rawdawg marker
-    let dir = match rawdawg_project::persist::resolve_project_dir(p) {
-        Ok(d) => crate::prefs::absolute(&d),
+    let dir = match App::project_dir(unsaved_root, p) {
+        Ok(d) => d,
         Err(e) => return failed(&e),
     };
-    let lock = rawdawg_project::lock::ProjectLock::acquire(&dir, false);
+    let lock = App::lock_project(unsaved_root, &dir, false);
     before_load();
     match rawdawg_project::load_project_dir(&dir) {
         Ok(project) => StartupOpen { project, status: format!("Opened {}", dir.display()), dir: Some(dir), lock: Some(lock) },
@@ -3446,6 +3465,7 @@ impl App {
         self.poll_midi();
         self.poll_record();
         self.poll_audio_take();
+        self.place_finished_takes();
         self.sample_input_meter();
         self.commit_quiet_midi_changes();
         automation::poll_capture(self);
@@ -3582,6 +3602,7 @@ impl App {
             self.save_project_checked();
         }
         recording::latency_window(self, ui.ctx());
+        recording::refused_takes_window(self, ui.ctx());
         if self.show_help {
             let mut open = self.show_help;
             egui::Window::new("User guide").open(&mut open).default_size([640.0, 520.0]).resizable(true).show(ui.ctx(), |ui| {

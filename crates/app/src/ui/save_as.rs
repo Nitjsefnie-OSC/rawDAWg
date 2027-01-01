@@ -7,7 +7,7 @@ use super::App;
 use super::file_browser::{self, EntryKind, TargetInfo, TargetState};
 use super::file_window::{self, Answered, Browser, ListEvent, StartAt, WaitAnswer, modified_label, project_stem};
 use crate::theme;
-use rawdawg_project::replace::{ReplaceCheck, check_replace};
+use rawdawg_project::replace::{ReplaceCheck, check_replace_beside};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -102,6 +102,13 @@ impl SaveAsState {
     pub fn go(&mut self, dir: PathBuf) {
         self.browser.go(dir);
         self.left_folder();
+    }
+
+    /// Wait for the answer of [`ask_replace`], if it was asked.
+    #[cfg(test)]
+    pub fn take_replace_answer_for_tests(&mut self) -> Option<ReplaceCheck> {
+        let (_, _, rx) = self.replace_job.take()?;
+        Some(rx.recv().unwrap().unwrap().0)
     }
 
     /// Read the shown folder again.
@@ -314,12 +321,12 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context, just_opened: bool) {
 /// Check (on a worker thread: the project is read) whether the project at `target` may be
 /// replaced; `poll_replace_check` asks once the answer is there.
 pub(crate) fn ask_replace(app: &mut App, target: PathBuf, changed: bool) {
-    let src = app.project_path.clone();
+    let (src, area) = (app.project_path.clone(), app.unsaved_root.clone());
     let stem = app.files.save_as.name.clone();
     let (tx, rx) = mpsc::channel();
     let t = target.clone();
     let started = std::thread::Builder::new().name("rawdawg-replace-check".into()).spawn(move || {
-        let answer = check_replace(src.as_deref(), &t)
+        let answer = check_replace_beside(area.as_deref(), src.as_deref(), &t)
             .map(|check| {
                 let free = file_browser::alternative(&stem, &t);
                 (check, free)

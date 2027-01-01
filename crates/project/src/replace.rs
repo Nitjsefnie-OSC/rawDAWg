@@ -108,10 +108,17 @@ fn entry_parent(path: &Path) -> Option<&Path> {
 /// Whether `dst` may be replaced by the project open from `src` (None: never saved). Takes the
 /// target's lock on success; the confirmation keeps it.
 pub fn check_replace(src: Option<&Path>, dst: &Path) -> Result<ReplaceCheck, ReplaceRefusal> {
-    check_replace_with(src, dst, &|p| fs::canonicalize(p), &volume_has_trash)
+    check_replace_beside(None, src, dst)
+}
+
+/// [`check_replace`], where the target may be one of the folders in the never-saved projects' `area`
+/// ([`ProjectLock::acquire_beside`]).
+pub fn check_replace_beside(area: Option<&Path>, src: Option<&Path>, dst: &Path) -> Result<ReplaceCheck, ReplaceRefusal> {
+    check_replace_with(area, src, dst, &|p| fs::canonicalize(p), &volume_has_trash)
 }
 
 fn check_replace_with(
+    area: Option<&Path>,
     src: Option<&Path>,
     dst: &Path,
     canonicalize: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
@@ -147,7 +154,7 @@ fn check_replace_with(
     }
     // the lock first, then one read of the manifest: what the question shows and what the swap
     // later checks against are the same bytes
-    let lock = ProjectLock::acquire(dst, false).map_err(|e| match e {
+    let lock = ProjectLock::acquire_beside(area, dst, false).map_err(|e| match e {
         crate::lock::LockError::Held(info) => ReplaceRefusal::OpenElsewhere(info),
         e => ReplaceRefusal::LockFailed(e.to_string()),
     })?;
@@ -2621,7 +2628,7 @@ mod tests {
         //    (e.g. a Windows fixed volume mounted only at C:\Mount\Data\ with no drive letter,
         //    where GetFinalPathNameByHandleW returns ERROR_PATH_NOT_FOUND): refused before taking
         //    the target lock, and both projects stay intact on disk.
-        let r = check_replace_with(Some(&inner), &outer, &not_found, &allow_volume);
+        let r = check_replace_with(None, Some(&inner), &outer, &not_found, &allow_volume);
         assert!(matches!(&r, Err(ReplaceRefusal::UnresolvedPath(p, _)) if p == &outer), "{:?}", r.err());
         assert!(ProjectLock::read(&outer).is_none(), "target lock not taken before resolving paths");
         assert!(ProjectLock::read(&inner).is_none());
@@ -2632,7 +2639,7 @@ mod tests {
         let src_fails = |p: &Path| {
             if p == inner { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) } else { fs::canonicalize(p) }
         };
-        let r = check_replace_with(Some(&inner), &outer, &src_fails, &allow_volume);
+        let r = check_replace_with(None, Some(&inner), &outer, &src_fails, &allow_volume);
         assert!(matches!(&r, Err(ReplaceRefusal::UnresolvedPath(p, _)) if p == &inner), "{:?}", r.err());
         assert!(ProjectLock::read(&outer).is_none());
         assert_eq!(load_project_dir(&outer).unwrap().name, "Outer");
@@ -2640,10 +2647,10 @@ mod tests {
 
         // 3. Reverse nesting (Outer open, Inner targeted) and never-saved (src = None) when
         //    canonicalization fails: both refused before taking any lock.
-        let r = check_replace_with(Some(&outer), &inner, &not_found, &allow_volume);
+        let r = check_replace_with(None, Some(&outer), &inner, &not_found, &allow_volume);
         assert!(matches!(&r, Err(ReplaceRefusal::UnresolvedPath(p, _)) if p == &inner), "{:?}", r.err());
         assert!(ProjectLock::read(&inner).is_none());
-        let r = check_replace_with(None, &outer, &not_found, &allow_volume);
+        let r = check_replace_with(None, None, &outer, &not_found, &allow_volume);
         assert!(matches!(&r, Err(ReplaceRefusal::UnresolvedPath(p, _)) if p == &outer), "{:?}", r.err());
         assert!(ProjectLock::read(&outer).is_none());
 
@@ -2652,7 +2659,7 @@ mod tests {
         let parent_fails = |p: &Path| {
             if p == root { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) } else { fs::canonicalize(p) }
         };
-        let r = check_replace_with(None, &sibling, &parent_fails, &allow_volume);
+        let r = check_replace_with(None, None, &sibling, &parent_fails, &allow_volume);
         assert!(matches!(&r, Err(ReplaceRefusal::UnresolvedPath(p, _)) if p == &root), "{:?}", r.err());
         assert!(ProjectLock::read(&sibling).is_none());
 
@@ -2661,7 +2668,7 @@ mod tests {
         let parent_removable = |p: &Path| {
             if p == root { Err(r"Drive E:\ has no Recycle Bin (removable or network drive)".into()) } else { Ok(()) }
         };
-        let r = check_replace_with(None, &sibling, &|p| fs::canonicalize(p), &parent_removable);
+        let r = check_replace_with(None, None, &sibling, &|p| fs::canonicalize(p), &parent_removable);
         assert!(matches!(&r, Err(ReplaceRefusal::NoTrash(m)) if m.contains(r"E:\")), "{:?}", r.err());
         assert!(ProjectLock::read(&sibling).is_none());
 
@@ -2683,7 +2690,7 @@ mod tests {
         }
 
         // 7. Unrelated projects with resolvable paths still pass and lock normally.
-        let check = check_replace_with(Some(&outer), &sibling, &|p| fs::canonicalize(p), &allow_volume).unwrap();
+        let check = check_replace_with(None, Some(&outer), &sibling, &|p| fs::canonicalize(p), &allow_volume).unwrap();
         assert_eq!(check.name, "Sibling");
         drop(check);
         assert_eq!(load_project_dir(&outer).unwrap().name, "Outer");

@@ -34,8 +34,8 @@ pub struct Take {
     /// Pattern length in ticks (recording wraps inside it in pattern mode).
     pub length_ticks: i64,
     /// Song mode: the bar where recording started. Ticks stay absolute while the take records
-    /// (a loop can bring the playhead back before this bar); [`Self::song_origin`] makes them
-    /// relative to the clip's start when the take is committed.
+    /// (a loop can bring the playhead back before this bar), and after it: what puts the take into
+    /// the project makes them relative to the clip's start ([`Self::song_origin`]) in its copy.
     pub origin_tick: i64,
     pub wrap: bool,
     tempo: TempoMap,
@@ -375,22 +375,14 @@ impl Take {
         self.close_all(clock, |_| true);
     }
 
-    /// Song mode, once finished: make the take's ticks relative to the start of the clip that
-    /// will hold it, and return that start. It is the bar where recording started, or the
-    /// earlier bar of its earliest event (played after a loop wrap back before it): no event
-    /// is moved. `bar` is the bar length in ticks.
-    pub fn song_origin(&mut self, bar: i64) -> i64 {
+    /// Song mode, once finished: where the clip that will hold the take starts. It is the bar where
+    /// recording started, or the earlier bar of its earliest event (played after a loop wrap back
+    /// before it): no event is moved. `bar` is the bar length in ticks. The take stays as it is: the
+    /// project may refuse it, and it is tried again.
+    pub fn song_origin(&self, bar: i64) -> i64 {
         let bar = bar.max(1);
         let earliest = self.notes.iter().map(|n| n.tick.0).chain(self.controllers.iter().map(|c| c.tick.0)).min().unwrap_or(self.origin_tick);
-        let origin = self.origin_tick.min(earliest.div_euclid(bar) * bar);
-        for n in &mut self.notes {
-            n.tick.0 -= origin;
-        }
-        for c in &mut self.controllers {
-            c.tick.0 -= origin;
-        }
-        self.origin_tick = origin;
-        origin
+        self.origin_tick.min(earliest.div_euclid(bar) * bar)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -482,7 +474,7 @@ mod tests {
         t.push(on(25 * 12_000, 1, 60));
         t.push(off(25 * 12_480, 1, 60));
         assert_eq!(t.song_origin(3840), 7680);
-        assert_eq!((t.notes[0].tick.0, t.notes[0].duration_ticks.0), (12_000 - 7680, 480));
+        assert_eq!((t.notes[0].tick.0, t.notes[0].duration_ticks.0), (12_000, 480));
         // a loop brought the playhead back to bar 2: nothing is clamped onto bar 3
         let mut t = song(7680);
         t.push(on(25 * 8_000, 1, 60));
@@ -490,7 +482,8 @@ mod tests {
         t.push(on(25 * 3_900, 2, 62));
         t.push(off(25 * 4_000, 2, 62));
         assert_eq!(t.song_origin(3840), 3840);
-        let ticks: Vec<_> = t.notes.iter().map(|n| n.tick.0 + 3840).collect();
+        assert_eq!(t.song_origin(3840), 3840, "asked again, the same");
+        let ticks: Vec<_> = t.notes.iter().map(|n| n.tick.0).collect();
         assert_eq!(ticks, [8_000, 3_900], "each note where it sounded");
     }
 
