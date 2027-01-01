@@ -30,7 +30,8 @@ use rawdawg_types::params::{ParamCategory, ParamDescriptor, ParamMapping};
 /// 5: Breed blends the modulation routes both parents have and takes any other whole or not at
 /// all, instead of joining the source of one with the target of another (issue #133).
 /// 6: a child of parents with different voice counts has one of theirs, not 1 (issue #124).
-pub const ALGORITHM_VERSION: u32 = 6;
+/// 7: the time of a Delay node in the voice graph stays within the 500 ms it can play (issue #123).
+pub const ALGORITHM_VERSION: u32 = 7;
 /// Bounded candidate attempts before falling back to a smaller mutation.
 pub const MAX_ATTEMPTS: u32 = 8;
 
@@ -534,11 +535,11 @@ mod tests {
         for seed in 0..20u64 {
             for locks in [Locks::default(), unlocked.clone()] {
                 let child = mutate_once(&old, seed, 60.0, &locks);
-                assert_eq!((child.mutation.algorithm_version, child.mutation.seed), (6, seed));
-                assert_eq!(breed(&old, &child, seed, &locks).mutation.algorithm_version, 6);
+                assert_eq!((child.mutation.algorithm_version, child.mutation.seed), (7, seed));
+                assert_eq!(breed(&old, &child, seed, &locks).mutation.algorithm_version, 7);
             }
             let r = evolve(&old, 9, 1, seed as u32, 80.0, &Locks::default(), None);
-            assert_eq!(r.patch.mutation.algorithm_version, 6, "evolve {seed}");
+            assert_eq!(r.patch.mutation.algorithm_version, 7, "evolve {seed}");
         }
         // chaos 0 changes nothing, so the sound stays what it was
         assert_eq!(mutate(&old, &spec(5, 0.0)).patch.mutation.algorithm_version, 1);
@@ -598,7 +599,7 @@ mod tests {
         let hash = all.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         assert_eq!(
             (ALGORITHM_VERSION, hash),
-            (6, 0x1840_33a7_9964_e84d),
+            (7, 0x1840_33a7_9964_e84d),
             "the same seeds now give other sounds: bump ALGORITHM_VERSION, say what changed in its comment, and pin the new hash"
         );
     }

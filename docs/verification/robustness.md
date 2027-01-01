@@ -75,8 +75,10 @@ deeper checks:
 Two targets are shallow. Raw preset archives rarely survive the zip checksum, so the
 `preset-manifest` target exists to reach the same code at 57%. Expression text breaks under byte
 mutations (2.9%), so the `expr-grammar` target generates valid trees instead; it found finding 6
-within its first inputs. Deep nesting (2,040 parentheses, 815 nested calls) is checked on a 2 MB
-stack: it compiles or is rejected by the size and instruction limits, without stack overflow.
+within its first inputs. Deep nesting (2,040 parentheses, 4,090 signs, 815 nested calls) is
+checked on a 512 KB stack, alone and in a patch: it is refused past 256 levels. There was no such
+limit before issue #136, and the check ran on a 2 MB stack, where these inputs pass; they
+overflowed the 1 MB Windows gives the main thread (reproduced on Linux with a 1 MB stack).
 The slowest project input in the 60,000 run took 553 ms to parse, compile and render, which is slow
 but bounded.
 

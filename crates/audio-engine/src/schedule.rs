@@ -289,6 +289,8 @@ pub struct Schedule {
     pub loop_start_frame: i64,
     pub loop_end_frame: i64,
     pub loop_enabled: bool,
+    /// Where the pattern or the song itself ends, whatever the loop.
+    pub end_frame: i64,
 }
 
 impl Schedule {
@@ -352,6 +354,7 @@ impl Schedule {
             loop_start_frame: 0,
             loop_end_frame: constant.tick_to_frame(pat.length_ticks, rate).max(1),
             loop_enabled: true,
+            end_frame: constant.tick_to_frame(pat.length_ticks, rate).max(1),
         }
     }
 
@@ -380,8 +383,8 @@ impl Schedule {
 
     /// How many notes and controllers the Song schedule would place (an upper bound, counted
     /// without placing any): each pattern clip's repetitions times its lanes' events.
-    /// The same clips and lanes the placement below walks ([`clip_plays`], a lane of an
-    /// existing channel).
+    /// The same clips and lanes the placement below walks ([`SongClips::plays`], a lane of
+    /// an existing channel).
     ///
     /// The first and last pass count exactly what of them the clip keeps, the passes between
     /// them every event; a late entry adds the state [`entry_state`] carries in.
@@ -420,14 +423,11 @@ impl Schedule {
         let mut notes = Vec::new();
         // each with its clip's precedence ([`SongClips::precedence`]), for controllers at one frame
         let mut tagged: Vec<((usize, usize), ScheduledController)> = Vec::new();
-        let mut end_tick = Tick::ZERO;
+        let unmuted = rawdawg_project::arrangement::unmuted_clips(project);
+        let end_tick = project.clips.iter().zip(&unmuted).filter(|(_, unmuted)| **unmuted).map(|(c, _)| c.end_tick()).max().unwrap_or(Tick::ZERO).max(Tick::ZERO);
         let index = SongClips::of(project);
         for (i, clip) in project.clips.iter().enumerate().filter(|(i, _)| index.plays[*i]) {
             let precedence = index.precedence[i];
-            let clip_end = clip.start_tick + clip.length_ticks;
-            if clip_end > end_tick {
-                end_tick = clip_end;
-            }
             let ClipContent::Pattern { pattern_id, source_offset_ticks, looped } = &clip.content else { continue };
             let Some(pat) = project.pattern(*pattern_id) else { continue };
             let plen = pat.length_ticks.0.max(1);
@@ -544,9 +544,10 @@ impl Schedule {
             }
         }
         params.sort_by_key(|p| (p.frame, p.slot, p.id.0));
+        let end_frame = tempo.tick_to_frame(end_tick, rate).max(1);
         let (ls, le, en) = match project.r#loop {
             Some(l) if l.enabled => (tempo.tick_to_frame(l.start_tick, rate), tempo.tick_to_frame(l.end_tick, rate), true),
-            _ => (0, tempo.tick_to_frame(end_tick, rate).max(1), false),
+            _ => (0, end_frame, false),
         };
         Ok(Self {
             notes,
@@ -559,6 +560,7 @@ impl Schedule {
             loop_start_frame: ls,
             loop_end_frame: le.max(ls + 1),
             loop_enabled: en,
+            end_frame,
         })
     }
 }
@@ -632,7 +634,7 @@ fn entry_state(lane: &rawdawg_project::Lane, plen: i64, offset: i64, looped: boo
 /// What the Song schedule knows of each clip of the project (by index), built once in one pass
 /// over the clips, so neither the size check nor the placement scans the arrangement per clip.
 pub struct SongClips {
-    /// It plays: not muted, nor on a muted track ([`clip_plays`]).
+    /// It plays ([`rawdawg_project::arrangement::playing_clips`]).
     pub plays: Vec<bool>,
     /// It carries on where another playing clip of the same pattern stops, in the song and in
     /// the source (what Split makes): its entry is a seam, not a new start, so it gets no entry
@@ -702,12 +704,6 @@ pub fn clip_passes(length: i64, offset: i64, period: i64, looped: bool) -> std::
     let (len, off, p) = (length.max(0), offset.max(0), period.max(1));
     let first = off / p;
     first..((off + len + p - 1) / p).max(first + 1)
-}
-
-/// Whether a clip plays in Song mode: not muted, nor on a muted track. What the Song schedule
-/// places and what [`Schedule::song_events`] counts.
-pub fn clip_plays(project: &Project, clip: &rawdawg_project::Clip) -> bool {
-    !clip.muted && !project.tracks.iter().find(|t| t.id == clip.track_id).is_some_and(|t| t.mute)
 }
 
 /// Whether a curve plays at all (Off curves, orphans and empty curves do not).

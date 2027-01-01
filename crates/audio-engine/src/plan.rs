@@ -57,6 +57,7 @@ pub struct ChannelNode {
     pub pan_l: f32,
     pub pan_r: f32,
     pub mute: bool,
+    pub solo: bool,
     pub mixer_index: usize,
     /// Peak meter of the last block (copied to status).
     pub peak: f32,
@@ -277,6 +278,12 @@ pub struct Plan {
     /// (and everything upstream of them): they keep processing and delivering to those
     /// dependencies, while their own output to the mix stays silent.
     pub solo_feed: Vec<bool>,
+    /// Mixer nodes that play all that is routed straight to them: every one while nothing is
+    /// soloed; else those soloed themselves and those of `solo_feed`. Another node on a soloed
+    /// path (the strip of a soloed rack channel, a bus or the master below a soloed strip) plays
+    /// its soloed rack channels and the strips it gets, not the channels and audio clips
+    /// that share it (issue #140).
+    pub plays_all: Vec<bool>,
     /// Processor slots (events and meters are addressed by slot index).
     pub slots: Vec<Slot>,
     pub slot_instances: Vec<InstanceId>,
@@ -397,16 +404,22 @@ impl Processor for MissingPlugin {
 }
 
 fn missing_label(inst: &rawdawg_project::Instance, owner: &str) -> String {
-    format!(
-        "{owner}: {} ({:?}) is not available — its state is preserved",
-        if inst.display_name.is_empty() { inst.type_id.as_str() } else { inst.display_name.as_str() },
-        inst.format
-    )
+    format!("{} is not available — its state is preserved", missing_plugin(inst, owner))
 }
+
+/// A plugin that is not there: whose it is, its name and its format.
+pub(crate) fn missing_plugin(inst: &rawdawg_project::Instance, owner: &str) -> String {
+    format!("{owner}: {} ({:?})", if inst.display_name.is_empty() { inst.type_id.as_str() } else { inst.display_name.as_str() }, inst.format)
+}
+
+/// The type of the silent stand-in for an instrument that is not available, and of the one that
+/// passes on what an effect that is not available would have processed.
+pub(crate) const MISSING_INSTRUMENT: &str = "missing.instrument";
+pub(crate) const MISSING_EFFECT: &str = "missing.effect";
 
 pub fn make_instrument(inst: &rawdawg_project::Instance, channel_name: &str, assets: &dyn AssetResolver) -> Result<(Box<dyn Processor>, Option<TableSender>), CompileError> {
     if inst.format != rawdawg_project::PluginFormat::Native {
-        return Ok((Box::new(MissingPlugin { type_id: "missing.instrument", insert: false }), None));
+        return Ok((Box::new(MissingPlugin { type_id: MISSING_INSTRUMENT, insert: false }), None));
     }
     match inst.type_id.as_str() {
         rawdawg_types::ids::native_types::SYNTH => {
@@ -465,7 +478,7 @@ pub struct CompileOutput {
 /// reference project assets (convolution impulse responses) get them resolved here, off-thread.
 pub fn make_effect(inst: &rawdawg_project::Instance, owner: &str, _assets: &dyn AssetResolver) -> Result<Box<dyn Processor>, CompileError> {
     if inst.format != rawdawg_project::PluginFormat::Native {
-        return Ok(Box::new(MissingPlugin { type_id: "missing.effect", insert: true }));
+        return Ok(Box::new(MissingPlugin { type_id: MISSING_EFFECT, insert: true }));
     }
     if !inst.type_id.as_str().starts_with(rawdawg_types::ids::native_types::FX_PREFIX) {
         return Err(CompileError::UnsupportedInstrument(inst.type_id.as_str().to_owned()));
@@ -503,7 +516,8 @@ fn audio_clip_nodes(
 ) -> (Vec<AudioClipNode>, Option<crate::stream::StreamWorker>) {
     let mut out = Vec::new();
     let mut stream_requests: Vec<crate::stream::StreamRequest> = Vec::new();
-    for clip in &project.clips {
+    let plays = rawdawg_project::arrangement::playing_clips(project);
+    for (clip, plays) in project.clips.iter().zip(plays) {
         let ClipContent::Audio {
             asset_id,
             source_offset_frames,
@@ -518,13 +532,10 @@ fn audio_clip_nodes(
         else {
             continue;
         };
-        if clip.muted || out.len() >= MAX_AUDIO_CLIPS {
+        if !plays || out.len() >= MAX_AUDIO_CLIPS {
             continue;
         }
         let Some(track) = project.tracks.iter().find(|t| t.id == clip.track_id) else { continue };
-        if track.mute {
-            continue;
-        }
         // resident when the cache allows it, otherwise streamed from disk
         let (source, asset_rate, asset_frames) = match assets.sample(asset_id) {
             Some(asset) if asset.is_valid() && asset.frames() > 0 => {
@@ -799,6 +810,7 @@ pub fn compile_with(
             pan_l: pl,
             pan_r: pr,
             mute: c.mute,
+            solo: c.solo,
             mixer_index,
             peak: 0.0,
             latency: 0,
@@ -904,6 +916,7 @@ pub fn compile_with(
             }
         }
     }
+    let plays_all = project.mixer.channels.iter().zip(&solo_feed).map(|(m, feed)| !any_solo || m.solo || *feed).collect();
     let tempo = project.tempo_map().map_err(|e| CompileError::Invalid(e.to_string()))?;
     let meter = project.meter_map().map_err(|e| CompileError::Invalid(e.to_string()))?;
     let pattern_schedule =
@@ -961,6 +974,7 @@ pub fn compile_with(
         any_solo,
         solo_mixer,
         solo_feed,
+        plays_all,
         audio_clips,
         slots,
         slot_instances: slot_instances.clone(),
@@ -1027,6 +1041,7 @@ impl Plan {
             any_solo: false,
             solo_mixer: vec![false],
             solo_feed: vec![false],
+            plays_all: vec![true],
             audio_clips: Vec::new(),
             slots: vec![],
             slot_instances: vec![],

@@ -319,6 +319,37 @@ fn a_tempo_or_meter_outside_the_limits_becomes_the_nearest_with_a_warning() {
 }
 
 #[test]
+fn a_song_export_holds_only_the_tracks_that_play() {
+    // issue #139: a soloed track changed nothing; and the controllers of a muted track's clips
+    // were written though its notes were not
+    use rawdawg_project::smf::song_note_count;
+    let mut p = song();
+    let (alone, second) = (song_note_count(&p), TrackId::new());
+    let mut clip = p.clips[0].clone();
+    (clip.id, clip.track_id, clip.start_tick) = (ClipId::new(), second, Tick(7680));
+    p.clips.push(clip);
+    p.tracks.push(Track { id: second, name: "U".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    // notes and controllers of the first track's clip (before tick 7680) and of the second's
+    let written = |p: &Project| {
+        let back = import(&export_song(p).unwrap(), "s").unwrap();
+        let count = |ticks: Vec<i64>| [ticks.iter().filter(|t| **t < 7680).count(), ticks.iter().filter(|t| **t >= 7680).count()];
+        let notes = count(back.tracks.iter().flat_map(|t| &t.notes).map(|n| n.tick.0).collect());
+        assert_eq!(song_note_count(p), notes[0] + notes[1]);
+        (notes, count(back.tracks.iter().flat_map(|t| &t.controllers).map(|c| c.tick.0).collect()))
+    };
+    assert_eq!(written(&p), ([alone, alone], [4, 4]), "both");
+    p.tracks[0].mute = true;
+    assert_eq!(written(&p), ([0, alone], [0, 4]), "the first muted");
+    p.tracks[0].mute = false;
+    p.tracks[0].solo = true;
+    assert_eq!(written(&p), ([alone, 0], [4, 0]), "the first soloed");
+    p.tracks[1].solo = true;
+    assert_eq!(written(&p), ([alone, alone], [4, 4]), "both soloed");
+    p.tracks[1].mute = true;
+    assert_eq!(written(&p), ([alone, 0], [4, 0]), "a muted track stays silent soloed");
+}
+
+#[test]
 fn a_pattern_exports_on_its_own_even_when_the_playlist_is_empty() {
     use rawdawg_project::smf::{export_pattern, pattern_note_count, song_note_count};
     let mut p = song();

@@ -280,6 +280,103 @@ fn delay_feedback_decays_geometrically_and_stays_bounded() {
     assert!(peak(&out2) < 4.0, "feedback loop bounded: peak {}", peak(&out2));
 }
 
+/// in → Delay (`time`, `feedback`, `depth` of the time mod) → out, `control` wired to its time mod.
+fn delay_graph(scope: Scope, [time, feedback, depth]: [f32; 3], control: Option<(NodeKind, &[f32])>) -> SubGraph {
+    let mut g = SubGraph::passthrough(scope);
+    let d = g.add_node(NodeKind::Delay, 0.0, 0.0);
+    g.node_mut(d).unwrap().params = vec![time, feedback, depth];
+    g.edges = vec![edge(1, 1, d.0, 0), edge(d.0, 0, 2, 0)];
+    if let Some((kind, params)) = control {
+        let c = g.add_node(kind, 0.0, 0.0);
+        g.node_mut(c).unwrap().params[..params.len()].copy_from_slice(params);
+        g.edges.push(edge(c.0, 0, d.0, 1));
+    }
+    g
+}
+
+/// What the graph alone makes of `input`.
+fn through(g: &SubGraph, scope: Scope, input: &[f32]) -> Vec<f32> {
+    let c = graph::compile(g, scope).unwrap();
+    let (mut state, mut ws) = (graph::GraphState::new(&c, SR as f32, 1), graph::Workspace::new(&c));
+    let tables = rawdawg_dsp::oscillator::BasicTables::build();
+    let mut out = vec![0.0; input.len()];
+    for (x, y) in input.chunks(graph::SUB_BLOCK).zip(out.chunks_mut(graph::SUB_BLOCK)) {
+        let src = graph::Sources {
+            mix_l: x,
+            mix_r: x,
+            pitch_norm: 0.5,
+            gate: &[1.0; graph::SUB_BLOCK],
+            velocity: 1.0,
+            amp_env: 1.0,
+            filter_env: 0.0,
+            lfo: [0.0; 4],
+            a4_hz: 440.0,
+            tables: &tables,
+        };
+        let mut right = [0.0; graph::SUB_BLOCK];
+        let n = y.len();
+        c.run(&mut state, &mut ws, &src, y, &mut right[..n]);
+    }
+    out
+}
+
+#[test]
+fn the_delay_nodes_time_mod_moves_its_time_up_to_what_its_control_shows() {
+    // issue #123: time mod did nothing; the frames of the first two echoes of a click
+    let mut click = vec![0.0; 200_000];
+    click[0] = 0.5;
+    let constant = |v: f32| Some((NodeKind::Const, vec![v]));
+    let echoes = |scope, time, depth, control: Option<(NodeKind, Vec<f32>)>| {
+        let g = delay_graph(scope, [time, 0.5, depth], control.as_ref().map(|(k, p)| (*k, p.as_slice())));
+        let out = through(&g, scope, &click);
+        out.iter().enumerate().filter(|(_, v)| v.abs() > 1e-3).map(|(i, _)| i).take(2).collect::<Vec<_>>()
+    };
+    let ms = |t: usize| vec![t * 48, 2 * t * 48];
+    for scope in [Scope::Voice, Scope::Global] {
+        assert_eq!(echoes(scope, 100.0, 50.0, None), ms(100), "nothing wired");
+        assert_eq!(echoes(scope, 100.0, 50.0, constant(1.0)), ms(150), "the time and its feedback, 50 ms longer");
+        assert_eq!(echoes(scope, 100.0, 50.0, constant(-0.5)), ms(75));
+        assert_eq!(echoes(scope, 100.0, 20.0, constant(1.0)), ms(120), "less depth");
+        assert_eq!(echoes(scope, 100.0, 0.0, constant(1.0)), ms(100), "no depth");
+        assert_eq!(echoes(scope, 10.0, 100.0, constant(-1.0)), [64, 128], "never less than the feedback quantum");
+    }
+    // the control goes as far as the node plays, with the modulation too
+    let time = |scope| NodeKind::Delay.params_in(scope)[0].max;
+    assert_eq!((time(Scope::Voice), time(Scope::Global)), (500.0, 2000.0));
+    assert_eq!(echoes(Scope::Voice, 500.0, 0.0, None), ms(500));
+    assert_eq!(echoes(Scope::Voice, 480.0, 100.0, constant(1.0)), ms(500));
+    assert_eq!(echoes(Scope::Global, 2000.0, 0.0, None), ms(2000));
+    assert_eq!(echoes(Scope::Global, 1950.0, 100.0, constant(1.0)), ms(2000));
+    // a file may hold a longer voice delay: played, and shown, as the longest
+    assert_eq!(echoes(Scope::Voice, 1500.0, 0.0, None), ms(500));
+    assert_eq!(echoes(Scope::Voice, 1500.0, 100.0, constant(-1.0)), ms(400), "moved from the longest, as shown");
+    let g = delay_graph(Scope::Voice, [1500.0, 0.5, 0.0], None);
+    assert_eq!((g.nodes[2].param_in(Scope::Voice, 0), g.nodes[2].param_in(Scope::Global, 0)), (500.0, 1500.0));
+    // the same through the synth: the held note is first heard after 150 ms
+    let p = with_voice_graph(sine_patch(), delay_graph(Scope::Voice, [100.0, 0.0, 50.0], Some((NodeKind::Const, &[1.0]))));
+    let (out, _) = Harness::new(p).render(24_000, 256, &[(0, on(1, 69, 1.0))]);
+    let first = out.iter().position(|v| *v != 0.0).unwrap();
+    assert!((7_200..7_204).contains(&first), "first sound at frame {first}");
+}
+
+#[test]
+fn a_delay_time_moved_by_an_lfo_glides_without_clicks() {
+    // a 440 Hz tone through 100 ms, 5 ms either way at 5 Hz: a vibrato. The time follows a control
+    // value per sub-block: jumping there would click 1,500 times a second
+    let w = std::f32::consts::TAU * 440.0 / SR as f32;
+    let tone: Vec<f32> = (0..96_000).map(|i| 0.3 * (w * i as f32).sin()).collect();
+    for feedback in [0.0, 0.5] {
+        let g = delay_graph(Scope::Global, [100.0, feedback, 5.0], Some((NodeKind::Lfo, &[0.0, 5.0, 1.0, 0.0])));
+        let out = &through(&g, Scope::Global, &tone)[48_000..];
+        // the bend of a tone that goes up 16 % at most
+        let bend = out.windows(3).map(|v| (v[0] - 2.0 * v[1] + v[2]).abs()).fold(0.0, f32::max);
+        assert!(bend < 2.5 * w * w * peak(out), "feedback {feedback}: bend {bend}, peak {}", peak(out));
+        let steady = &through(&delay_graph(Scope::Global, [100.0, feedback, 0.0], None), Scope::Global, &tone)[48_000..];
+        let moved = out.iter().zip(steady).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(moved > 0.2, "feedback {feedback}: the tone moves: {moved}");
+    }
+}
+
 #[test]
 fn voice_graph_modulation_is_per_voice_and_global_graph_is_shared() {
     // Envelope → Gain in the voice graph: each voice gets its own envelope (superposition holds).
@@ -366,6 +463,151 @@ fn oscillator_node_follows_voice_pitch_and_global_lfo_modulates_all_voices() {
     let loud = rms(&out[1_000..11_000]);
     let quiet = rms(&out[13_000..23_000]);
     assert!(loud > 0.05 && quiet < loud * 0.02, "square LFO gates the whole mix: loud {loud} quiet {quiet}");
+}
+
+/// `key` played by a sine patch, almost silent before the voice graph `g`.
+fn play(key: u8, g: SubGraph, total: usize) -> Vec<f32> {
+    let mut p = with_voice_graph(sine_patch(), g);
+    p.layers[0].level_db = -60.0;
+    Harness::new(p).render(total, 256, &[(0, on(1, key, 1.0))]).0
+}
+
+#[test]
+fn an_oscillator_with_a_free_pitch_input_plays_the_note_whatever_else_reads_the_pitch() {
+    // issue #121: Voice in's pitch also wired to another oscillator, and a control value (a
+    // Constant of 0.5, 320 Hz as a pitch) computed between the two
+    let mut g = SubGraph::passthrough(Scope::Voice);
+    let a = g.add_node(NodeKind::Osc, 0.0, 0.0);
+    let c = g.add_node(NodeKind::Const, 0.0, 0.0);
+    let b = g.add_node(NodeKind::Osc, 0.0, 0.0);
+    let gain = g.add_node(NodeKind::Gain, 0.0, 0.0);
+    for o in [a, b] {
+        g.node_mut(o).unwrap().params[0] = 0.0; // sine
+    }
+    g.node_mut(c).unwrap().params[0] = 0.5;
+    g.edges = vec![edge(1, 2, a.0, 0), edge(c.0, 0, gain.0, 1), edge(b.0, 0, gain.0, 0), edge(gain.0, 0, 2, 0)];
+    let f = rawdawg_dsp::analysis::dominant_frequency(&play(69, g.clone(), 48_000)[8_000..], SR);
+    assert!((f - 440.0).abs() < 1.0, "the played key: {f}");
+    // and with Voice in last in the list, as a file may have it: another key than the pitch
+    // port's own default, which is A4
+    g.nodes.rotate_left(1);
+    let f = rawdawg_dsp::analysis::dominant_frequency(&play(57, g, 48_000)[8_000..], SR);
+    assert!((f - 220.0).abs() < 1.0, "the played key, Voice in last: {f}");
+}
+
+#[test]
+fn the_out_node_plays_what_is_wired_to_it_and_nothing_else() {
+    // issue #122: nodes that run after the out node took its buffer
+    let gained = |scope: Scope, source: NodeKind, extra: bool| {
+        let mut g = SubGraph::passthrough(scope);
+        let o = g.add_node(source, 0.0, 0.0);
+        g.node_mut(o).unwrap().params[0] = 0.0; // sine
+        let gain = g.add_node(NodeKind::Gain, 0.0, 0.0);
+        g.edges = vec![edge(o.0, 0, gain.0, 0), edge(gain.0, 0, 2, 0)];
+        if extra {
+            let noise = g.add_node(NodeKind::Noise, 0.0, 0.0);
+            let z = g.add_node(NodeKind::Z1, 0.0, 0.0);
+            g.edges.push(edge(noise.0, 0, z.0, 0));
+        }
+        g
+    };
+    let alone = play(69, gained(Scope::Voice, NodeKind::Osc, false), 24_000);
+    assert!(rms(&alone) > 0.05);
+    assert_eq!(play(69, gained(Scope::Voice, NodeKind::Osc, true), 24_000), alone, "a noise wired to nothing audible");
+    let global = |extra| Harness::new(with_global_graph(sine_patch(), gained(Scope::Global, NodeKind::Osc, extra))).render(24_000, 256, &[(0, on(1, 69, 1.0))]).0;
+    let alone = global(false);
+    assert!(rms(&alone) > 0.05);
+    assert_eq!(global(true), alone, "the global graph");
+    // a loop with a filter, only its 250 ms delay wired to the out node: silent until then
+    let mut g = SubGraph::passthrough(Scope::Voice);
+    let mono = g.add_node(NodeKind::ToMono, 0.0, 0.0);
+    let mix = g.add_node(NodeKind::Mix, 0.0, 0.0);
+    let delay = g.add_node(NodeKind::Delay, 0.0, 0.0);
+    let filter = g.add_node(NodeKind::Filter, 0.0, 0.0);
+    g.node_mut(delay).unwrap().params[0] = 250.0;
+    g.edges =
+        vec![edge(1, 0, mono.0, 0), edge(mono.0, 0, mix.0, 0), edge(mix.0, 0, delay.0, 0), edge(delay.0, 0, filter.0, 0), edge(filter.0, 0, mix.0, 1), edge(delay.0, 0, 2, 0)];
+    let (out, _) = Harness::new(with_voice_graph(sine_patch(), g)).render(24_000, 256, &[(0, on(1, 69, 1.0))]);
+    let first = out.iter().position(|v| v.abs() > 1e-4).expect("the delayed note sounds");
+    assert!((12_000..12_200).contains(&first), "first sound at frame {first}");
+}
+
+#[test]
+fn every_input_of_a_compiled_graph_reads_the_output_it_is_wired_to() {
+    // random graphs of every node kind, in any list order: replays the schedule, noting which
+    // output each buffer holds, and checks every read against the wiring
+    use graph::{Dst, Src, StepKind};
+    use rawdawg_dsp::rng::DeterministicRng;
+    use std::collections::HashMap;
+    type Slot = (u8, u16);
+    let written = |d: Dst| match d {
+        Dst::Audio(i) => Some((0u8, i)),
+        Dst::Stereo(i) => Some((1, i)),
+        Dst::Ctrl(i) => Some((2, i)),
+        Dst::Event(i) => Some((3, i)),
+        Dst::Unused => None,
+    };
+    let read = |s: Src| match s {
+        Src::Audio(i) | Src::AudioAsStereo(i) => Some((0u8, i)),
+        Src::Stereo(i) => Some((1, i)),
+        Src::Ctrl(i) => Some((2, i)),
+        Src::Event(i) => Some((3, i)),
+        Src::Const(_) | Src::Param(_) | Src::Silence => None,
+    };
+    let (mut graphs, mut reads, mut implicit) = (0, 0, 0);
+    for seed in 0..4_000u64 {
+        let mut rng = DeterministicRng::new(seed, 0);
+        let mut below = |n: usize| rng.next_u64() as usize % n;
+        let scope = if seed % 4 == 0 { Scope::Global } else { Scope::Voice };
+        let mut g = SubGraph::passthrough(scope);
+        g.edges.clear();
+        for _ in 0..below(10) + 2 {
+            g.add_node(NodeKind::USER[below(NodeKind::USER.len())], 0.0, 0.0);
+        }
+        for i in (1..g.nodes.len()).rev() {
+            g.nodes.swap(i, below(i + 1));
+        }
+        // wires that keep the graph valid, one at a time
+        for _ in 0..40 {
+            let (a, b) = (g.nodes[below(g.nodes.len())].clone(), g.nodes[below(g.nodes.len())].clone());
+            if a.kind.outputs().is_empty() || b.kind.inputs().is_empty() {
+                continue;
+            }
+            g.edges.push(edge(a.id.0, below(a.kind.outputs().len()) as u8, b.id.0, below(b.kind.inputs().len()) as u8));
+            if graph::compile(&g, scope).is_err() {
+                g.edges.pop();
+            }
+        }
+        let Ok(c) = graph::compile(&g, scope) else { continue };
+        graphs += 1;
+        let source = g.nodes.iter().position(|n| matches!(n.kind, NodeKind::VoiceIn | NodeKind::GlobalIn)).unwrap();
+        // the runtime fills the in node's buffers first
+        let mut holds: HashMap<Slot, (usize, usize)> = c.source_dst.iter().enumerate().filter_map(|(p, d)| Some((written(*d)?, (source, p)))).collect();
+        let wired = |node: usize, port: usize| {
+            let e = g.edges.iter().find(|e| e.to == g.nodes[node].id && e.to_port as usize == port)?;
+            Some((g.nodes.iter().position(|n| n.id == e.from).unwrap(), e.from_port as usize))
+        };
+        for step in &c.steps {
+            for (port, src) in step.inputs.iter().enumerate() {
+                let from_voice = match (scope, g.nodes[step.node].kind, port) {
+                    (Scope::Voice, NodeKind::Osc, 0) => Some((source, 2)),
+                    (Scope::Voice, NodeKind::Env, 0) => Some((source, 3)),
+                    _ => None,
+                };
+                implicit += usize::from(wired(step.node, port).is_none() && from_voice.is_some());
+                let expected = wired(step.node, port).or(from_voice);
+                let got = read(*src).map(|slot| holds[&slot]);
+                assert_eq!(got, expected, "seed {seed}: input {port} of node {} ({:?})", step.node, g.nodes[step.node].kind);
+                reads += usize::from(got.is_some());
+            }
+            if step.kind == StepKind::Node && step.node != source {
+                holds.extend(step.outputs.iter().enumerate().filter_map(|(p, d)| Some((written(*d)?, (step.node, p)))));
+            }
+        }
+        let out = g.nodes.iter().position(|n| matches!(n.kind, NodeKind::VoiceOut | NodeKind::GlobalOut)).unwrap();
+        assert_eq!(read(c.sink).map(|slot| holds[&slot]), wired(out, 0), "seed {seed}: what the out node plays");
+    }
+    assert!(graphs > 3_500 && reads > 20_000 && implicit > 1_000, "{graphs} graphs, {reads} reads, {implicit} of them implicit");
 }
 
 #[test]
@@ -521,6 +763,27 @@ fn mutation_keeps_graph_topology_and_morph_requires_it() {
     assert!(child.validate().is_ok());
     let changed = (0..200u64).filter(|s| mutate_once(&p, *s, 90.0, &locks).graph != p.graph).count();
     assert!(changed > 100, "graph node parameters take part in mutation ({changed}/200)");
+    // a voice delay's time stays within what it plays; a longer one from a file counts as that
+    let mut long = with_voice_graph(sine_patch(), delay_graph(Scope::Voice, [1800.0, 0.5, 0.0], None));
+    long.graph.global = delay_graph(Scope::Global, [1800.0, 0.5, 0.0], None);
+    let times = |p: &Patch| [&p.graph.voice, &p.graph.global].map(|g| g.nodes[2].params[0]);
+    let children: Vec<Patch> = (0..200u64).map(|s| mutate_once(&long, s, 90.0, &locks)).filter(|c| c.graph != long.graph).collect();
+    let moved: Vec<[f32; 2]> = children.iter().map(times).filter(|t| t[0] != 1800.0 && t[1] != 1800.0).collect();
+    assert!(moved.len() > 20 && moved.iter().all(|t| t[0] <= 500.0), "{moved:?}");
+    assert!(moved.iter().any(|t| t[0] < 400.0) && moved.iter().any(|t| t[1] > 500.0), "{moved:?}");
+    let mut longest = long.clone();
+    longest.graph.voice.nodes[2].params[0] = 500.0;
+    for (seed, [voice, _]) in (0..200u64).map(|s| (s, times(&mutate_once(&long, s, 90.0, &locks)))).filter(|(_, t)| t[0] != 1800.0) {
+        assert_eq!(voice, times(&mutate_once(&longest, seed, 90.0, &locks))[0], "seed {seed}: moved from the 500 ms heard");
+    }
+    let mut short = long.clone();
+    short.graph.voice.nodes[2].params[0] = 5.0;
+    short.graph.global.nodes[2].params[0] = 5.0;
+    let [voice, global] = times(&rawdawg_synthesizer::morph::morph(&[&long, &short, &long, &short], 0.5, 0.5).unwrap());
+    assert!((voice - 50.0).abs() < 0.1 && (global - 94.87).abs() < 0.1, "halfway to 5 ms from 500 and from 1800: {voice}, {global}");
+    let mut effects_locked = locks.clone();
+    effects_locked.set_category(rawdawg_types::params::ParamCategory::Effects, true);
+    assert_eq!(times(&rawdawg_synthesizer::mutate::breed(&long, &short, 1, &effects_locked)), [500.0, 1800.0], "locked, the active parent's");
     locks.set_category(rawdawg_types::params::ParamCategory::Filter, true);
     assert!((0..50u64).all(|s| mutate_once(&p, s, 90.0, &locks).graph.voice.node(f).unwrap().params == p.graph.voice.node(f).unwrap().params), "locked category keeps node params");
     // morph: identical topology interpolates, different topology is incompatible

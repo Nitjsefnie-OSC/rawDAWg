@@ -591,7 +591,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
             cmds.push(Command::SetTrackMute { id: t.id, mute });
         }
         let mut solo = t.solo;
-        if child.toggle_value(&mut solo, "S").on_hover_text("Solo track").changed() {
+        if child.toggle_value(&mut solo, "S").on_hover_text("Solo track: only soloed tracks play (automation clips keep playing)").changed() {
             cmds.push(Command::SetTrackSolo { id: t.id, solo });
         }
         let mut armed = app.record.armed_track == Some(t.id);
