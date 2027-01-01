@@ -444,6 +444,59 @@ fn sf2_unsupported_generators_and_malformed_files_are_surfaced() {
     assert!(sf2::parse(b"RIFF\x04\0\0\0junk").is_err());
 }
 
+/// Issue #170: the addresses of a ROM sample are in a sound card's memory, but were taken as being
+/// in the file: past its data the font was refused, and inside it another sample was played.
+#[test]
+fn the_rom_samples_of_a_font_are_silent_and_the_others_play() {
+    const ROM: u16 = 0x8000;
+    const NOTICE: &str = "ROM samples are referenced and will be silent";
+    // keys 0 to 65 play the sample "file" and keys 60 to 127 the sample "card", whose type and
+    // addresses are the given ones
+    let font = |zones: &[u16], kind: u16, (start, end): (u32, u32)| {
+        let sample = |name, period| FixtureSample { name, data: sine_i16(44_100, period), rate: 44_100, root: 62, loop_start: 0, loop_end: 44_100 };
+        let zones: Vec<FixtureZone> = zones
+            .iter()
+            .map(|&sample| {
+                let (key_lo, key_hi) = [(0, 65), (60, 127)][usize::from(sample)];
+                FixtureZone { sample, key_lo, key_hi, vel_lo: 0, vel_hi: 127, loop_mode: 1, extra: vec![] }
+            })
+            .collect();
+        let mut bytes = sf2::build_fixture("Card", 0, 0, &[sample("file", 100), sample("card", 50)], &zones);
+        // the second sample header
+        let header = bytes.windows(4).position(|w| w == b"shdr").unwrap() + 8 + 46;
+        bytes[header + 20..header + 24].copy_from_slice(&start.to_le_bytes());
+        bytes[header + 24..header + 28].copy_from_slice(&end.to_le_bytes());
+        bytes[header + 44..header + 46].copy_from_slice(&kind.to_le_bytes());
+        sf2::parse(&bytes)
+    };
+    let play = |font: sf2::SoundFont, key: u8| {
+        let mut p = Sf2Player::new(Sf2Patch::default(), Some(Arc::new(font)));
+        p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        run(&mut p, 24_000, 256, &[(0, on(1, key))])
+    };
+    let inside = (0, 44_100);
+    // a sample in the file, for comparison: it plays, and there is no notice
+    let plain = font(&[0, 1], 1, inside).unwrap();
+    assert!(!plain.warnings().iter().any(|w| w == NOTICE));
+    assert!(rms(&play(plain, 70)) > 0.1);
+    let alone = play(font(&[0], 1, inside).unwrap(), 62);
+    assert!(rms(&alone) > 0.1);
+    // mono, right, left and linked ROM samples, with addresses inside the file's data, past it, and
+    // the wrong way round
+    for kind in [1, 2, 4, 8].map(|k| ROM | k) {
+        for at in [inside, (1_000_000, 1_044_100), (1_044_100, 1_000_000)] {
+            let rom = font(&[0, 1], kind, at).unwrap_or_else(|e| panic!("type {kind:#x} at {at:?}: {e}"));
+            assert!(rom.warnings().iter().any(|w| w == NOTICE), "type {kind:#x} at {at:?}: no notice");
+            assert!(play(rom.clone(), 62) == alone, "type {kind:#x} at {at:?}: the sample in the file plays alone");
+            assert_eq!(peak(&play(rom, 70)), 0.0, "type {kind:#x} at {at:?}: the ROM sample is silent");
+        }
+    }
+    // the addresses of a sample in the file are still checked
+    for at in [(1_000_000, 1_044_100), (44_100, 0)] {
+        assert!(matches!(font(&[0, 1], 1, at), Err(sf2::Sf2Error::Malformed(_))), "a sample in the file at {at:?}");
+    }
+}
+
 #[test]
 fn all_sound_off_silences_only_the_channel_it_addresses_in_the_sampler_and_the_sf2_player() {
     // review 6157979554: All Sound Off (CC 120) on MIDI channel 0 stopped every voice, a note
