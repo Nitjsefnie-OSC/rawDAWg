@@ -3264,6 +3264,9 @@ impl Engine {
         if let Some(crate::plan::Slot::Insert { mixer, insert }) = self.plan.slots.get(usize::from(p.slot)).copied() {
             let ins = &mut self.plan.mixer[mixer].inserts[insert];
             if ins.input_latency > 0 {
+                if restored && ins.late.is_on_its_way(p.id, p.value, self.rendered) {
+                    return true;
+                }
                 let due = self.rendered + at as u64 + u64::from(ins.input_latency);
                 return ins.late.push(crate::plan::LateParam { due, id: p.id, value: p.value });
             }
@@ -3276,15 +3279,19 @@ impl Engine {
     }
 
     /// Stage the waiting automation whose audio reaches its insert in this block. It goes on
-    /// after a stop: so does the audio.
+    /// after a stop: so does the audio. What finds no room waits on for the next block, the newest
+    /// value of each parameter (the values those replace are counted as dropped).
     fn deliver_late_params(&mut self, frames: usize) {
         let start = self.rendered;
         for ins in self.plan.mixer.iter_mut().flat_map(|m| m.inserts.iter_mut()).filter(|i| i.input_latency > 0) {
-            while let Some(p) = ins.late.pop_before(start + frames as u64) {
+            let end = start + frames as u64;
+            while let Some(p) = ins.late.next_before(end) {
                 let ev = TimedEvent::new(p.due.saturating_sub(start) as u32, EventSource::Transport, 0, EventKind::Param { id: p.id, value: p.value });
                 if !self.stage.push(ins.slot, ev) {
-                    self.status.dropped_events.incr();
+                    self.status.dropped_events.add(ins.late.keep_newest_before(end) as u64);
+                    break;
                 }
+                ins.late.pop();
             }
         }
     }

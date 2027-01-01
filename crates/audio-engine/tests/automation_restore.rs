@@ -296,6 +296,70 @@ fn a_late_effect_waits_for_all_its_values_at_once() {
     assert_eq!((missing, at.dropped()), (0, 0));
 }
 
+/// More values than an effect behind latency has room for, block after block: every parameter
+/// gets its turn, with a value from just before, and the last ones are in place soon after.
+#[test]
+fn a_lasting_overload_of_a_late_effect_leaves_no_backlog() {
+    let mut rig = rig(&[0], 40);
+    for (k, (curve, steps)) in rig.project.automation.iter_mut().zip(rig.steps.values_mut().flatten()).enumerate() {
+        // (a step a block for each of the 40, 150 blocks long)
+        *steps = (0..150).map(|n| (10 * n, ((k * 7 + n as usize * 13) % 97) as f32 / 97.0)).collect();
+        curve.points = steps.iter().map(|(t, v)| AutomationPoint { id: PointId::new(), tick: Tick(*t), value: *v, interpolation: Interpolation::Step }).collect();
+    }
+    let mut at = Playing::new(&rig, EngineLimits { max_scheduled_events_per_block: 16, ..EngineLimits::DEFAULT });
+    at.send(EngineCommand::Play);
+    let insert = rig.project.mixer.channels.last().unwrap().inserts[1].id;
+    while at.engine.position_frame() < 1490 * TICK + i64::from(LATENCY) {
+        at.block();
+        // the step each is at: 40 take turns at 16 places a block, so none is far behind
+        let now = (at.engine.position_frame() - 1 - i64::from(LATENCY)) / (10 * TICK);
+        if now >= 10 {
+            for (k, (steps, has)) in rig.steps[&insert].iter().zip(&at.given[&insert].lock().unwrap().params).enumerate() {
+                let recent = &steps[now as usize - 5..=now as usize];
+                assert!(recent.iter().any(|s| Some(s.1) == *has), "parameter {k} at step {now}");
+            }
+        }
+    }
+    assert!(at.dropped() > 2000, "{}", at.dropped());
+    // the newest of each of the 40, 16 a block
+    (0..3).for_each(|_| _ = at.block());
+    assert_eq!(at.wrong().1, 0);
+}
+
+/// A plan every other block, as a fast drag of a fader gives: the values on their way to a late
+/// effect are not sent again with each, so its queue has room for what falls due, and an edited
+/// curve's value is sent.
+#[test]
+fn edits_in_quick_succession_keep_a_late_effects_values() {
+    let rig = rig(&[0], 300);
+    let insert = rig.project.mixer.channels.last().unwrap().inserts[1].id;
+    let mut at = Playing::new(&rig, EngineLimits::DEFAULT);
+    at.send(EngineCommand::SeekTick(LOOP.0));
+    at.send(EngineCommand::Play);
+    let late = (LATENCY as usize).div_ceil(BLOCK);
+    (0..late + 2).for_each(|_| _ = at.block());
+    for n in 0..150 {
+        assert_eq!((at.wrong().1, at.dropped()), (0, 0), "edit {n}");
+        let mut plan = at.plan(2 + n);
+        at.spy(&mut plan);
+        at.handle.collect_retired();
+        assert!(at.handle.publish_plan(plan).is_ok());
+        at.block();
+        at.block();
+    }
+    // one that moves a step's value, then another: both arrive, with the audio
+    for (revision, value) in [(1000, 0.111), (1001, 0.222)] {
+        let mut edited = rig.project.clone();
+        edited.automation[0].points.iter_mut().for_each(|p| p.value = value);
+        let mut plan = compile(&edited, revision, BLOCK, &at.limits, &Default::default(), &NoAssets).unwrap().plan;
+        at.spy(&mut plan);
+        at.handle.collect_retired();
+        assert!(at.handle.publish_plan(plan).is_ok());
+        (0..late + 1).for_each(|_| _ = at.block());
+        assert_eq!(at.given[&insert].lock().unwrap().params[0], Some(value));
+    }
+}
+
 /// A loop shorter than a block asks for every value again in each block, before the last ones
 /// are written: the next block goes on where the last one stopped.
 #[test]
@@ -318,11 +382,13 @@ fn a_short_loop_keeps_no_value_waiting() {
 /// value refused in its own block is written in a later one.
 #[test]
 fn values_that_find_no_room_follow_in_the_next_blocks() {
-    let mut rig = rig(&[400, 4], 0);
-    for (k, steps) in rig.steps.get_mut(&rig.project.channels[0].instrument.id).unwrap().iter_mut().enumerate() {
+    let mut rig = rig(&[400, 4], 400);
+    for curve in &mut rig.project.automation {
         // (all the last steps at one tick, more than a block has room for)
-        steps[2].0 = 4000;
-        rig.project.automation[k].points[2].tick = Tick(4000);
+        if curve.target.instance_id != rig.project.channels[1].instrument.id {
+            curve.points[2].tick = Tick(4000);
+            rig.steps.get_mut(&curve.target.instance_id).unwrap()[curve.target.param_id as usize][2].0 = 4000;
+        }
     }
     let note = |tick| Note {
         unlatch_keeps: false,
@@ -356,6 +422,9 @@ fn values_that_find_no_room_follow_in_the_next_blocks() {
     };
     let blocks = until_right(&mut at);
     assert!(matches!(blocks, Some(49..=51)), "{blocks:?}");
+    // the late insert gets its first ones a latency after the seek, 16 a block
+    (0..400 / 16).for_each(|_| _ = at.block());
+    assert_eq!(at.wrong(), (0, 0), "on the late insert too");
     assert_eq!(at.dropped(), 0, "none of them lost");
     // the 400 steps of tick 4 000: 16 fit in their block
     while at.engine.position_frame() <= 4000 * TICK {
@@ -364,5 +433,9 @@ fn values_that_find_no_room_follow_in_the_next_blocks() {
     assert!(at.dropped() > 300 && at.wrong().0 > 300);
     let blocks = until_right(&mut at);
     assert!(matches!(blocks, Some(40..=51)), "{blocks:?}");
+    // and the 400 of the late insert (16 + 25 blocks later). None of those is replaced by a newer
+    // one, so only the rack's refused ones are counted
+    assert_eq!(at.wrong(), (0, 0), "on the late insert too");
+    assert!(at.dropped() < 400, "{}", at.dropped());
     assert_eq!(at.wrong().0, 0, "the refused ones too");
 }

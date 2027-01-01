@@ -296,9 +296,9 @@ impl ParamIndex {
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
-    /// How many of them are of `slot`'s processor.
-    pub fn automated_in(&self, slot: usize) -> usize {
-        self.keys.iter().filter(|k| usize::from(k.0.0) == slot).count()
+    /// Those of `slot`'s processor, ascending.
+    pub fn of_slot(&self, slot: usize) -> impl Iterator<Item = rawdawg_types::ParamId> + '_ {
+        self.keys.iter().filter(move |k| usize::from(k.0.0) == slot).map(|k| rawdawg_types::ParamId(k.0.1))
     }
     /// The place of a parameter among them.
     pub fn find(&self, slot: u16, id: rawdawg_types::ParamId) -> Option<usize> {
