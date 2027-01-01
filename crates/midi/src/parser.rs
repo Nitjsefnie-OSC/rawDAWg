@@ -28,6 +28,12 @@ impl NoteRegistry {
         let i = self.active.iter().position(|(c, p, _)| *c == channel && *p == pitch)?;
         Some(self.active.remove(i).2)
     }
+    /// Drain the sounding notes of `channel`, in press order.
+    pub fn drain_channel(&mut self, channel: u8) -> Vec<(u8, u8, u32)> {
+        let (ended, kept) = std::mem::take(&mut self.active).into_iter().partition(|(c, _, _)| *c == channel);
+        self.active = kept;
+        ended
+    }
     /// Drain all sounding notes (device disconnect / disable).
     pub fn drain(&mut self) -> Vec<(u8, u8, u32)> {
         std::mem::take(&mut self.active)
@@ -65,6 +71,12 @@ impl MidiParser {
     }
 
     /// Feed bytes; returns `(channel, kind)` for every complete channel message.
+    ///
+    /// All Sound Off (CC 120) and All Notes Off (CC 123) end the channel's notes: a note-off for
+    /// each follows the message, as if their keys came up right after it. Whatever follows a
+    /// note to its note-off (its rack channel, a take, the keys shown) so lets go of it, also
+    /// when the device never sends one; if it does, at the key's own release, that note-off has
+    /// no note left and is dropped, and cannot end a later note on the key (issue #163).
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<(u8, EventKind)> {
         let mut out = Vec::new();
         for &b in bytes {
@@ -120,6 +132,9 @@ impl MidiParser {
                 };
                 if let Some(k) = kind {
                     out.push((channel, k));
+                    if matches!(k, EventKind::Control { cc: 120 | 123, .. }) {
+                        out.extend(Self::note_offs(self.registry.drain_channel(channel)));
+                    }
                 }
             }
         }
@@ -128,7 +143,11 @@ impl MidiParser {
 
     /// Release every sounding note (returns note-off events).
     pub fn release_all(&mut self) -> Vec<(u8, EventKind)> {
-        self.registry.drain().into_iter().map(|(c, p, id)| (c, EventKind::NoteOff { note_id: id, pitch: p })).collect()
+        Self::note_offs(self.registry.drain()).collect()
+    }
+
+    fn note_offs(ended: Vec<(u8, u8, u32)>) -> impl Iterator<Item = (u8, EventKind)> {
+        ended.into_iter().map(|(c, p, id)| (c, EventKind::NoteOff { note_id: id, pitch: p }))
     }
 }
 
@@ -177,6 +196,37 @@ mod tests {
         assert!(matches!(evs[2].1, EventKind::ChannelPressure { .. }));
         assert!(matches!(evs[4].1, EventKind::NotePressure { note_id: 1, .. }));
         assert_eq!(evs.len(), 5, "program change produces no engine event");
+    }
+
+    /// Issue #163: after All Notes Off alone, every release of a key was one note behind.
+    #[test]
+    fn all_notes_off_and_all_sound_off_end_the_channels_notes() {
+        for cc in [120u8, 123] {
+            let message = |k: &EventKind| matches!(k, EventKind::Control { cc: c, .. } if *c == cc);
+            let mut p = MidiParser::new();
+            p.feed(&[0x90, 64, 100, 0x90, 60, 100, 0x91, 60, 100, 0x90, 60, 100]); // ids 1 to 4
+            // the message, then a note-off for each of its channel's notes, in press order
+            let evs = p.feed(&[0xB0, cc, 0]);
+            assert!(message(&evs[0].1), "CC {cc}: {evs:?}");
+            let offs: Vec<_> = evs[1..].iter().map(|(c, k)| if let EventKind::NoteOff { note_id, pitch } = k { (*c, *note_id, *pitch) } else { panic!("{k:?}") }).collect();
+            assert_eq!(offs, [(0, 1, 64), (0, 2, 60), (0, 4, 60)], "CC {cc}");
+            // the key pressed again and let go: its release ends that note
+            let evs = p.feed(&[0x90, 60, 100, 0x80, 60, 0]);
+            assert!(matches!(evs[..], [(0, EventKind::NoteOn { note_id: 5, .. }), (0, EventKind::NoteOff { note_id: 5, pitch: 60 })]), "CC {cc}: {evs:?}");
+            // the keys that were down when the message came are let go: nothing is left to end
+            assert!(p.feed(&[0x80, 64, 0, 0x80, 60, 0, 0x80, 60, 0]).is_empty(), "CC {cc}");
+            // channel 2 was not addressed: its note lasts to its own release
+            let evs = p.feed(&[0x81, 60, 0]);
+            assert!(matches!(evs[..], [(1, EventKind::NoteOff { note_id: 3, pitch: 60 })]), "CC {cc}: {evs:?}");
+            // and with no note held the message comes alone
+            let evs = p.feed(&[0xB0, cc, 0]);
+            assert!(evs.len() == 1 && message(&evs[0].1), "CC {cc}: {evs:?}");
+        }
+        // the other controllers end nothing: the pedal, Reset All Controllers
+        let mut p = MidiParser::new();
+        p.feed(&[0x90, 60, 100]);
+        assert_eq!(p.feed(&[0xB0, 64, 0, 0xB0, 121, 0]).len(), 2);
+        assert!(matches!(p.feed(&[0x80, 60, 0])[..], [(0, EventKind::NoteOff { note_id: 1, .. })]));
     }
 
     #[test]

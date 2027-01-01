@@ -15316,6 +15316,60 @@ fn a_device_note_that_found_no_engine_on_the_route_is_shown_and_not_played_a_fra
     assert!(peak < 1e-6, "the note that found no engine was played a frame later: {peak}");
 }
 
+/// Issue #163: a device that ends its notes with All Notes Off (CC 123) or All Sound Off (CC 120)
+/// alone. The next note on the key sounded on after its release, and the key stayed shown as
+/// held. From the device's bytes through its thread's route to the real engine, and the display.
+#[test]
+fn a_key_pressed_again_after_all_notes_off_ends_at_its_own_release() {
+    for cc in [120u8, 123] {
+        for switched in [false, true] {
+            let what = format!("CC {cc}, another rack channel selected before it: {switched}");
+            let mut h = Harness::new(None);
+            h.app.add_synth_channel();
+            let (played, other) = (h.app.project.channels[0].id, h.app.project.channels[1].id);
+            let limits = rawdawg_types::limits::EngineLimits::DEFAULT;
+            let plan = rawdawg_audio_engine::plan::compile(&h.app.project, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan;
+            let (mut engine, mut handle) = rawdawg_audio_engine::Engine::new(rawdawg_types::units::SampleRate(48_000), 256, &limits);
+            engine.install_plan(plan);
+            h.app.live_route.connect(handle.take_live_input().unwrap(), 48_000);
+            let select = |h: &mut Harness, channel| h.app.live_route.set_destination(Some(channel), &crate::live_route::UiControls::default());
+            // the level in the last of `blocks`
+            let mut level = |blocks: usize| {
+                let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+                for _ in 0..blocks {
+                    engine.render_block(&mut l, &mut r);
+                }
+                l.iter().fold(0.0f32, |p, v| p.max(v.abs()))
+            };
+            let mut keys = h.app.midi.add_test_device("20:0", "Keys");
+            let shown = |h: &mut Harness| {
+                for m in h.app.midi.poll() {
+                    assert!(m.routed, "the route played it");
+                    h.app.midi_event(m);
+                }
+                h.app.held_notes.pitches()
+            };
+            select(&mut h, played);
+            level(1);
+            keys.send(1_000, &[0x90, 60, 100]);
+            assert!(level(40) > 0.01, "{what}: the note sounds");
+            assert_eq!(shown(&mut h), [60], "{what}");
+            if switched {
+                select(&mut h, other);
+            }
+            keys.send(300_000, &[0xB0, cc, 0]);
+            assert!(level(400) < 1e-4, "{what}: the message ends it");
+            assert!(shown(&mut h).is_empty(), "{what}: and its key is not shown as held");
+            keys.send(2_500_000, &[0x90, 60, 100]);
+            assert!(level(40) > 0.01, "{what}: the key again");
+            assert_eq!(shown(&mut h), [60], "{what}");
+            keys.send(2_800_000, &[0x80, 60, 0]);
+            assert!(level(400) < 1e-4, "{what}: its release ends it");
+            assert!(shown(&mut h).is_empty(), "{what}");
+        }
+    }
+}
+
 #[test]
 fn asio_is_offered_before_its_drivers_were_listed_and_choosing_it_looks_for_them() {
     use rawdawg_audio_io::AudioBackend::{Asio, Wasapi};
@@ -19751,6 +19805,36 @@ fn all_notes_off_from_one_device_ends_only_its_notes_in_the_take_and_its_playbac
         .collect();
     let want: Vec<(i64, String)> = [(2_500, "on 60"), (2_500, "on 64"), (12_500, "off 60"), (25_000, "off 64")].iter().map(|(f, s)| (*f, s.to_string())).collect();
     assert_eq!(events, want, "B's note plays to its key");
+}
+
+/// Issue #163, in a take: a note that All Sound Off (CC 120) or All Notes Off (CC 123) ended is
+/// recorded to there, and the next one on its key to its own release, whether or not the device
+/// sends the first one's note-off at its key-up.
+#[test]
+fn a_take_ends_a_devices_notes_where_its_all_notes_off_or_all_sound_off_did() {
+    for cc in [120u8, 123] {
+        for key_up in [false, true] {
+            let mut h = Harness::new(None);
+            let mut rig = RecordRig::new(&mut h);
+            h.app.prefs.count_in_bars = 0;
+            h.app.set_record_armed(true);
+            h.app.play_pressed();
+            let mut device = rawdawg_midi::MidiParser::new();
+            let first_up: &[u8] = if key_up { &[0x80, 60, 0] } else { &[] };
+            for (at, bytes) in [(2_500, &[0x90, 60, 100][..]), (7_500, &[0xB0, cc, 0]), (10_000, first_up), (12_500, &[0x90, 60, 100]), (17_500, &[0x80, 60, 0])] {
+                for (channel, kind) in device.feed(bytes) {
+                    let ev = rawdawg_types::events::TimedEvent::new(0, rawdawg_types::events::EventSource::MidiDevice(0), channel, kind);
+                    assert!(rig.live.send_event(rig.channel, ev, at));
+                }
+            }
+            rig.render(90);
+            h.app.poll_record();
+            h.app.set_record_armed(false);
+            rig.render(1);
+            h.app.poll_record();
+            assert_eq!(rig.notes(&h), vec![(60, 100, 200), (60, 500, 200)], "CC {cc}, its key-up sent: {key_up}");
+        }
+    }
 }
 
 #[test]
