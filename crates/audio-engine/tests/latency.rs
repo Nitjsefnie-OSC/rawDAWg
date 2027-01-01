@@ -458,3 +458,192 @@ fn monitored_input_is_heard_at_once() {
     engine.render_block(&mut l, &mut r);
     assert!(l[..64].iter().all(|v| (*v - 0.25).abs() < 1e-6), "{:?}", &l[..4]);
 }
+
+/// An engine that plays nothing but its monitored input, which is a count of its frames: what it
+/// plays says how late it is.
+struct MonitorRig {
+    engine: Engine,
+    handle: rawdawg_audio_engine::EngineHandle,
+    input: rawdawg_rt::QueueProducer<rawdawg_audio_io::capture::CaptureBlock>,
+    /// Frames captured so far.
+    captured: usize,
+    out: Vec<f32>,
+}
+
+impl MonitorRig {
+    /// One captured frame, in the samples.
+    const STEP: f32 = 1.0 / (1 << 22) as f32;
+
+    fn new() -> Self {
+        let (mut p, _) = synth(&[], vec![]);
+        p.mixer.master_protection = false;
+        let limits = EngineLimits::DEFAULT;
+        let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 2048, &limits);
+        engine.install_plan(compile(&p, 1, 2048, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap().plan);
+        let (input, queue) = rawdawg_rt::ControlQueue::create(64);
+        engine.set_monitor_queue(Some(queue));
+        let master = engine.master_index();
+        handle.send(EngineCommand::SetMonitor(Some(master))).ok().unwrap();
+        Self { engine, handle, input, captured: 0, out: Vec::new() }
+    }
+
+    fn capture(&mut self, frames: usize) {
+        use rawdawg_audio_io::capture::{BLOCK_FRAMES, CaptureBlock};
+        let end = self.captured + frames;
+        while self.captured < end {
+            let n = BLOCK_FRAMES.min(end - self.captured);
+            let mut block = CaptureBlock { frames: n as u16, ..Default::default() };
+            for i in 0..n {
+                self.captured += 1;
+                block.left[i] = self.captured as f32 * Self::STEP;
+                block.right[i] = block.left[i];
+            }
+            self.input.push(block).ok().unwrap();
+        }
+    }
+
+    /// An engine block, and how many captured frames it leaves unheard. (`None`: it ends in a
+    /// gap.)
+    fn play(&mut self, frames: usize) -> Option<usize> {
+        let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+        let (_, allocated) = measure_rt(|| self.engine.render_block(&mut l, &mut r));
+        assert_eq!(allocated, 0, "allocations in a block");
+        assert_eq!(l, r);
+        self.out.extend_from_slice(&l);
+        let heard = (l[frames - 1] / Self::STEP).round() as usize;
+        (heard > 0).then(|| self.captured - heard)
+    }
+
+    /// Frames, among those played since `from`, that did not simply follow the one before.
+    fn breaks(&self, from: usize) -> usize {
+        self.out[from..].windows(2).filter(|w| ((w[1] - w[0]) / Self::STEP - 1.0).abs() > 0.6).count()
+    }
+}
+
+/// Issue #153: what the input went on to capture while the output hung was played later, for
+/// good: every hiccup made monitoring that much later until it was restarted.
+#[test]
+fn monitoring_catches_up_after_an_audio_hiccup() {
+    for block in [32, 256, 1024] {
+        let mut rig = MonitorRig::new();
+        let seconds = |rig: &mut MonitorRig, s: usize| {
+            let mut late = None;
+            for _ in 0..s * 48_000 / block {
+                rig.capture(block);
+                late = rig.play(block);
+            }
+            late.expect("no gap")
+        };
+        assert_eq!(seconds(&mut rig, 1), 0);
+        // three hiccups of 64 ms, and one longer than what the engine keeps
+        for hiccup in [3072, 3072, 3072, 12_000] {
+            let from = rig.out.len();
+            rig.capture(hiccup);
+            assert!(seconds(&mut rig, 1) >= 3072, "blocks of {block}: the rest is there at first");
+            let late = seconds(&mut rig, 4);
+            assert_eq!(late, 96, "blocks of {block}: the 2 ms that are kept, after a hiccup of {hiccup}");
+            // no click: the skip is spread over its crossfade
+            let from = from + 24_000;
+            let step = rig.out[from..].windows(2).map(|w| (w[1] - w[0]).abs() / MonitorRig::STEP).fold(0.0f32, f32::max);
+            assert!(step <= 8192.0 / 256.0 + 2.0, "blocks of {block}: a jump of {step} frames");
+            assert!(rig.breaks(from) <= 260, "blocks of {block}: one skip, not several: {}", rig.breaks(from));
+        }
+    }
+}
+
+/// The input can stop, and monitoring can be switched off, while the engine skips to the newest
+/// audio.
+#[test]
+fn monitoring_can_stop_while_it_catches_up() {
+    // (the crossfade lasts 8 of these blocks)
+    let skipping = || {
+        let mut rig = MonitorRig::new();
+        rig.capture(3072);
+        loop {
+            rig.capture(32);
+            let before = rig.out.len();
+            rig.play(32);
+            if before > 0 && rig.breaks(before - 1) > 0 {
+                return rig;
+            }
+            assert!(before < 5 * 48_000, "nothing was skipped");
+        }
+    };
+    let mut rig = skipping();
+    let from = rig.out.len();
+    while rig.play(32).is_some() {
+        assert!(rig.out.len() < from + 4096, "it plays what it has played already");
+    }
+    // what comes after the gap is heard at once, with nothing of before in it
+    let from = rig.out.len();
+    rig.capture(32);
+    assert_eq!((rig.play(32), rig.breaks(from)), (Some(0), 0));
+
+    let mut rig = skipping();
+    let master = rig.engine.master_index();
+    for target in [None, Some(master)] {
+        rig.handle.send(EngineCommand::SetMonitor(target)).ok().unwrap();
+        rig.capture(32);
+        let late = rig.play(32);
+        assert_eq!(late, target.map(|_| 0), "monitoring {target:?}");
+    }
+}
+
+/// What an input needs to wait for the output's rhythm is not skipped: that would be a gap each
+/// time.
+#[test]
+fn monitoring_keeps_what_the_devices_rhythms_need() {
+    // (frames captured at once, frames played at once)
+    for (capture, play) in [(1024, 256), (441, 256), (256, 1024), (480, 64)] {
+        let mut rig = MonitorRig::new();
+        let mut played = 0;
+        while played < 20 * 48_000 {
+            while rig.captured < played + play {
+                rig.capture(capture);
+            }
+            rig.play(play);
+            played += play;
+        }
+        assert_eq!(rig.breaks(0), 0, "{capture} frames captured at once, {play} played");
+    }
+}
+
+/// An input that is late now and then is heard as one gap, the first time: after it there is a
+/// rest for the next times, and skipping that made a new gap each time the input was late less
+/// often than the engine watches for a rest nobody needs (review 6581905308).
+#[test]
+fn monitoring_has_no_gap_each_time_a_late_input_is_late() {
+    for block in [256, 512] {
+        for late_by in [block, 2048, 6144] {
+            for every in [1, 3, 5, 10] {
+                let mut rig = MonitorRig::new();
+                let (period, mut owed, mut gaps) = (every * 48_000 / block, 0, 0);
+                for i in 1..=100 * 48_000 / block {
+                    owed += block;
+                    if i % period >= late_by / block {
+                        rig.capture(owed);
+                        owed = 0;
+                    }
+                    let from = rig.out.len().max(1) - 1;
+                    rig.play(block);
+                    gaps += usize::from(rig.out[from..].windows(2).any(|w| w[0] != 0.0 && w[1] == 0.0));
+                }
+                assert_eq!(gaps, 1, "{late_by} frames late every {every} s, blocks of {block}");
+            }
+        }
+    }
+}
+
+/// An input clock that is a little faster than the output's makes the same delay, slowly.
+#[test]
+fn monitoring_keeps_up_with_a_faster_input_clock() {
+    let mut rig = MonitorRig::new();
+    let mut late = None;
+    for i in 0..60 * 48_000 / 256 {
+        // 1 frame in 2 560: 390 ppm, far more than two real devices differ by
+        rig.capture(if i % 10 == 0 { 257 } else { 256 });
+        late = rig.play(256);
+        assert!(late.expect("no gap") < 300, "{late:?} frames late after {i} blocks");
+    }
+    assert!(late.is_some());
+}

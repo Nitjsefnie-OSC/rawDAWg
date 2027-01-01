@@ -7,6 +7,7 @@ pub mod commands;
 pub mod engine;
 pub mod externals;
 mod left_out;
+mod monitor;
 pub mod note_stage;
 pub mod offline;
 pub mod plan;
