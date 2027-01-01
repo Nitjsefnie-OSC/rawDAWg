@@ -6,12 +6,20 @@ use crate::decode::DecodeError;
 use std::path::{Path, PathBuf};
 use symphonia::core::audio::GenericAudioBufferRef;
 use symphonia::core::codecs::CodecParameters;
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_FLAC, CODEC_ID_MP3};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Timestamp;
+
+/// Frames an MP3 is decoded for before the one a seek asks for. A packet (1152 frames, or 576 at
+/// 24 kHz and lower) needs what the ones before it left in the decoder (ISO 11172-3 and 13818-3):
+/// the last two for its overlap and filter, and, for its data, as many as hold the 511 bytes (255 in
+/// the short ones) it may reach back. At the lowest bitrates, also those of a quiet passage, that is
+/// 9 packets, and 85 of the short ones, with 3 bytes in each.
+const MP3_PREROLL: i64 = 48 * 1152;
 
 /// What a file is, without decoding it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +43,13 @@ pub struct StreamReader {
     pend_r: Vec<f32>,
     pend_pos: usize,
     scratch: Vec<Vec<f32>>,
+    /// Frames before this one are decoded and thrown away (set by a seek).
+    skip_to: i64,
+    /// Time stamp of the first packet: an encoder's delay lies before frame 0.
+    first_ts: i64,
+    /// Frames to decode before the wanted one after a seek.
+    preroll: i64,
+    flac: bool,
     eof: bool,
 }
 
@@ -91,7 +106,12 @@ impl StreamReader {
         if sample_rate == 0 {
             return Err(DecodeError::Unsupported("unknown sample rate".into()));
         }
+        let delay = format.tracks().iter().find(|t| t.id == track_id).and_then(|t| t.delay).unwrap_or(0);
         Ok(Self {
+            first_ts: -i64::from(delay),
+            preroll: if params.codec == CODEC_ID_MP3 { MP3_PREROLL } else { 0 },
+            flac: params.codec == CODEC_ID_FLAC,
+            skip_to: 0,
             format,
             decoder,
             track_id,
@@ -112,29 +132,25 @@ impl StreamReader {
     /// Position the reader so the next `read_into` starts exactly at `frame`.
     pub fn seek(&mut self, frame: u64) -> Result<(), DecodeError> {
         let track_id = self.track_id;
+        let frame_ts = frame as i64;
+        // what lies before the frame is decoded too, from before frame 0 where the file has it
+        let ts = Timestamp::new((frame_ts - self.preroll).max(self.first_ts));
         let format = &mut self.format;
-        let seeked = crate::decode::contain(|| {
-            format.seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(frame as i64), track_id }).map_err(|e| DecodeError::Decode(e.to_string()))
-        })?;
+        if self.flac {
+            // Symphonia 0.6.1 keeps the number of the last packet it read when a seek lands on the
+            // file's first one, and then refuses the packets up to that number: the audio stopped
+            // after the first. A seek to the end makes it forget.
+            let end = Timestamp::new(self.info.frames.saturating_sub(1) as i64);
+            let _ = crate::decode::contain(|| format.seek(SeekMode::Accurate, SeekTo::Timestamp { ts: end, track_id }).map_err(|e| DecodeError::Decode(e.to_string())));
+        }
+        crate::decode::contain(|| format.seek(SeekMode::Accurate, SeekTo::Timestamp { ts, track_id }).map_err(|e| DecodeError::Decode(e.to_string())))?;
         self.decoder.reset();
         self.pend_l.clear();
         self.pend_r.clear();
         self.pend_pos = 0;
         self.eof = false;
-        let actual = seeked.actual_ts.get().max(0) as u64;
-        self.cursor = actual;
-        // skip up to the exact frame
-        let mut skip = frame.saturating_sub(actual);
-        let mut l = vec![0.0f32; 4096];
-        let mut r = vec![0.0f32; 4096];
-        while skip > 0 {
-            let n = (skip as usize).min(4096);
-            let got = self.read_into(&mut l[..n], &mut r[..n])?;
-            if got == 0 {
-                break;
-            }
-            skip -= got as u64;
-        }
+        self.skip_to = frame_ts;
+        self.cursor = frame;
         Ok(())
     }
 
@@ -161,7 +177,8 @@ impl StreamReader {
         Ok(done)
     }
 
-    /// Decode the next packet with decoder panics contained; a contained failure ends the stream.
+    /// Decode up to the next packet with wanted frames (false at the end), with decoder panics
+    /// contained; a contained failure ends the stream.
     fn decode_next(&mut self) -> Result<bool, DecodeError> {
         let r = crate::decode::contain(|| self.decode_next_inner());
         if r.is_err() {
@@ -188,6 +205,13 @@ impl StreamReader {
             };
             buf.copy_to_vecs_planar::<f32>(&mut self.scratch);
             let n = self.scratch.first().map(|c| c.len()).unwrap_or(0);
+            // what this packet has before the wanted frame; all of it when it has nothing, as the
+            // first packets have that are only the encoder's delay
+            let start = packet.pts.get() + packet.trim_start.get() as i64;
+            let skip = (self.skip_to - start).clamp(0, n as i64) as usize;
+            if skip == n {
+                continue;
+            }
             self.pend_l.clear();
             self.pend_r.clear();
             self.pend_l.extend_from_slice(&self.scratch[0][..n]);
@@ -201,8 +225,8 @@ impl StreamReader {
                     *v = 0.0;
                 }
             }
-            self.pend_pos = 0;
-            return Ok(n > 0);
+            self.pend_pos = skip;
+            return Ok(true);
         }
     }
 }
