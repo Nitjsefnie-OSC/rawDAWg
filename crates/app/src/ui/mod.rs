@@ -2729,7 +2729,7 @@ impl App {
                     cmds.push(Command::SetChannelMute { id: ch.id, mute });
                 }
                 let mut solo = ch.solo;
-                if ui.toggle_value(&mut solo, "S").on_hover_text("Solo").changed() {
+                if ui.toggle_value(&mut solo, "S").on_hover_text("Solo: only soloed channels play").changed() {
                     cmds.push(Command::SetChannelSolo { id: ch.id, solo });
                 }
                 if ui.button(egui::RichText::new(&ch.name).strong()).on_hover_text("Open the instrument editor").clicked() {

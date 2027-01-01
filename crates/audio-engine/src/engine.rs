@@ -3725,6 +3725,13 @@ impl Engine {
                 br[i] += cr[i];
             }
         }
+        // (so far the strips hold nothing but clips, which a solo silences like rack channels; the
+        // delays above ran on)
+        for (m, plays_all) in self.plan.mixer.iter_mut().zip(&self.plan.plays_all) {
+            if !plays_all {
+                m.buffer.clear(frames);
+            }
+        }
         // 4b. input monitoring (off by default): captured blocks → the chosen mixer channel
         self.render_monitor(frames);
         // what processors (hosted plugins) are told: the playhead at the block's start (after a
@@ -3800,7 +3807,7 @@ impl Engine {
                 ch.comp[0].delay_block(sl, ch.comp_frames);
                 ch.comp[1].delay_block(sr, ch.comp_frames);
             }
-            let audible = !ch.mute && (!plan.any_solo || plan.solo_mixer[ch.mixer_index] || plan.solo_feed[ch.mixer_index]);
+            let audible = !ch.mute && (ch.solo || plan.plays_all[ch.mixer_index]);
             let mut peak = 0.0f32;
             let dest = &mut plan.mixer[ch.mixer_index].buffer;
             let (dl, dr) = dest.stereo_mut(frames);

@@ -5,6 +5,19 @@ Policy: `deny.toml`. CI runs the same check on every push (`.github/workflows/ci
 license list (`THIRD-PARTY-LICENSES.txt`) and a CycloneDX SBOM (`sbom.cdx.json`), both generated
 from `Cargo.lock` by `cargo xtask package`.
 
+## Run of 2026-12-31, later the same day (branch `fix/zbus-5.19.3`)
+
+CI's "Dependency audit" failed on a pull request that does not touch `Cargo.lock` (#307), on a new
+advisory: RUSTSEC-2026-0752 (`zbus` 5.19.2: a service whose methods add, remove or look up objects
+can deadlock and answer no more calls until it is restarted). The crate comes in only on Linux,
+through eframe 0.37's accessibility bridge. Whether the bridge can be made to deadlock was not
+checked.
+
+- **Upgrade:** `zbus` and `zbus_macros` 5.19.2 → 5.19.3. No other crate changes.
+- The three *unmaintained* notices stay.
+
+`cargo deny check` exited 0: advisories ok, bans ok, licenses ok, sources ok.
+
 ## Run of 2026-12-31 (branch `fix/zbus-zvariant-advisories`)
 
 CI's "Dependency audit" failed on a pull request that does not touch `Cargo.lock` (#286), on two
