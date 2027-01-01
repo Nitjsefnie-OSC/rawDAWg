@@ -403,10 +403,15 @@ impl App {
         self.files.lock.as_ref().is_some_and(|l| ProjectLock::read(dir).as_ref() == Some(&l.info))
     }
 
-    /// Why nothing is written into the never-saved project's folder `dir`, if this window does not hold
-    /// it: it is another window's, which records into it and deletes it when it is done.
+    /// Why nothing is written into the folder `dir` of a never-saved project, if this window does not hold
+    /// it: it is another window's, which records into it and deletes it when it is done. So it is by every
+    /// path: by another one than its own a folder without the mark is open as a saved project here
+    /// ([`Self::project_dir`]), and is that window's all the same (review 6580609466). (So is any folder that
+    /// lies there, as with the lock: [`ProjectLock::acquire_beside`].)
     pub(crate) fn not_ours(&self, dir: &Path) -> Option<String> {
-        (self.is_never_saved() && !self.holds(dir)).then(|| format!("Another rawDAWg window has the folder of this project ({}); use File › Save As… first", dir.display()))
+        let in_the_area = || self.unsaved_root.as_deref().and_then(|root| folder_in(root, dir)).is_some();
+        (!self.holds(dir) && (self.is_never_saved() || in_the_area()))
+            .then(|| format!("Another rawDAWg window has the folder of this project ({}); use File › Save As… first", dir.display()))
     }
 
     /// Whether `dir` ([`Self::project_dir`]) is the folder of a never-saved project: one of the per-user
@@ -508,10 +513,19 @@ impl App {
         left
     }
 
-    /// Delete the autosaves this session wrote: the work they protect was saved or given up.
-    /// Older ones (a crash the user chose to keep) stay.
-    fn forget_session_autosaves(&mut self) {
-        Self::forget_autosaves(std::mem::take(&mut self.files.session_autosaves));
+    /// The work in a saved project was saved, or given up ([`Self::forget_placed_takes`]): the files of its
+    /// placed takes go, and the autosaves this session wrote. Older ones (a crash the user chose to keep)
+    /// stay. Nothing goes from a folder of the never-saved projects' area, open by another path, that
+    /// another window has taken over ([`ProjectLock::clear_up`]).
+    fn forget_in_saved(lock: Option<&ProjectLock>, takes: Vec<super::recording::PlacedTake>, autosaves: Vec<PathBuf>, given_up: bool) {
+        let clear = || {
+            Self::forget_placed_takes(takes, given_up);
+            Self::forget_autosaves(autosaves);
+        };
+        match lock {
+            Some(lock) => lock.clear_up(clear),
+            None => clear(),
+        }
     }
 
     fn forget_autosaves(autosaves: Vec<PathBuf>) {
@@ -538,8 +552,8 @@ impl App {
     pub(crate) fn give_up_session_work(&mut self) -> bool {
         let takes = std::mem::take(&mut self.files.placed_takes);
         if !self.is_never_saved() {
-            Self::forget_placed_takes(takes, true);
-            self.forget_session_autosaves();
+            let autosaves = std::mem::take(&mut self.files.session_autosaves);
+            Self::forget_in_saved(self.files.lock.as_ref(), takes, autosaves, true);
             return false;
         }
         let project = self.project_to_leave();
@@ -657,8 +671,7 @@ impl App {
         let take_stays = match left_never_saved {
             Some(project) => Self::end_never_saved(left_lock, left_takes, left_autosaves, Some(&project)),
             None => {
-                Self::forget_placed_takes(left_takes, left_saved);
-                Self::forget_autosaves(left_autosaves);
+                Self::forget_in_saved(left_lock.as_ref(), left_takes, left_autosaves, left_saved);
                 false
             }
         };
@@ -932,6 +945,10 @@ impl App {
             self.open_save_as();
             return if self.files.dialog == Some(FileDialog::SaveAs) { SaveResult::SaveAsOpened } else { SaveResult::NotSaved };
         };
+        if let Some(why) = self.not_ours(&path) {
+            self.status_line = format!("Not saved. {why}");
+            return SaveResult::NotSaved;
+        }
         let revision = self.history.revision();
         self.project.revision = revision;
         // the committed project (`History::committed`): a drag's preview is no edit yet (Escape
@@ -941,8 +958,8 @@ impl App {
         match rawdawg_project::save_project_in_place(&path, &committed) {
             Ok(()) => {
                 self.history.mark_saved_at(revision);
-                self.forget_session_autosaves();
-                Self::forget_placed_takes(std::mem::take(&mut self.files.placed_takes), false);
+                let (takes, autosaves) = (std::mem::take(&mut self.files.placed_takes), std::mem::take(&mut self.files.session_autosaves));
+                Self::forget_in_saved(self.files.lock.as_ref(), takes, autosaves, false);
                 self.files.last_autosave_note = None;
                 self.status_line = format!("Saved {}", path.display());
                 SaveResult::Saved
@@ -1097,8 +1114,7 @@ impl App {
                     let keep = copied.is_err().then(|| self.project_to_leave());
                     Self::end_never_saved(old_lock, placed, std::mem::take(&mut self.files.session_autosaves), keep.as_ref())
                 } else {
-                    Self::forget_placed_takes(placed, false);
-                    self.forget_session_autosaves();
+                    Self::forget_in_saved(old_lock.as_ref(), placed, std::mem::take(&mut self.files.session_autosaves), false);
                     false
                 };
                 self.project_path = Some(dst.clone());
@@ -1570,7 +1586,7 @@ impl App {
 
     pub(crate) fn autosave_now(&mut self, dir: &Path) {
         // a never-saved project's folder too: only while this window holds it
-        if self.is_never_saved() && !self.holds(dir) {
+        if self.not_ours(dir).is_some() {
             self.files.last_autosave = Some(Instant::now());
             self.files.last_autosave_note = Some(Err(format!("{}: this window does not hold that folder; use Save As to keep your work", dir.display())));
             return;

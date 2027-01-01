@@ -3863,14 +3863,19 @@ fn a_never_saved_project_that_another_window_holds_is_left_as_it_is() {
     let sample = root.join("Kick.wav");
     a_wav(&sample);
     for (n, how) in ["save as", "new", "open", "close", "discard and close", "recover another"].into_iter().enumerate() {
-        // (with a take in it or not; opened by its path or by a link to it, review 6574113004)
-        for (take, linked) in [(true, false), (false, false), (true, true), (false, true)] {
+        // (with a take in it or not; opened by its path or by a link to it, review 6574113004; and with the
+        // mark or not: by a link it is a saved project then, and still the other window's, review 6580609466)
+        let marked = [(true, false, true), (false, false, true), (true, true, true), (false, true, true)];
+        for (take, linked, marked) in marked.into_iter().chain([(true, false, false), (true, true, false), (false, true, false)]) {
             if linked && cfg!(not(unix)) {
                 continue;
             }
-            let unsaved = root.join(format!("unsaved-{n}-{take}-{linked}"));
+            let unsaved = root.join(format!("unsaved-{n}-{take}-{linked}-{marked}"));
             let (a, working, wav, journal) = never_saved_with_a_left_take(&unsaved);
             drop(a);
+            if !marked {
+                let _ = std::fs::remove_file(working.join(rawdawg_project::lock::WORKING_MARK));
+            }
             if !take {
                 std::fs::remove_file(&wav).unwrap();
                 std::fs::remove_file(&journal).unwrap();
@@ -3880,12 +3885,15 @@ fn a_never_saved_project_that_another_window_holds_is_left_as_it_is() {
             assert_eq!(before.contains_key(&wav), take);
             let mut b = Harness::with_recovery_dir(None, None, unsaved.clone());
             assert!(b.app.files.recovery.is_empty(), "in use: not offered");
-            let path = if linked { linked_to(&working, &root.join(format!("link-{n}-{take}"))) } else { working.clone() };
-            assert!(b.app.open_project_checked(path));
-            assert!(b.app.files.read_only.is_some() && b.app.is_never_saved(), "{}", b.app.status_line);
-            assert_eq!(b.app.project_path.as_ref(), Some(&working));
+            let path = if linked { linked_to(&working, &root.join(format!("link-{n}-{take}-{marked}"))) } else { working.clone() };
+            assert!(b.app.open_project_checked(path.clone()));
+            let by_itself = marked || !linked;
+            assert!(b.app.files.read_only.is_some() && b.app.is_never_saved() == by_itself, "{}", b.app.status_line);
+            assert_eq!(b.app.project_path.as_ref(), Some(if by_itself { &working } else { &path }));
             let track = add_track(&mut b, "Mine");
             b.app.autosave_now(&working);
+            // (at once: leaving the project clears an autosave away)
+            assert!(tree(&working) == before, "{how}, a take: {take}, linked: {linked}, marked: {marked}: an autosave");
             // (review 6572885127: its media and recordings went into the other one's folder, and were
             // deleted with it)
             assert!(b.app.import_asset_only(&sample).is_err_and(|e| e.contains("Another rawDAWg window has the folder")));
@@ -3896,7 +3904,7 @@ fn a_never_saved_project_that_another_window_holds_is_left_as_it_is() {
             assert!(b.app.project.assets.is_empty());
             match how {
                 "save as" => {
-                    let copy = root.join(format!("Copy {take} {linked}.rawdawg"));
+                    let copy = root.join(format!("Copy {take} {linked} {marked}.rawdawg"));
                     b.app.start_save(copy.clone(), None);
                     b.settle_workers();
                     assert_eq!(b.app.project_path, Some(copy), "{}", b.app.status_line);
@@ -3928,12 +3936,25 @@ fn a_never_saved_project_that_another_window_holds_is_left_as_it_is() {
     }
     // held until another window took it over, just before or while Save As was writing the copy: from then
     // on it is that one's, with the autosave and the recordings, placed or not, that this one made in it
-    for (n, how) in ["save as", "during a save as", "new", "open", "close", "discard and close"].into_iter().enumerate() {
+    let ways = ["save as", "during a save as", "new", "open", "close", "discard and close", "save"];
+    for (n, (how, by_a_link)) in ways[..6].iter().map(|how| (*how, false)).chain(ways.iter().map(|how| (*how, cfg!(unix)))).enumerate() {
         let (mut a, taken, ..) = never_saved_with_a_left_take(&root.join(format!("taken over-{n}")));
+        if by_a_link {
+            // (without the mark, so it is a saved project by a link)
+            drop(a);
+            let _ = std::fs::remove_file(taken.join(rawdawg_project::lock::WORKING_MARK));
+            a = Harness::with_recovery_dir(None, None, taken.parent().unwrap().to_path_buf());
+            assert!(a.app.open_project_checked(linked_to(&taken, &root.join(format!("link to a taken one {n}")))), "{}", a.app.status_line);
+            assert!(!a.app.is_never_saved() && a.app.files.read_only.is_none(), "{}", a.app.status_line);
+        } else if how == "save" {
+            continue;
+        }
+        let had = (a.app.files.placed_takes.len(), a.app.files.session_autosaves.len());
         let track = add_track(&mut a, "Guitar");
         let (_, placed) = record_audio(&mut a, track);
         a.app.autosave_now(&taken);
-        assert!(a.app.files.placed_takes.len() == 1 && a.app.files.session_autosaves.len() == 1 && placed.is_file(), "{}", a.app.status_line);
+        assert_eq!((a.app.files.placed_takes.len(), a.app.files.session_autosaves.len()), (had.0 + 1, had.1 + 1), "{}", a.app.status_line);
+        assert!(placed.is_file());
         if how != "during a save as" {
             foreign_lock(&taken);
         }
@@ -3953,11 +3974,15 @@ fn a_never_saved_project_that_another_window_holds_is_left_as_it_is() {
                 a.app.history.mark_saved();
                 eframe::App::on_exit(&mut a.app);
             }
+            "save" => {
+                assert!(matches!(a.app.save_project_checked(), super::project_files::SaveResult::NotSaved));
+                assert!(a.app.status_line.contains("Another rawDAWg window has the folder"), "{}", a.app.status_line);
+            }
             _ => assert!(!a.app.give_up_session_work()),
         }
-        assert!(tree(&taken) == before, "{how}: {}", a.app.status_line);
+        assert!(tree(&taken) == before, "{how}, by a link: {by_a_link}: {}", a.app.status_line);
         drop(a);
-        assert!(tree(&taken) == before, "{how}: once closed");
+        assert!(tree(&taken) == before, "{how}, by a link: {by_a_link}: once closed");
     }
     // a recording that was under way then stays where it is, and this window says so
     let (mut a, working, ..) = never_saved_with_a_left_take(&root.join("under way"));

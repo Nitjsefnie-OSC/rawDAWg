@@ -335,6 +335,18 @@ impl ProjectLock {
         self
     }
 
+    /// Clear up in the folder (`clear`), unless another window has taken it over. In one that lies in the
+    /// per-user area nobody can take it meanwhile; a saved project's elsewhere is not asked about, as its lock
+    /// has no such guard.
+    pub fn clear_up(&self, clear: impl FnOnce()) {
+        let Some(shown) = &self.guarded else { return clear() };
+        let Ok(_guard) = WorkingGuard::hold(shown, GUARD_WAIT) else { return };
+        let ours = self.path.parent().and_then(Path::parent).is_some_and(|dir| Self::read(dir).as_ref() == Some(&self.info));
+        if ours {
+            clear();
+        }
+    }
+
     /// This session is done with its working folder. While it is certainly ours, and nobody can take
     /// it, `finish` clears up in it and answers whether it has to stay; else it is deleted, if rawDAWg
     /// made it ([`WORKING_MARK`]), and only then let go. Nothing in it is touched when another window has
@@ -663,6 +675,21 @@ mod tests {
                     drop(busy);
                 });
                 assert!(ProjectLock::read(&dir).is_none(), "{case}");
+                // what this session leaves there goes only while it is its own, and nobody takes it meanwhile
+                let here = take_over().unwrap();
+                let cleared = std::sync::atomic::AtomicBool::new(false);
+                let clear = || cleared.store(true, std::sync::atomic::Ordering::SeqCst);
+                let busy = WorkingGuard::hold(&dir, GUARD_WAIT).unwrap();
+                std::thread::scope(|s| {
+                    s.spawn(|| here.clear_up(clear));
+                    std::thread::sleep(wait);
+                    assert!(!cleared.load(std::sync::atomic::Ordering::SeqCst), "{case}: it waits");
+                    drop(busy);
+                });
+                assert!(cleared.load(std::sync::atomic::Ordering::SeqCst), "{case}");
+                let taken = ProjectLock::acquire_left_as(&dir, true, of(&windows[0])).unwrap();
+                here.clear_up(|| panic!("not ours"));
+                drop((here, taken));
                 // by that path it is a saved project, which nothing ends
                 assert_eq!(take_over().unwrap().end_working(|_| panic!("not ended")), Ended::NotOurs, "{case}");
             }

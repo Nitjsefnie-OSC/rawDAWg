@@ -92,6 +92,13 @@ engine, the recorder, the recorded files, the alignment of takes, the project fo
      By another path such a folder is opened as a saved project, and its lock was then taken without the
      guard: the window that had it by its own path could be ending it, and let go of the other one's lock
      (review 6580571279). Replace in Save As takes the lock the same way.
+   - So does who may write into it (`App::not_ours`). By another path a folder without the mark is open as a
+     saved project, also read-only while another window holds it, and that one could import and record into it
+     (review 6580609466). Now a window that does not hold such a folder imports, records, autosaves and saves
+     nothing there, and says to use Save As. Nor does it clear up there when it is done: its own takes and
+     autosaves stay when another window has taken the folder over (`ProjectLock::clear_up`).
+   - A saved project that is mounted in the area still opens as a saved one by its own
+     path. While another window holds it, it takes nothing in, as above.
    - The folder is deleted only when it is certain that no recording is in it
      (`capture_writer::scan_left`, review 6571584047). A journal that cannot be read or understood,
      beside a file with sound, may be one, and so may a folder that cannot be listed. All of it stays
@@ -181,14 +188,14 @@ capture writer, fed by a mock input.
 | `a_recording_left_by_new_open_or_a_close_is_offered_at_the_next_start` | design 5: a second start of the app for each way to leave the project, one with no room for the project; what the offer says; Not now, Recover (at the tempo it was recorded at), Save As, and nothing left to offer; Discard |
 | `save_as_takes_a_recording_that_could_not_be_placed_along` | design 5: from a never-saved and a saved project; the next start with the copy; a placed take, and a folder another window holds |
 | `a_recording_that_does_not_get_into_the_copy_is_offered_at_the_next_start` | design 5: the copy of the take fails |
-| `a_never_saved_project_that_another_window_holds_is_left_as_it_is` | every file of the folder before and after an import, a recording, an autosave and then Save As, New, Open, a close, giving up the work and recovering another project, with a take in it and without; the same after the folder was taken over, with an autosave and a placed take of this window in it; a recording under way then; Discard after another window took the offered project |
+| `a_never_saved_project_that_another_window_holds_is_left_as_it_is` | every file of the folder before and after an import, a recording, an autosave and then Save As, New, Open, a close, giving up the work and recovering another project, with a take in it and without; the same after the folder was taken over, with an autosave and a placed take of this window in it; a recording under way then; Discard after another window took the offered project; all of it also for a folder without the mark, opened by a link, where Save changes nothing either |
 | `a_never_saved_project_is_let_go_and_deleted_in_one_step_for_every_other_window` | another window that is just taking the folder over, or only looks, for each way to leave; Recover, Discard and Open of a project that another window discarded; a folder opened or taken over, which goes with that window, or is gone by then, by its path, a link to it, to its `project.json` or to the area, also at startup; saved projects by a link |
 | `a_folder_of_the_never_saved_area_is_taken_the_same_way_however_it_is_reached` | a folder with the mark and without it, opened by another path, also at startup, taken over, and chosen for Replace, while another window is at it |
 | `a_saved_project_stays_one_by_whichever_link_it_is_opened` | a saved project with a recording that a crash left, opened by its path, a link, a link in the area, a link to that, and a folder in a linked one; left by New, Open, a close and Save As: the project, that recording and its journal stay (Save As takes them along); a link in the area is not offered at the start |
 | `a_saved_project_that_the_never_saved_area_shows_too_is_never_deleted` | a saved project with a recording that a crash left, that is also a folder of the area, under a name of its own or one like a never-saved project's; or a backup of one with a copy of the mark; opened by either path, also at startup, and offered; left by New, Open, a close, Save As, Recover then New, and Discard: every file of the project stays, and the recording unless it was saved or discarded |
 | `a_saved_project_mounted_in_the_never_saved_area_is_never_deleted` | the same with a real bind mount (HL-15) |
 | `lock.rs`: `of_two_windows_that_want_a_left_folder_one_gets_it`, `a_left_folder_is_recovered_whole_or_deleted_and_never_both`, `a_working_folder_is_ended_only_by_the_one_who_has_it` | hundreds of races of two threads that stand for two live processes; taken over, let go, a busy guard, a saved project; a folder without the mark, with that of another, or a copy with its own name in the place of the first |
-| `lock.rs`: `a_folder_in_the_area_changes_hands_in_one_way_by_every_path` | the reviewer's order: taken over by another path while the window that has it is ending it, with the mark and without it, where it stays and where it goes; let go while another one is at it; a folder elsewhere with the same name needs no guard |
+| `lock.rs`: `a_folder_in_the_area_changes_hands_in_one_way_by_every_path` | the reviewer's order: taken over by another path while the window that has it is ending it, with the mark and without it, where it stays and where it goes; let go while another one is at it; a folder elsewhere with the same name needs no guard; what a session clears up there waits for the guard, and is left once the folder is another window's |
 | `lock.rs`: `the_mark_is_for_the_one_folder_it_was_written_for` | another name, number, time and file system; the device number of all of it changed by a restart |
 | `a_recording_whose_journal_cannot_be_read_is_never_deleted_with_its_project` | a journal cut short, empty, and unreadable, for Save As, New, Open and a close: the WAV, what is said, the offer, Recover, Save As again, and the journal back; what keeps nothing |
 | `a_recording_that_was_never_saved_comes_back_whatever_is_done_with_an_older_autosave` | a placed take, a crash, an autosave from before it: all three answers, a second crash, then Save |
@@ -242,7 +249,7 @@ a case was added (the autosaves of a project that is discarded).
 
 After review 6578706738 (a backup with a copy of the mark), 9 mutations, all caught.
 
-After review 6580571279 (a folder without the mark, by another path), 8 mutations, all caught.
+After reviews 6580571279 and 6580609466 (a folder without the mark, by another path), 16 mutations, all caught.
 
 Not run: such a folder through a link or a mount on Windows.
 
