@@ -959,6 +959,64 @@ fn audio_clips_follow_track_routing_mute_and_pattern_mode() {
 }
 
 #[test]
+fn a_soloed_track_plays_alone_with_the_automation_and_the_length_of_the_song() {
+    // issue #139: Solo on a playlist track did nothing. Bar 1: a pattern clip; bar 2: an audio
+    // clip on a track of its own; bar 3: the pattern again on a third track; and the synth's volume
+    // automated there, on a fourth; the song ends with bar 4, a clip on a fifth
+    use rawdawg_project::{AutomationCurve, AutomationMode, AutomationPoint, AutomationTarget, Clip, ClipContent, Interpolation, Track};
+    use rawdawg_types::{ClipId, CurveId, TrackId};
+    let (dir, mut p, _, _) = audio_clip_project("solo");
+    p.patterns[0].lanes[0].notes = project_with_notes(&[(0, 960, 69)]).patterns[0].lanes[0].notes.clone();
+    let target = AutomationTarget { instance_id: p.channels[0].instrument.id, param_id: rawdawg_synthesizer::params::MASTER_GAIN };
+    let point = |tick, value| AutomationPoint { id: rawdawg_types::PointId::new(), tick: Tick(tick), value, interpolation: Interpolation::Step };
+    let curve = AutomationCurve {
+        id: CurveId::new(),
+        name: "Gain".into(),
+        target,
+        points: vec![point(0, 0.0), point(960, 0.0)],
+        mode: AutomationMode::Read,
+        disabled: false,
+        pattern_id: None,
+    };
+    let mut add = |start: i64, content: ClipContent| {
+        let track = TrackId::new();
+        p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+        p.clips.push(Clip { split_from: None, id: ClipId::new(), track_id: track, start_tick: Tick(start), length_ticks: Tick(3840), muted: false, content });
+    };
+    let pattern = ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: false };
+    add(0, pattern.clone());
+    add(2 * 3840, pattern.clone());
+    add(2 * 3840, ClipContent::Automation { curve_id: curve.id, source_offset_ticks: Tick(0), looped: false });
+    add(3 * 3840, pattern);
+    p.automation.push(curve);
+    rawdawg_project::validate(&p).unwrap();
+    // (the tracks: audio, pattern in bar 1, pattern in bar 3, automation, pattern in bar 4)
+    let bars = |p: &Project| {
+        let (l, _, _) = render_project(p, &OfflineOptions { end_tick: None, ..song_opts(&dir) }).unwrap();
+        assert_eq!(l.len(), 4 * 96_000, "a solo leaves the song as long as it is");
+        [0, 1, 2].map(|bar| peak(&l[bar * 96_000 + 4_800..][..38_400]) > 0.02)
+    };
+    let soloed = |which: &[usize]| {
+        let mut q = p.clone();
+        which.iter().for_each(|i| q.tracks[*i].solo = true);
+        q
+    };
+    // in bar 3 the automation turns the synth down to silence
+    assert_eq!(bars(&soloed(&[])), [true, true, false], "no solo");
+    assert_eq!(bars(&soloed(&[0])), [false, true, false], "the audio track");
+    assert_eq!(bars(&soloed(&[1])), [true, false, false], "a pattern track");
+    assert_eq!(bars(&soloed(&[0, 1])), [true, true, false], "two tracks");
+    assert_eq!(bars(&soloed(&[2])), [false, false, false], "its automation still plays, from a track that is not soloed");
+    let mut muted = soloed(&[2]);
+    muted.tracks[3].mute = true;
+    assert_eq!(bars(&muted), [false, false, true], "unless that track is muted");
+    let mut both = soloed(&[0, 1]);
+    both.tracks[1].mute = true;
+    assert_eq!(bars(&both), [false, true, false], "a muted track stays silent soloed");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+#[test]
 fn audio_clips_restart_at_the_loop_wrap_and_render_allocation_free() {
     use rawdawg_project::LoopRange;
     let (dir, mut p, _tid, _cid) = audio_clip_project("loop");

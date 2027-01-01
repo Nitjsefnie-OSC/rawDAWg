@@ -503,7 +503,8 @@ fn audio_clip_nodes(
 ) -> (Vec<AudioClipNode>, Option<crate::stream::StreamWorker>) {
     let mut out = Vec::new();
     let mut stream_requests: Vec<crate::stream::StreamRequest> = Vec::new();
-    for clip in &project.clips {
+    let plays = rawdawg_project::arrangement::playing_clips(project);
+    for (clip, plays) in project.clips.iter().zip(plays) {
         let ClipContent::Audio {
             asset_id,
             source_offset_frames,
@@ -518,13 +519,10 @@ fn audio_clip_nodes(
         else {
             continue;
         };
-        if clip.muted || out.len() >= MAX_AUDIO_CLIPS {
+        if !plays || out.len() >= MAX_AUDIO_CLIPS {
             continue;
         }
         let Some(track) = project.tracks.iter().find(|t| t.id == clip.track_id) else { continue };
-        if track.mute {
-            continue;
-        }
         // resident when the cache allows it, otherwise streamed from disk
         let (source, asset_rate, asset_frames) = match assets.sample(asset_id) {
             Some(asset) if asset.is_valid() && asset.frames() > 0 => {

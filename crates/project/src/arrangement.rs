@@ -1,13 +1,36 @@
 //! What Song playback and MIDI export both read of the arrangement (review 6426295402: each had
 //! its own expansion, and a note playing on across a split ended at the split in a MIDI export
-//! only): which clips play, which clip carries on where another stops (Split's right half), and
-//! how far each clip's notes reach.
+//! only): which clips play (what mute and solo leave), which clip carries on where another
+//! stops (Split's right half), and how far each clip's notes reach.
 
 use crate::model::{ClipContent, Project};
+use rawdawg_types::TrackId;
+use std::collections::HashSet;
+
+/// Which clips (by index) are not muted, nor on a muted track. The song lasts as long as these:
+/// soloing a track changes what is heard, not where the song ends.
+pub fn unmuted_clips(project: &Project) -> Vec<bool> {
+    let muted: HashSet<TrackId> = project.tracks.iter().filter(|t| t.mute).map(|t| t.id).collect();
+    project.clips.iter().map(|c| !c.muted && !muted.contains(&c.track_id)).collect()
+}
+
+/// Which clips (by index) play in the song: not muted, nor on a muted track, and on a soloed
+/// track while any track is soloed. Automation clips play on whatever is soloed: they shape the
+/// sound of the clips that do, and live on tracks of their own.
+pub fn playing_clips(project: &Project) -> Vec<bool> {
+    let mut plays = unmuted_clips(project);
+    let soloed: HashSet<TrackId> = project.tracks.iter().filter(|t| t.solo).map(|t| t.id).collect();
+    if !soloed.is_empty() {
+        for (plays, c) in plays.iter_mut().zip(&project.clips) {
+            *plays &= soloed.contains(&c.track_id) || matches!(c.content, ClipContent::Automation { .. });
+        }
+    }
+    plays
+}
 
 /// The clips of a project (by index) as the song plays them on across splits.
 pub struct SplitLinks {
-    /// It plays: not muted, nor on a muted track.
+    /// It plays ([`playing_clips`]).
     pub plays: Vec<bool>,
     /// The clip that carries it on: Split's right half (`Clip::split_from`), while it still
     /// starts where this one stops, on its track and in its source, and both play. Only Split
@@ -25,9 +48,8 @@ pub struct SplitLinks {
 impl SplitLinks {
     /// One pass over the clips (and one sort).
     pub fn of(project: &Project) -> Self {
-        let tracks: std::collections::HashMap<rawdawg_types::TrackId, bool> = project.tracks.iter().map(|t| (t.id, t.mute)).collect();
         let clips = &project.clips;
-        let plays: Vec<bool> = clips.iter().map(|c| !c.muted && !tracks.get(&c.track_id).copied().unwrap_or(false)).collect();
+        let plays = playing_clips(project);
         let place: std::collections::HashMap<rawdawg_types::ClipId, usize> = clips.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
         let mut next: Vec<Option<usize>> = vec![None; clips.len()];
         for (j, right) in clips.iter().enumerate() {

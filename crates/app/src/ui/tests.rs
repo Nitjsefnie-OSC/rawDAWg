@@ -12404,6 +12404,38 @@ fn splitting_audio_and_automation_clips_changes_nothing_you_hear() {
 }
 
 #[test]
+fn the_s_button_of_a_playlist_track_leaves_only_that_track_playing() {
+    use rawdawg_audio_engine::offline::{OfflineOptions, render_project};
+    let fixture = PathBuf::from("../../fixtures/demo-song.rawdawg");
+    let mut h = Harness::new(Some("../../fixtures/demo-song.rawdawg"));
+    h.frame(vec![]);
+    let render = |p: &rawdawg_project::Project| {
+        let opts = OfflineOptions { mode: TransportMode::Song, tail_seconds: 0.0, project_dir: Some(fixture.clone()), ..OfflineOptions::default() };
+        render_project(p, &opts).expect("render").0
+    };
+    let peak = |s: &[f32]| s.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    let before = render(&h.app.project);
+    // the sample plays for the first second of the song, the patterns to its end
+    let audio = h.app.project.clips.iter().find(|c| matches!(c.content, rawdawg_project::ClipContent::Audio { .. })).unwrap().track_id;
+    let row = h.app.project.tracks.iter().position(|t| t.id == audio).unwrap();
+    let surface = h.rect(egui::Id::unique("playlist-surface"));
+    let (lane, next) = (super::playlist::lane_point(&h.app.playlist, surface, 0, row), super::playlist::lane_point(&h.app.playlist, surface, 0, row + 1));
+    let in_header = |r: egui::Rect| r.right() < lane.x && (r.center().y - lane.y).abs() < (next.y - lane.y) / 2.0;
+    let buttons: Vec<egui::Rect> = h.drawn_nodes().into_iter().filter(|(t, r)| t == "S" && in_header(*r)).map(|(_, r)| r).collect();
+    let [button] = buttons[..] else { panic!("one S button in the track's header: {buttons:?}") };
+    h.click_at(button.center(), egui::PointerButton::Primary);
+    assert_eq!(h.app.project.tracks.iter().filter(|t| t.solo).map(|t| t.id).collect::<Vec<_>>(), [audio]);
+    let soloed = render(&h.app.project);
+    assert_eq!(soloed.len(), before.len(), "the song is as long as before");
+    assert!(peak(&soloed[..48_000 * 2]) > 0.05, "the sample is heard");
+    let last = before.len() / 4 * 3;
+    let (rest, song) = (peak(&soloed[last..]), peak(&before[last..]));
+    assert!(song > 0.05 && rest < song / 100.0, "the other tracks are silent: {rest} of {song}");
+    h.app.undo();
+    assert_eq!(render(&h.app.project), before, "Undo brings the song back");
+}
+
+#[test]
 fn splitting_a_44k_sample_inside_its_fades_changes_nothing_you_hear() {
     use rawdawg_audio_engine::offline::{OfflineOptions, render_project};
     use rawdawg_project::{ClipContent, Command};
