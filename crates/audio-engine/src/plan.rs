@@ -57,6 +57,7 @@ pub struct ChannelNode {
     pub pan_l: f32,
     pub pan_r: f32,
     pub mute: bool,
+    pub solo: bool,
     pub mixer_index: usize,
     /// Peak meter of the last block (copied to status).
     pub peak: f32,
@@ -277,6 +278,12 @@ pub struct Plan {
     /// (and everything upstream of them): they keep processing and delivering to those
     /// dependencies, while their own output to the mix stays silent.
     pub solo_feed: Vec<bool>,
+    /// Mixer nodes that play all that is routed straight to them: every one while nothing is
+    /// soloed; else those soloed themselves and those of `solo_feed`. Another node on a soloed
+    /// path (the strip of a soloed rack channel, a bus or the master below a soloed strip) plays
+    /// its soloed rack channels and the strips it gets, not the channels and audio clips
+    /// that share it (issue #140).
+    pub plays_all: Vec<bool>,
     /// Processor slots (events and meters are addressed by slot index).
     pub slots: Vec<Slot>,
     pub slot_instances: Vec<InstanceId>,
@@ -799,6 +806,7 @@ pub fn compile_with(
             pan_l: pl,
             pan_r: pr,
             mute: c.mute,
+            solo: c.solo,
             mixer_index,
             peak: 0.0,
             latency: 0,
@@ -904,6 +912,7 @@ pub fn compile_with(
             }
         }
     }
+    let plays_all = project.mixer.channels.iter().zip(&solo_feed).map(|(m, feed)| !any_solo || m.solo || *feed).collect();
     let tempo = project.tempo_map().map_err(|e| CompileError::Invalid(e.to_string()))?;
     let meter = project.meter_map().map_err(|e| CompileError::Invalid(e.to_string()))?;
     let pattern_schedule =
@@ -961,6 +970,7 @@ pub fn compile_with(
         any_solo,
         solo_mixer,
         solo_feed,
+        plays_all,
         audio_clips,
         slots,
         slot_instances: slot_instances.clone(),
@@ -1027,6 +1037,7 @@ impl Plan {
             any_solo: false,
             solo_mixer: vec![false],
             solo_feed: vec![false],
+            plays_all: vec![true],
             audio_clips: Vec::new(),
             slots: vec![],
             slot_instances: vec![],

@@ -772,6 +772,96 @@ fn sends_pre_post_and_sidechain_route_where_declared() {
     assert!(peak(&sc) < 0.002 && peak(&sc) < peak(&pre) * 0.01, "sidechain sends never enter the audio path: {}", peak(&sc));
 }
 
+/// Another rack channel on `to`, a copy of the first, playing `notes` in the same pattern.
+fn add_channel(p: &mut Project, to: rawdawg_types::MixerChannelId, notes: &[(i64, i64, u8)]) {
+    let mut ch = p.channels[0].clone();
+    ch.id = rawdawg_types::ChannelId::new();
+    ch.instrument.id = rawdawg_types::InstanceId::new();
+    ch.mixer_id = to;
+    let notes = project_with_notes(notes).patterns[0].lanes[0].notes.clone();
+    p.patterns[0].lanes.push(rawdawg_project::Lane { channel_id: ch.id, notes, controllers: vec![] });
+    p.channels.push(ch);
+}
+
+#[test]
+fn a_solo_silences_what_shares_a_strip_with_the_soloed_channel() {
+    // issue #140: two channels on one strip, a third straight on the master, each with a beat of
+    // bar 1 to itself; and an audio clip in bar 2, on the master unless its track says otherwise
+    use rawdawg_project::{Clip, ClipContent, Track};
+    let (dir, mut p, _, _) = audio_clip_project("channel-solo");
+    let (mixer, strip) = mixer_project(vec![]);
+    p.mixer.channels.push(rawdawg_project::MixerChannel { output_id: Some(p.mixer.master_id), ..mixer.mixer_channel(strip).unwrap().clone() });
+    p.channels[0].mixer_id = strip;
+    p.patterns[0].lanes[0].notes = project_with_notes(&[(0, 240, 69)]).patterns[0].lanes[0].notes.clone();
+    add_channel(&mut p, strip, &[(960, 240, 69)]);
+    let master = p.mixer.master_id;
+    add_channel(&mut p, master, &[(1920, 240, 69)]);
+    let track = rawdawg_types::TrackId::new();
+    p.tracks.push(Track { id: track, name: "T".into(), color: None, mute: false, solo: false, height: None, mixer_id: None });
+    p.clips.push(Clip {
+        split_from: None,
+        id: rawdawg_types::ClipId::new(),
+        track_id: track,
+        start_tick: Tick(0),
+        length_ticks: Tick(3840),
+        muted: false,
+        content: ClipContent::Pattern { pattern_id: p.patterns[0].id, source_offset_ticks: Tick(0), looped: false },
+    });
+    // which of the three channels and the clip are heard, with these rack channels soloed and
+    // these strips soloed in the mixer
+    let heard = |p: &Project, rack: &[usize], strips: &[rawdawg_types::MixerChannelId]| {
+        let mut q = p.clone();
+        rack.iter().for_each(|i| q.channels[*i].solo = true);
+        strips.iter().for_each(|id| q.mixer_channel_mut(*id).unwrap().solo = true);
+        let (l, _, _) = render_project(&q, &song_opts(&dir)).unwrap();
+        [0, 1, 2, 4].map(|beat| peak(&l[beat * 24_000..][..10_000]) > 0.02)
+    };
+    assert_eq!(heard(&p, &[], &[]), [true, true, true, true], "no solo");
+    assert_eq!(heard(&p, &[0], &[]), [true, false, false, false], "one of the two on the strip");
+    assert_eq!(heard(&p, &[1], &[]), [false, true, false, false], "the other one");
+    assert_eq!(heard(&p, &[2], &[]), [false, false, true, false], "the one on the master");
+    assert_eq!(heard(&p, &[0, 2], &[]), [true, false, true, false], "two channels");
+    assert_eq!(heard(&p, &[], &[strip]), [true, true, false, false], "the strip: all that plays into it");
+    assert_eq!(heard(&p, &[0], &[strip]), [true, true, false, false], "the strip and a channel on it");
+    assert_eq!(heard(&p, &[2], &[strip]), [true, true, true, false], "the strip and a channel elsewhere");
+    assert_eq!(heard(&p, &[], &[master]), [false, false, true, true], "the master: what plays straight into it");
+    let mut muted = p.clone();
+    muted.channels[0].mute = true;
+    assert_eq!(heard(&muted, &[0], &[]), [false; 4], "a muted channel stays silent soloed");
+    // the audio clip on the strip, with the two channels
+    p.tracks[0].mixer_id = Some(strip);
+    assert_eq!(heard(&p, &[0], &[]), [true, false, false, false], "a channel, not the clip on its strip");
+    assert_eq!(heard(&p, &[], &[strip]), [true, true, false, true], "the strip, with the clip on it");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+#[test]
+fn a_soloed_channel_keeps_every_channel_of_the_strip_that_keys_it() {
+    // a pad behind a gate that two drums on one strip open, in beats 2 and 3
+    use rawdawg_project::{Instance, Send, SendTap};
+    let gate = serde_json::json!({ "version": 1, "params": { "sidechain": 1.0, "attack": 0.0, "hold": 0.2, "release": 0.2 } });
+    let (mut p, pad) = mixer_project(vec![Instance::native("native.fx.gate", gate)]);
+    p.channels[0].mixer_id = pad;
+    p.patterns[0].lanes[0].notes = project_with_notes(&[(0, 3840, 57)]).patterns[0].lanes[0].notes.clone();
+    let drums = rawdawg_types::MixerChannelId::new();
+    let master = p.mixer.master_id;
+    let send = Send { target_id: pad, level_db: rawdawg_types::units::Db::UNITY, tap: SendTap::PreFader, sidechain: true };
+    p.mixer.channels.push(rawdawg_project::MixerChannel { id: drums, inserts: vec![], sends: vec![send], output_id: Some(master), ..p.mixer_channel(pad).unwrap().clone() });
+    add_channel(&mut p, drums, &[(960, 240, 69)]);
+    add_channel(&mut p, drums, &[(1920, 240, 69)]);
+    p.channels[0].solo = true;
+    let soloed = render_song_or_pattern(&p);
+    // what the pad sounds like with the drums only keying it
+    p.channels[0].solo = false;
+    p.mixer_channel_mut(drums).unwrap().mute = true;
+    let keyed = render_song_or_pattern(&p);
+    for beat in [1, 2] {
+        assert!(peak(&keyed[beat * 24_000..][..6_000]) > 0.05, "beat {beat}: the drum opens the gate");
+    }
+    assert!(peak(&keyed[..23_000]) < 0.01, "closed before the first drum");
+    assert_eq!(soloed, keyed);
+}
+
 #[test]
 fn insert_effect_processes_audio_receives_params_and_carries_over() {
     use std::collections::HashMap;
