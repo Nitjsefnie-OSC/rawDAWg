@@ -521,6 +521,8 @@ impl Sf2Player {
             let (Some(_), Some(r)) = (v.key, v.region) else { continue };
             // a note the pedal holds is not released yet (SoundFont 2.04, 8.1.2, generator 54)
             let looped = r.looped && !(r.loop_until_release && v.released);
+            // the loop may begin before the zone's start, and a note can be released there
+            let first = if r.looped { r.start.min(r.loop_start) } else { r.start };
             for i in 0..out_l.len() {
                 let e = v.env.next();
                 if !v.env.is_active() {
@@ -548,7 +550,7 @@ impl Sf2Player {
                 } else {
                     let i0 = p.floor() as usize;
                     let frac = (p - i0 as f64) as f32;
-                    let at = |k: isize| -> f32 { data[((i0 as isize + k).clamp(r.start as isize, r.end as isize - 1)) as usize] };
+                    let at = |k: isize| -> f32 { data[((i0 as isize + k).clamp(first as isize, r.end as isize - 1)) as usize] };
                     rawdawg_dsp::wavetable::hermite(at(-1), at(0), at(1), at(2), frac)
                 };
                 let s = if r.filter_fc_cents < 13500 { v.filter.process(s) } else { s };

@@ -489,18 +489,20 @@ fn a_sample_that_loops_until_release_plays_its_ending_then() {
     // 20,000 frames at 441 Hz, the second half of them the loop, then an ending of 40,000 at 1764 Hz
     let (body, ending) = (441.0, 1764.0);
     let data: Vec<i16> = sine_i16(20_000, 100).into_iter().chain(sine_i16(40_000, 25)).collect();
-    let play = |loop_mode: i16, events: &[(usize, TimedEvent)]| {
+    let play_from = |start: i16, loop_mode: i16, events: &[(usize, TimedEvent)]| {
+        let extra = vec![(Gen::StartAddrsOffset as u16, start), (Gen::ReleaseVolEnv as u16, 2400)];
         let bytes = sf2::build_fixture(
             "Ending",
             0,
             0,
             &[FixtureSample { name: "s", data: data.clone(), rate: 44_100, root: 69, loop_start: 10_000, loop_end: 20_000 }],
-            &[FixtureZone { sample: 0, key_lo: 0, key_hi: 127, vel_lo: 0, vel_hi: 127, loop_mode, extra: vec![(Gen::ReleaseVolEnv as u16, 2400)] }],
+            &[FixtureZone { sample: 0, key_lo: 0, key_hi: 127, vel_lo: 0, vel_hi: 127, loop_mode, extra }],
         );
         let mut p = Sf2Player::new(Sf2Patch::default(), Some(Arc::new(sf2::parse(&bytes).unwrap())));
         p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
         run(&mut p, 192_000, 256, events)
     };
+    let play = |loop_mode, events: &[(usize, TimedEvent)]| play_from(0, loop_mode, events);
     let pedal = |value| TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::Control { cc: 64, value });
     // `buf` is a tone at `freq` and nothing else
     let only = |what: &str, buf: &[f32], freq: f64| {
@@ -523,6 +525,12 @@ fn a_sample_that_loops_until_release_plays_its_ending_then() {
     let buf = play(3, &[note[0], (4_800, off(1, 69))]);
     only("released early", &buf[5_000..21_000], body);
     only("released early, later", &buf[22_000..27_000], ending);
+    // a zone that starts inside the loop: let go in the second pass, 3,884 frames before that start
+    for mode in [1, 3] {
+        let buf = play_from(15_025, mode, &[note[0], (7_000, off(1, 69))]);
+        only("released before its start", &buf[7_000..10_800], body);
+        only("released before its start, later", &buf[17_000..22_000], if mode == 3 { ending } else { body });
+    }
     // the other modes: 1 loops on, and 0 and 2 (not used by the format) never loop
     let buf = play(1, &note);
     only("mode 1, released", &buf[59_000..64_000], body);
