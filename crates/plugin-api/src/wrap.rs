@@ -8,7 +8,7 @@
 use rawdawg_dsp::AudioBlock;
 use rawdawg_dsp::delayline::DelayLine;
 use rawdawg_dsp::processor::{ProcessContext, Processor, Tail, TransportView};
-use rawdawg_dsp::smooth::Smoother;
+use rawdawg_dsp::smooth::{BypassSwitch, Smoother};
 use rawdawg_types::events::{EventKind, TimedEvent};
 use rawdawg_types::params::ParamCategory;
 use rawdawg_types::{ParamDescriptor, ParamMapping, ParamUnit};
@@ -51,27 +51,47 @@ pub struct EffectWrapper {
     latency: usize,
     mix: Smoother,
     pub bypass: bool,
+    /// `bypass` as it is heard, a fade each way; `None` before the first chunk after a prepare
+    /// or a reset, which takes `bypass` at once.
+    switch: Option<BypassSwitch>,
+    /// The input of an effect that is on again, while it fades in.
+    fed: [Vec<f32>; 2],
+    sample_rate: f32,
     has_mix: bool,
 }
 
 impl EffectWrapper {
     pub fn new(has_mix: bool) -> Self {
-        Self { dry: [DelayLine::new(1), DelayLine::new(1)], latency: 0, mix: Smoother::new(1.0, 0.01, 48_000.0), bypass: false, has_mix }
+        Self {
+            dry: [DelayLine::new(1), DelayLine::new(1)],
+            latency: 0,
+            mix: Smoother::new(1.0, 0.01, 48_000.0),
+            bypass: false,
+            switch: None,
+            fed: [vec![], vec![]],
+            sample_rate: 48_000.0,
+            has_mix,
+        }
     }
 
-    /// Size the dry path for `latency` frames at `sample_rate`; `mix` is snapped.
-    pub fn prepare(&mut self, latency: u32, sample_rate: f64, mix: f32) {
+    /// Size the dry path for `latency` frames at `sample_rate`, in chunks of up to `max_frames`;
+    /// `mix` is snapped.
+    pub fn prepare(&mut self, latency: u32, sample_rate: f64, max_frames: usize, mix: f32) {
+        self.fed = [vec![0.0; max_frames], vec![0.0; max_frames]];
         self.latency = (latency as usize).min(MAX_DRY_LATENCY);
         let len = (self.latency + 1).next_power_of_two();
         self.dry = [DelayLine::new(len), DelayLine::new(len)];
         self.mix = Smoother::new(mix, 0.01, sample_rate as f32);
         self.mix.snap(mix);
+        self.sample_rate = sample_rate as f32;
+        self.switch = None;
     }
 
     pub fn reset(&mut self, mix: f32) {
         self.dry[0].reset();
         self.dry[1].reset();
         self.mix.snap(mix);
+        self.switch = None;
     }
 
     pub fn latency(&self) -> usize {
@@ -129,7 +149,13 @@ impl EffectWrapper {
     ) {
         let [out_l, out_r] = outputs;
         let [in_l, in_r] = inputs;
-        if self.bypass {
+        let (on, sample_rate) = (!self.bypass, self.sample_rate);
+        let switch = self.switch.get_or_insert_with(|| BypassSwitch::new(on, sample_rate));
+        if switch.turn(on, self.latency as u32) && !processor.holds_sound() {
+            // on again after resting: what it still held is from before the bypass
+            processor.silence();
+        }
+        if switch.is_resting() {
             // parameters still arrive so the effect's state stays current
             for ev in events {
                 if let EventKind::Param { id, value } = ev.kind {
@@ -145,7 +171,16 @@ impl EffectWrapper {
             return;
         }
         {
-            let ins: [&[f32]; 2] = [&in_l[..n], &in_r[..n]];
+            let [fed_l, fed_r] = &mut self.fed;
+            let ins: [&[f32]; 2] = if switch.is_starting() {
+                let (l, r) = (&mut fed_l[..n], &mut fed_r[..n]);
+                l.copy_from_slice(&in_l[..n]);
+                r.copy_from_slice(&in_r[..n]);
+                switch.feed(l, r);
+                [l, r]
+            } else {
+                [&in_l[..n], &in_r[..n]]
+            };
             let sc: [&[f32]; 2] = match sidechain {
                 Some([l, r]) => [&l[..n], &r[..n]],
                 None => [&[], &[]],
@@ -155,10 +190,14 @@ impl EffectWrapper {
                 ProcessContext { audio: AudioBlock { frames: n, inputs: &ins, outputs: &mut outs, sidechain: if sidechain.is_some() { &sc } else { &[] } }, events, transport };
             processor.process(&mut ctx);
         }
-        let lat = self.latency;
-        if self.has_mix {
+        let (lat, fading) = (self.latency, !switch.is_on());
+        if self.has_mix || fading {
             for i in 0..n {
-                let m = self.mix.next();
+                // how much of the effect is heard: its mix, and its bypass fading
+                let mut m = if self.has_mix { self.mix.next() } else { 1.0 };
+                if fading {
+                    m *= switch.next();
+                }
                 self.dry[0].push(in_l[i]);
                 self.dry[1].push(in_r[i]);
                 let (dl, dr) = (self.dry[0].read(lat), self.dry[1].read(lat));
@@ -176,7 +215,8 @@ impl EffectWrapper {
     /// Tail the host should expect after input stops: `Some(frames)` or `None` for unbounded.
     pub fn tail_frames(&self, processor: &dyn Processor) -> Option<u32> {
         if self.bypass {
-            return Some(0);
+            // (a host that stopped it during the fade would leave it holding its old sound)
+            return Some(self.switch.map_or(0, |s| s.frames_to_rest()));
         }
         match processor.tail() {
             Tail::None => Some(0),
@@ -233,7 +273,7 @@ mod tests {
         let latency = p.latency_frames();
         assert!(latency > 0, "the pitch shifter reports its frame latency");
         let mut w = EffectWrapper::new(true);
-        w.prepare(latency, 48_000.0, 1.0);
+        w.prepare(latency, 48_000.0, 64, 1.0);
         const BLOCKS: usize = 80;
         let input: Vec<f32> = (0..64 * BLOCKS).map(|i| ((i * 7919) % 101) as f32 / 101.0 - 0.5).collect();
         let transport = TransportView::stopped(48_000.0);

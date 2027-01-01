@@ -107,9 +107,142 @@ impl LinearRamp {
     }
 }
 
+/// How long switching an effect on or off takes to fade.
+const BYPASS_FADE_SECONDS: f32 = 0.01;
+
+/// An effect's on/off switch, heard as a short fade between the effect and the signal it
+/// processes, so that neither way clicks. Once the fade out has ended the effect is out of use
+/// ([`BypassSwitch::is_resting`]) and need not run; what it still held then is old sound, so it
+/// starts again from silence ([`BypassSwitch::turn`] says when).
+#[derive(Clone, Copy, Debug)]
+pub struct BypassSwitch {
+    /// 1: only the effect is heard, 0: only the signal it processes.
+    heard: LinearRamp,
+    /// What an effect that started again is fed: its input fades in, or a delay would repeat the
+    /// click of an input that starts at once.
+    fed: LinearRamp,
+    /// Frames until the effect gives all of that input (its latency and the fade): the dry
+    /// signal stays until then, where the effect would leave a gap.
+    wait: u32,
+    fade: u32,
+}
+
+impl BypassSwitch {
+    /// A switch that is already where it stands, without a fade.
+    pub fn new(on: bool, sample_rate: f32) -> Self {
+        Self { heard: LinearRamp::new(if on { 1.0 } else { 0.0 }), fed: LinearRamp::new(1.0), wait: 0, fade: (BYPASS_FADE_SECONDS * sample_rate) as u32 }
+    }
+    /// Switch the effect, of this latency, on or off; nothing when it already is. `true` when it
+    /// was resting and is on again: it must then start from silence. Switched on again before it
+    /// rests, it goes on as it is.
+    #[must_use]
+    pub fn turn(&mut self, on: bool, latency: u32) -> bool {
+        let target = if on { 1.0 } else { 0.0 };
+        if self.heard.target == target {
+            return false;
+        }
+        let starts = self.is_resting();
+        if starts {
+            self.fed = LinearRamp::new(0.0);
+            self.fed.ramp_to(1.0, self.fade);
+            self.wait = latency.saturating_add(self.fade);
+        }
+        // (one that waits for its first sound has nothing to fade out)
+        self.heard.ramp_to(target, if self.heard.current == target { 0 } else { self.fade });
+        starts
+    }
+    /// Off, and the fade has ended: the effect is not heard.
+    pub fn is_resting(&self) -> bool {
+        self.heard.target == 0.0 && self.heard.is_done()
+    }
+    /// Frames until an effect that is switched off rests; the whole fade when it has not been
+    /// turned off yet.
+    pub fn frames_to_rest(&self) -> u32 {
+        if self.heard.target == 0.0 { self.heard.remaining } else { self.fade }
+    }
+    /// On, and the fade has ended: only the effect is heard.
+    pub fn is_on(&self) -> bool {
+        self.heard.target == 1.0 && self.heard.is_done()
+    }
+    /// The effect has started again and its input still fades in ([`BypassSwitch::feed`]).
+    pub fn is_starting(&self) -> bool {
+        !self.fed.is_done()
+    }
+    /// Fade in the next frames of an input of the effect, both sides alike.
+    pub fn feed(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for (l, r) in left.iter_mut().zip(right) {
+            let g = self.fed.next();
+            *l *= g;
+            *r *= g;
+        }
+    }
+    /// How much of the effect the next frame has (0: none, the signal it processes instead).
+    #[inline]
+    pub fn next(&mut self) -> f32 {
+        if self.wait > 0 {
+            self.wait -= 1;
+            return self.heard.current;
+        }
+        self.heard.next()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bypass_switch_fades_both_ways_and_says_when_the_effect_starts_again() {
+        let mut s = BypassSwitch::new(true, 48_000.0);
+        assert!(s.is_on() && !s.is_resting());
+        assert!(!s.turn(true, 100), "it is on already");
+        assert!(s.is_on());
+        // off: down in 10 ms, without a step
+        assert_eq!(s.frames_to_rest(), 480);
+        assert!(!s.turn(false, 100));
+        let mut last = 1.0;
+        for i in 0..480 {
+            assert!(!s.is_resting() && s.frames_to_rest() == 480 - i, "frame {i} still fades");
+            let x = s.next();
+            assert!(x < last && last - x < 0.003, "{last} to {x}");
+            last = x;
+        }
+        assert!(s.is_resting() && s.frames_to_rest() == 0 && last == 0.0);
+        // on again after the rest: from silence, once its first sound has come
+        assert!(s.turn(true, 100), "what it held is old");
+        assert!(!s.turn(true, 100), "once");
+        assert!(s.is_starting());
+        let (mut l, mut r) = ([1.0; 481], [-1.0; 481]);
+        s.feed(&mut l, &mut r);
+        assert!(l[0] > 0.0 && l.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < 0.003) && l[479..] == [1.0; 2], "its input fades in: {l:?}");
+        assert!(l.iter().zip(&r).all(|(l, r)| *l == -r) && !s.is_starting());
+        for _ in 0..100 + 480 {
+            assert_eq!(s.next(), 0.0, "the effect does not give all of its input yet");
+        }
+        assert!(s.next() > 0.0);
+        // off and on before it rests: it goes on from where it is
+        for _ in 0..200 {
+            s.next();
+        }
+        let before = s.next();
+        assert!(!s.turn(false, 100));
+        let down = s.next();
+        assert!(down < before && before - down < 0.003);
+        assert!(!s.turn(true, 100), "it never rested");
+        assert!(s.next() > down);
+        // off while it waits for its first sound: nothing to fade out
+        for _ in 0..480 {
+            s.next();
+        }
+        assert!(s.is_on());
+        assert!(!s.turn(false, 0));
+        (0..480).for_each(|_| _ = s.next());
+        assert!(s.turn(true, 100));
+        s.next();
+        assert!(!s.turn(false, 100));
+        assert!(s.is_resting());
+        assert!(BypassSwitch::new(false, 48_000.0).is_resting(), "a bypassed effect starts at rest");
+    }
 
     #[test]
     fn smoother_converges_within_expected_time() {

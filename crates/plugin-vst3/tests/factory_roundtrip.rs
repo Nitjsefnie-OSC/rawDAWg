@@ -324,11 +324,13 @@ fn exercise(factory: ComPtr<IPluginFactory>) {
             if plugin.slug == "pitch" {
                 assert_eq!(latency, 2048);
             }
-            // bypass through a sample-accurate queue: output equals the delayed input
+            // bypass of the playing plugin through a sample-accurate queue: once its fade (10 ms)
+            // has ended, the output equals the delayed input
             let mut r = Vec::new();
             let out = run(&processor, &input, plugin.has_sidechain.then_some(&[][..]), vec![(rawdawg_vst3::WRAP_BYPASS_ID, vec![(0, 1.0)])], vec![], 80, true, &mut r);
             let l = latency as usize;
-            let err: f32 = (0..BLOCK * 60).map(|i| (out[i + l] - input[i]).abs()).fold(0.0, f32::max);
+            let fade = (SR * 0.01) as usize;
+            let err: f32 = (fade..BLOCK * 60).map(|i| (out[i + l] - input[i]).abs()).fold(0.0, f32::max);
             assert!(err < 1e-5, "{} bypass is latency-aligned dry (max err {err})", plugin.name);
             assert_eq!(processor.getTailSamples(), 0, "{} bypassed → no tail", plugin.name);
             // state: component → stream → controller; another plugin's envelope is refused

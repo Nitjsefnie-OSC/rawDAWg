@@ -6,7 +6,7 @@ use crate::schedule::Schedule;
 use rawdawg_dsp::delayline::DelayLine;
 use rawdawg_dsp::limiter::PeakLimiter;
 use rawdawg_dsp::processor::{PrepareSpec, Processor};
-use rawdawg_dsp::smooth::Smoother;
+use rawdawg_dsp::smooth::{BypassSwitch, Smoother};
 use rawdawg_dsp::{AudioBuffer, BusLayout};
 use rawdawg_project::{ClipContent, Project};
 use rawdawg_synthesizer::Synth;
@@ -199,6 +199,8 @@ pub struct InsertNode {
     /// As [`ChannelNode::built_at`].
     pub built_at: u64,
     pub bypass: bool,
+    /// `bypass` as it is heard: a fade each way. The processor runs until it rests.
+    pub switch: BypassSwitch,
     pub has_mix: bool,
     pub mix: Smoother,
     pub latency: u32,
@@ -245,6 +247,29 @@ fn carry_processor(new: &mut Box<dyn Processor>, old: &mut Box<dyn Processor>) {
         std::mem::swap(new, old);
     } else {
         new.migrate_from(old.as_mut());
+    }
+}
+
+/// Turn an effect that rested while bypassed on again in the new plan: with the parameter values
+/// it has by now, without the sound it still held (echoes and tails from before the bypass),
+/// unless it holds it on purpose ([`Processor::holds_sound`]: Freeze). The new plan's own native processor is silent already, so it takes the values over; emptying
+/// the old one's buffers here would take too long (a long impulse response has tens of MB).
+fn start_processor(new: &mut Box<dyn Processor>, old: &mut Box<dyn Processor>) {
+    if new.carries_live_state() {
+        carry_processor(new, old);
+        if !new.holds_sound() {
+            new.silence();
+        }
+    } else if old.holds_sound() {
+        carry_processor(new, old);
+    } else if Processor::type_id(new.as_ref()) == Processor::type_id(old.as_ref()) {
+        for d in old.descriptors() {
+            if let Some(value) = old.param(d.id)
+                && new.param(d.id) != Some(value)
+            {
+                new.set_param(d.id, value);
+            }
+        }
     }
 }
 
@@ -708,6 +733,7 @@ pub fn compile_with(
                 carry_over,
                 built_at: 0,
                 bypass: inst.bypass,
+                switch: BypassSwitch::new(!inst.bypass, sr as f32),
                 has_mix,
                 mix: Smoother::new(if has_mix { inst.mix } else { 1.0 }, 0.01, sr as f32),
                 latency,
@@ -1136,14 +1162,16 @@ impl Plan {
     /// - Their gain and mix smoothers continue from the level that is playing toward the value
     ///   this plan was compiled with: an edited volume glides to the new value, an unchanged
     ///   one stays where it is.
+    /// - An insert's bypass fades from where it is heard. One that is on again after resting
+    ///   starts from silence, with the parameter values of the running one; what Freeze holds stays.
     /// - The master limiter keeps its envelope and lookahead.
     /// - A channel's note stage goes on with the instrument that got its attacks: only when the
     ///   instrument carries over on the same channel. In `old`, [`ChannelNode::moved_to`] then
     ///   names the channel's index here (`u16::MAX` for every other), so the engine keeps the
     ///   scheduled releases of that instrument only (review 6365105478).
     ///
-    /// Only pointer swaps and smoother hand-overs; `old` ends up holding the fresh state and is
-    /// retired off the audio thread.
+    /// Only pointer swaps, smoother hand-overs and the parameters of inserts that are on again;
+    /// `old` ends up holding the fresh state and is retired off the audio thread.
     pub fn migrate_from(&mut self, old: &mut Plan) {
         for prev in old.channels.iter_mut() {
             prev.moved_to = u16::MAX;
@@ -1193,8 +1221,14 @@ impl Plan {
             }
             for ins in node.inserts.iter_mut() {
                 let Some(p) = prev.inserts.iter_mut().find(|o| o.instance_id == ins.instance_id) else { continue };
+                ins.switch = p.switch;
+                let starts = ins.switch.turn(!ins.bypass, ins.latency);
                 if ins.carry_over {
-                    carry_processor(&mut ins.processor, &mut p.processor);
+                    if starts {
+                        start_processor(&mut ins.processor, &mut p.processor);
+                    } else {
+                        carry_processor(&mut ins.processor, &mut p.processor);
+                    }
                     ins.built_at = p.built_at;
                 }
                 ins.mix.continue_from(&p.mix);
