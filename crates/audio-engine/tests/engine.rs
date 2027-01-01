@@ -864,6 +864,64 @@ fn a_soloed_channel_keeps_every_channel_of_the_strip_that_keys_it() {
 }
 
 #[test]
+fn a_solo_keeps_all_that_keys_it_and_nothing_else() {
+    // a pad behind a gate, keyed by a strip with a drum of its own (beat 2), a strip playing into
+    // it (beat 3) and one sending to it (beat 4). The keying strip also sends to the pad's strip,
+    // and the pad to an echo bus: a solo of the pad silences both. A late strip plays into the
+    // pad's, so all else that reaches it waits
+    use rawdawg_project::{Instance, MixerChannel, Send, SendTap};
+    use rawdawg_types::units::Db;
+    let gate = serde_json::json!({ "version": 1, "params": { "sidechain": 1.0, "attack": 0.0, "hold": 0.2, "release": 0.2 } });
+    let (mut p, pad) = mixer_project(vec![Instance::native("native.fx.gate", gate)]);
+    p.channels[0].mixer_id = pad;
+    p.patterns[0].lanes[0].notes = project_with_notes(&[(0, 3840, 57)]).patterns[0].lanes[0].notes.clone();
+    let master = p.mixer.master_id;
+    let plain = MixerChannel { inserts: vec![], ..p.mixer_channel(pad).unwrap().clone() };
+    let mut strip = |output_id, sends| {
+        let id = rawdawg_types::MixerChannelId::new();
+        p.mixer.channels.push(MixerChannel { id, sends, output_id: Some(output_id), ..plain.clone() });
+        id
+    };
+    let send = |target_id, tap, sidechain| Send { target_id, level_db: Db::UNITY, tap, sidechain };
+    let key = strip(master, vec![send(pad, SendTap::PostFader, true), send(pad, SendTap::PreFader, false)]);
+    let into = strip(key, vec![]);
+    let sending = strip(master, vec![send(key, SendTap::PostFader, false)]);
+    let echo = strip(master, vec![]);
+    let nowhere = strip(master, vec![]);
+    let late = strip(pad, vec![]);
+    p.mixer_channel_mut(late).unwrap().inserts = vec![latency_insert(500)];
+    p.mixer_channel_mut(nowhere).unwrap().mute = true;
+    p.mixer_channel_mut(pad).unwrap().sends = vec![send(echo, SendTap::PostFader, false)];
+    for (beat, to) in [(1, key), (2, into), (3, sending)] {
+        add_channel(&mut p, to, &[(960 * beat, 240, 69)]);
+    }
+    let mut soloed = p.clone();
+    soloed.channels[0].solo = true;
+    // the same without a solo: the others only key the pad
+    p.mixer_channel_mut(key).unwrap().sends.pop();
+    p.mixer_channel_mut(key).unwrap().output_id = Some(nowhere);
+    p.mixer_channel_mut(sending).unwrap().output_id = Some(nowhere);
+    p.mixer_channel_mut(pad).unwrap().sends.clear();
+    let keyed = render_song_or_pattern(&p);
+    for beat in 1..4 {
+        assert!(peak(&keyed[beat * 24_000..][..6_000]) > 0.05, "beat {}: the drum opens the gate", beat + 1);
+    }
+    assert!(peak(&keyed[..23_000]) < 0.01, "closed before the first drum");
+    assert!(render_song_or_pattern(&soloed) == keyed, "the soloed pad is heard as its drums key it");
+    // the echo bus is silenced itself: its meter shows nothing
+    let limits = EngineLimits::DEFAULT;
+    let out = compile(&soloed, 1, 256, &limits, &Default::default(), &rawdawg_audio_engine::NoAssets).unwrap();
+    let (mut engine, mut handle) = Engine::new(SampleRate(48_000), 256, &limits);
+    engine.install_plan(out.plan);
+    assert!(handle.send(EngineCommand::Play).is_ok());
+    let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+    (0..150).for_each(|_| engine.render_block(&mut l, &mut r));
+    let meter = |id| handle.status.mixer_peak_l[soloed.mixer.channels.iter().position(|m| m.id == id).unwrap()].load();
+    assert!(meter(pad) > 0.05, "{}", meter(pad));
+    assert_eq!(meter(echo), 0.0);
+}
+
+#[test]
 fn insert_effect_processes_audio_receives_params_and_carries_over() {
     use std::collections::HashMap;
     // EQ insert on the bus with a −24 dB bell at 440 Hz and Q 1 (note A4)

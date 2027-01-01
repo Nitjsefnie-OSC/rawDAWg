@@ -3,7 +3,7 @@
 
 use crate::commands::{EngineCommand, LiveInput, PanicEpoch, ParamReport, Recorded, RecordedEvent, TransportMode};
 use crate::note_stage::NoteStage;
-use crate::plan::Plan;
+use crate::plan::{Plan, is_shut};
 use crate::schedule::{Owes, Schedule, ScheduledNote};
 use rawdawg_dsp::AudioBlock;
 use rawdawg_dsp::AudioBuffer;
@@ -3342,7 +3342,8 @@ impl Engine {
 
     /// Copy a mixer channel's buffer into its send targets (main input or sidechain), with
     /// per-send gain and latency compensation. `pre` selects the pre- or post-fader taps.
-    fn run_sends(plan: &mut Plan, mi: usize, frames: usize, pre: bool, audible: bool, feed: bool) {
+    /// A muted channel still feeds its pre-fader sends; the post-fader signal is silent already.
+    fn run_sends(plan: &mut Plan, mi: usize, frames: usize, pre: bool) {
         let n_sends = plan.mixer[mi].sends.len();
         for si in 0..n_sends {
             let (target, is_pre, sidechain, comp) = {
@@ -3352,10 +3353,9 @@ impl Engine {
             if is_pre != pre || target == mi {
                 continue;
             }
-            // under solo a feeding node delivers sidechain sends to soloed/feeding targets and
-            // ordinary sends to feeding targets only
-            let deliver = audible || (feed && if sidechain { plan.solo_mixer[target] || plan.solo_feed[target] } else { plan.solo_feed[target] });
-            if !deliver {
+            // (a latency compensation delay runs on behind a shut gate, or it would hold old sound
+            // when it opens again)
+            if is_shut(&plan.mixer[mi].sends[si].gate) && comp == 0 {
                 continue;
             }
             let (src, dst) = if mi < target {
@@ -3368,10 +3368,8 @@ impl Engine {
             let snd = &mut src.sends[si];
             let (sl, sr) = src.buffer.stereo_mut(frames);
             let (dl, dr) = if sidechain { dst.sidechain.stereo_mut(frames) } else { dst.buffer.stereo_mut(frames) };
-            let mute = src.mute && !pre; // a muted channel still feeds pre-fader sends
             for i in 0..frames {
-                // `deliver` already covers the solo gating for this edge
-                let g = snd.gain.next() * if mute { 0.0 } else { 1.0 };
+                let g = snd.gain.next();
                 let (mut l, mut r) = (sl[i] * g, sr[i] * g);
                 if comp > 0 {
                     snd.comp[0].push(l);
@@ -3379,8 +3377,9 @@ impl Engine {
                     l = snd.comp[0].read(comp);
                     r = snd.comp[1].read(comp);
                 }
-                dl[i] += l;
-                dr[i] += r;
+                let open = snd.gate.next();
+                dl[i] += l * open;
+                dr[i] += r * open;
             }
         }
     }
@@ -3712,9 +3711,16 @@ impl Engine {
         }
         // (so far the strips hold nothing but clips, which a solo silences like rack channels; the
         // delays above ran on)
-        for (m, plays_all) in self.plan.mixer.iter_mut().zip(&self.plan.plays_all) {
-            if !plays_all {
+        for m in &mut self.plan.mixer {
+            if is_shut(&m.clip_gate) {
                 m.buffer.clear(frames);
+            } else if !m.clip_gate.is_settled() {
+                let (bl, br) = m.buffer.stereo_mut(frames);
+                for i in 0..frames {
+                    let g = m.clip_gate.next();
+                    bl[i] *= g;
+                    br[i] *= g;
+                }
             }
         }
         // 4b. input monitoring (off by default): captured blocks → the chosen mixer channel
@@ -3792,17 +3798,16 @@ impl Engine {
                 ch.comp[0].delay_block(sl, ch.comp_frames);
                 ch.comp[1].delay_block(sr, ch.comp_frames);
             }
-            let audible = !ch.mute && (ch.solo || plan.plays_all[ch.mixer_index]);
             let mut peak = 0.0f32;
             let dest = &mut plan.mixer[ch.mixer_index].buffer;
             let (dl, dr) = dest.stereo_mut(frames);
             for i in 0..frames {
-                let g = ch.gain.next() * if audible { 1.0 } else { 0.0 };
+                let g = ch.gain.next() * ch.gate.next();
                 let l = sl[i] * g;
                 let r = sr[i] * g;
                 // channel pan: equal-power applied as balance between L/R feeds
-                let pl = ch.pan_l * std::f32::consts::SQRT_2;
-                let pr = ch.pan_r * std::f32::consts::SQRT_2;
+                let pl = ch.pan_l.next() * std::f32::consts::SQRT_2;
+                let pr = ch.pan_r.next() * std::f32::consts::SQRT_2;
                 dl[i] += l * pl;
                 dr[i] += r * pr;
                 peak = peak.max(l.abs()).max(r.abs());
@@ -3813,9 +3818,6 @@ impl Engine {
         // 5. mixer in topological order (sources before outputs): inserts → pre sends → fader → post sends → output
         for oi in 0..plan.mixer_order.len() {
             let mi = plan.mixer_order[oi];
-            let audible = !plan.any_solo || plan.solo_mixer[mi];
-            // a sidechain dependency of a soloed node keeps running; only its deliveries are gated
-            let feed = !audible && plan.solo_feed[mi];
             // inserts
             for ii in 0..plan.mixer[mi].inserts.len() {
                 let slot = plan.mixer[mi].inserts[ii].slot;
@@ -3905,20 +3907,17 @@ impl Engine {
                 }
             }
             // pre-fader sends (tap after the inserts)
-            Self::run_sends(plan, mi, frames, true, audible, feed);
+            Self::run_sends(plan, mi, frames, true);
             // fader / pan / meters
-            let mute = plan.mixer[mi].mute;
-            let gain_pl = plan.mixer[mi].pan_l * std::f32::consts::SQRT_2;
-            let gain_pr = plan.mixer[mi].pan_r * std::f32::consts::SQRT_2;
             let mut pk_l = 0.0f32;
             let mut pk_r = 0.0f32;
             {
                 let m = &mut plan.mixer[mi];
                 let (bl, br) = m.buffer.stereo_mut(frames);
                 for i in 0..frames {
-                    let g = m.gain.next() * if mute || !(audible || feed) { 0.0 } else { 1.0 };
-                    bl[i] *= g * gain_pl;
-                    br[i] *= g * gain_pr;
+                    let g = m.gain.next() * m.gate.next();
+                    bl[i] *= g * (m.pan_l.next() * std::f32::consts::SQRT_2);
+                    br[i] *= g * (m.pan_r.next() * std::f32::consts::SQRT_2);
                     pk_l = pk_l.max(bl[i].abs());
                     pk_r = pk_r.max(br[i].abs());
                 }
@@ -3938,14 +3937,11 @@ impl Engine {
                 b.fetch_max(pk_r);
             }
             // post-fader sends
-            Self::run_sends(plan, mi, frames, false, audible, feed);
+            Self::run_sends(plan, mi, frames, false);
             // main output
             let out_idx = plan.mixer[mi].output_index;
-            // a feeding node's main output reaches only other feeding nodes, never the mix
-            let deliver_out = out_idx.is_some_and(|oi| audible || (feed && plan.solo_feed[oi]));
             if let Some(oi) = out_idx
                 && oi != mi
-                && deliver_out
             {
                 let (src, dst) = if mi < oi {
                     let (a, b) = plan.mixer.split_at_mut(oi);
@@ -3960,10 +3956,15 @@ impl Engine {
                     src.comp[0].delay_block(sl, comp);
                     src.comp[1].delay_block(sr, comp);
                 }
+                // (the delay above runs on, or it would hold old sound when the gate opens again)
+                if is_shut(&src.output_gate) {
+                    continue;
+                }
                 let (dl, dr) = dst.buffer.stereo_mut(frames);
                 for i in 0..frames {
-                    dl[i] += sl[i];
-                    dr[i] += sr[i];
+                    let g = src.output_gate.next();
+                    dl[i] += sl[i] * g;
+                    dr[i] += sr[i] * g;
                 }
             }
         }
