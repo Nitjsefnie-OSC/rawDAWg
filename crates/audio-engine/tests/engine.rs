@@ -6704,6 +6704,28 @@ fn song_fixture(tag: &str) -> (std::path::PathBuf, Project) {
     (root, p)
 }
 
+/// Issue #152: a new EQ was flat and reached its curve at the end of its first block, so the
+/// start of the demo song depended on the block size.
+#[test]
+fn a_song_with_an_eq_starts_the_same_whatever_the_block_size() {
+    let (dir, p) = song_fixture("eq-start");
+    let eq = |i: &rawdawg_project::Instance| i.type_id.as_str() == rawdawg_effects::eq::TYPE_ID && !i.bypass;
+    assert!(p.mixer.channels.iter().any(|c| c.inserts.iter().any(eq)), "the song has an EQ");
+    let render = |block: usize| {
+        let opts = OfflineOptions { mode: TransportMode::Song, block_frames: block, tail_seconds: 0.0, project_dir: Some(dir.clone()), ..Default::default() };
+        render_project(&p, &opts).unwrap().0
+    };
+    // (two seconds: before the song's automation starts)
+    let reference = render(64);
+    let reference = &reference[..96_000];
+    assert!(peak(&reference[..4_800]) > 0.05, "something plays at the start");
+    for block in [256, 1024, 2048] {
+        let err = reference.iter().zip(&render(block)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err <= 1e-5, "{block}-frame blocks differ from 64-frame blocks by {err}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Issue #102: a render of the whole song stopped at the end of the loop.
 #[test]
 fn a_loop_does_not_shorten_a_render_of_the_whole_song() {

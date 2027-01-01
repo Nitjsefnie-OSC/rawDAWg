@@ -110,6 +110,9 @@ pub struct ParametricEq {
     bands: [[Biquad; 2]; BANDS],
     sample_rate: f32,
     out_gain: f32,
+    /// A block was processed since the last `reset`: a new curve is reached over a block, where
+    /// before the first one it applies at once.
+    playing: bool,
 }
 
 impl Default for ParametricEq {
@@ -120,7 +123,7 @@ impl Default for ParametricEq {
 
 impl ParametricEq {
     pub fn new() -> Self {
-        Self { params: Params::new(&DESCRIPTORS), bands: [[Biquad::new(); 2]; BANDS], sample_rate: 48_000.0, out_gain: 1.0 }
+        Self { params: Params::new(&DESCRIPTORS), bands: [[Biquad::new(); 2]; BANDS], sample_rate: 48_000.0, out_gain: 1.0, playing: false }
     }
 
     pub fn params(&self) -> &Params {
@@ -133,6 +136,18 @@ impl ParametricEq {
         }
         let kind = KINDS[params.as_index(band_param(b, B_KIND)).min(KINDS.len() - 1)];
         Some(Coeffs::design(kind, params.phys(band_param(b, B_FREQ)), params.phys(band_param(b, B_Q)), params.phys(band_param(b, B_GAIN)), sr))
+    }
+
+    /// The filters at the parameters' curve, with nothing to ramp from: a first block that began
+    /// at a flat curve let through the start of a sound the EQ cuts, for longer the larger the
+    /// block (issue #152).
+    fn start_at_curve(&mut self) {
+        for (b, filters) in self.bands.iter_mut().enumerate() {
+            let coeffs = Self::band_target(&self.params, b, self.sample_rate).unwrap_or(Coeffs::IDENTITY);
+            for f in filters {
+                f.coeffs = coeffs;
+            }
+        }
     }
 
     /// Magnitude response of the whole EQ (target values) at `freq_hz`, in dB (UI).
@@ -173,6 +188,7 @@ impl Processor for ParametricEq {
     }
     fn process(&mut self, ctx: &mut ProcessContext<'_>) {
         let frames = ctx.audio.frames;
+        self.playing = true;
         for ev in ctx.events {
             if let rawdawg_types::events::EventKind::Param { id, value } = ev.kind {
                 self.params.set(id, value);
@@ -219,6 +235,8 @@ impl Processor for ParametricEq {
             }
         }
         self.params.snap_all();
+        self.start_at_curve();
+        self.playing = false;
         self.out_gain = rawdawg_dsp::math::db_to_lin(self.params.phys(P_OUTPUT));
     }
     fn param(&self, id: ParamId) -> Option<f32> {
@@ -232,6 +250,9 @@ impl Processor for ParametricEq {
     }
     fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
         self.params.load(bytes, STATE_VERSION)?;
+        if !self.playing {
+            self.start_at_curve();
+        }
         self.out_gain = rawdawg_dsp::math::db_to_lin(self.params.phys(P_OUTPUT));
         Ok(())
     }
