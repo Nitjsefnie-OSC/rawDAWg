@@ -339,7 +339,7 @@ impl Schedule {
         let len = pat.length_ticks.0.max(1);
         for curve in project.automation.iter().filter(|c| c.pattern_id == Some(pattern_id) && playable(c)) {
             let Some(ci) = slots.iter().position(|i| *i == curve.target.instance_id) else { continue };
-            let placement = Placement { start: 0, length: len, offset: 0, looped: false, period: len };
+            let placement = Placement { start: 0, length: len, offset: 0, looped: false, period: len, cut: true };
             emit_curve(curve, ci as u16, &placement, &|t| constant.tick_to_frame(Tick(t), rate), &mut params);
         }
         params.sort_by_key(|p| (p.frame, p.slot, p.id.0));
@@ -526,7 +526,8 @@ impl Schedule {
             }
             let Some(ci) = slots.iter().position(|i| *i == curve.target.instance_id) else { continue };
             let period = curve.points.last().map(|p| p.tick.0).unwrap_or(0).max(1);
-            let placement = Placement { start: clip.start_tick.0, length: clip.length_ticks.0, offset: source_offset_ticks.0, looped: *looped, period };
+            // (not looped, its last point, at the end of its one pass, is played and held)
+            let placement = Placement { start: clip.start_tick.0, length: clip.length_ticks.0, offset: source_offset_ticks.0, looped: *looped, period, cut: *looped };
             emit_curve(curve, ci as u16, &placement, &|t| tempo.tick_to_frame(Tick(t), rate), &mut params);
         }
         // pattern automation plays inside every clip of its pattern, like the pattern's notes
@@ -538,8 +539,14 @@ impl Schedule {
             let Some(pat) = project.pattern(*pattern_id) else { continue };
             for curve in project.automation.iter().filter(|c| c.pattern_id == Some(*pattern_id) && playable(c)) {
                 let Some(ci) = slots.iter().position(|i| *i == curve.target.instance_id) else { continue };
-                let placement =
-                    Placement { start: clip.start_tick.0, length: clip.length_ticks.0, offset: source_offset_ticks.0, looped: *looped, period: pat.length_ticks.0.max(1) };
+                let placement = Placement {
+                    start: clip.start_tick.0,
+                    length: clip.length_ticks.0,
+                    offset: source_offset_ticks.0,
+                    looped: *looped,
+                    period: pat.length_ticks.0.max(1),
+                    cut: true,
+                };
                 emit_curve(curve, ci as u16, &placement, &|t| tempo.tick_to_frame(Tick(t), rate), &mut params);
             }
         }
@@ -712,13 +719,16 @@ fn playable(curve: &rawdawg_project::AutomationCurve) -> bool {
 }
 
 /// Where a curve plays: from tick `start` for `length` ticks, entering the curve at `offset`
-/// and, when `looped`, repeating every `period` ticks.
+/// and, when `looped`, repeating every `period` ticks. With `cut`, a pass plays nothing of the
+/// curve from tick `period` on: a pattern shortened since leaves points there, which played over
+/// the pass after it (issue #151).
 struct Placement {
     start: i64,
     length: i64,
     offset: i64,
     looped: bool,
     period: i64,
+    cut: bool,
 }
 
 /// Parameter events of one curve placement: the chased value at the start, then step points
@@ -734,7 +744,12 @@ fn emit_curve(curve: &rawdawg_project::AutomationCurve, slot: u16, at: &Placemen
         }
     };
     // value at the clip start (chase into the curve)
-    let entry = if at.looped { offset.rem_euclid(plen) } else { offset };
+    let entry = match (at.looped, at.cut) {
+        (true, _) => offset.rem_euclid(plen),
+        // (entered past its one pass: what that ended with)
+        (false, true) => offset.min(plen - 1),
+        (false, false) => offset,
+    };
     if let Some(v) = Schedule::curve_value(curve, entry) {
         push(frame_of(start), v, params);
     }
@@ -748,27 +763,29 @@ fn emit_curve(curve: &rawdawg_project::AutomationCurve, slot: u16, at: &Placemen
         {
             push(frame_of(restart), v, params);
         }
+        // nothing from here on: the clip's end, or the pass's
+        let end = if at.cut { clip_end.min(restart + plen) } else { clip_end };
         for w in curve.points.windows(2) {
             let (a, b) = (&w[0], &w[1]);
             let ta = start + a.tick.0 + rep * plen - offset;
             let tb = start + b.tick.0 + rep * plen - offset;
-            if tb <= start || ta >= clip_end {
+            if tb <= start || ta >= end {
                 continue;
             }
             match b.interpolation {
                 rawdawg_project::Interpolation::Step => {
-                    if tb < clip_end && tb > start {
+                    if tb < end && tb > start {
                         push(frame_of(tb), b.value, params);
                     }
                 }
                 rawdawg_project::Interpolation::Linear => {
                     let (fa, fb) = (frame_of(ta), frame_of(tb));
-                    let (f_lo, f_hi) = (frame_of(start), frame_of(clip_end));
+                    let (f_lo, f_hi) = (frame_of(start), frame_of(end));
                     let span_frames = (fb - fa).max(1);
                     let step = AUTOMATION_STEP_FRAMES.max(span_frames / 4096);
                     let mut f = fa + step;
-                    while f < fb {
-                        if f > f_lo && f < f_hi {
+                    while f < fb.min(f_hi) {
+                        if f > f_lo {
                             let v = a.value + (b.value - a.value) * ((f - fa) as f32 / span_frames as f32);
                             push(f, v, params);
                         }
