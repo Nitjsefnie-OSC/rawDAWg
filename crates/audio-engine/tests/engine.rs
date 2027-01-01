@@ -2330,6 +2330,66 @@ fn pattern_automation_loops_with_the_pattern_and_follows_its_clips_in_song_mode(
     assert!(Schedule::for_pattern(&p, pid, &tempo, rate).params.is_empty());
 }
 
+/// Issue #151: a shortened pattern keeps its curves' points past its end. In a looped clip each
+/// pass played them over the next one, which buzzed between two values; every pass plays what
+/// Pattern mode does.
+#[test]
+fn a_shortened_patterns_automation_plays_in_song_mode_as_in_pattern_mode() {
+    use rawdawg_audio_engine::schedule::{Schedule, ScheduledParam};
+    use rawdawg_project::{
+        ClipContent,
+        Interpolation::{Linear, Step},
+    };
+    let rate = SampleRate(48_000);
+    // the value at each frame that has one (the last of a frame stands)
+    let values = |params: &[ScheduledParam]| params.iter().map(|q| (q.frame, q.value)).collect::<std::collections::BTreeMap<i64, f32>>();
+    for points in [
+        vec![(0, 0.0, Linear), (7680, 1.0, Linear)],
+        vec![(0, 0.2, Step), (1920, 1.0, Step), (5760, 0.5, Step)],
+        vec![(0, 0.2, Step), (3840, 1.0, Step), (5760, 0.5, Linear)],
+        vec![(4800, 0.7, Linear), (7680, 1.0, Linear)],
+    ] {
+        let what = format!("{points:?}");
+        let (mut p, _) = automation_song(points, rawdawg_project::AutomationMode::Read);
+        let pid = p.patterns[0].id;
+        p.automation[0].pattern_id = Some(pid);
+        p.clips.truncate(1);
+        p.patterns[0].length_ticks = Tick(3840);
+        let tempo = p.tempo_map().unwrap();
+        let pattern = Schedule::for_pattern(&p, pid, &tempo, rate);
+        let pass = values(&pattern.params);
+        // four passes of a bar
+        p.clips[0].length_ticks = Tick(4 * 3840);
+        let song = Schedule::for_song(&p, &tempo, rate).unwrap();
+        assert_eq!(song.params.len(), 4 * pattern.params.len(), "{what}: no event twice");
+        let four: std::collections::BTreeMap<i64, f32> = (0..4).flat_map(|k| pass.iter().map(move |(f, v)| (k * 96_000 + f, *v))).collect();
+        assert_eq!(values(&song.params), four, "{what}");
+        // not looped, it plays one pass and holds there, whole or split after that pass
+        let ClipContent::Pattern { looped, .. } = &mut p.clips[0].content else { unreachable!() };
+        *looped = false;
+        assert_eq!(values(&Schedule::for_song(&p, &tempo, rate).unwrap().params), pass, "{what}: one pass");
+        let ClipContent::Pattern { source_offset_ticks, .. } = &mut p.clips[0].content else { unreachable!() };
+        *source_offset_ticks = Tick(5760);
+        let held = Schedule::curve_value(&p.automation[0], 3839).unwrap();
+        assert_eq!(values(&Schedule::for_song(&p, &tempo, rate).unwrap().params), [(0, held)].into(), "{what}: past its pass");
+    }
+}
+
+/// The last point of an automation clip's curve plays at its tick when the clip is not looped;
+/// looped, the curve starts again there.
+#[test]
+fn an_automation_clip_plays_its_last_point_and_holds_it_unless_it_loops() {
+    use rawdawg_audio_engine::schedule::Schedule;
+    use rawdawg_project::{ClipContent, Interpolation::Step};
+    let (mut p, _) = automation_song(vec![(0, 0.2, Step), (960, 0.6, Step), (1920, 1.0, Step)], rawdawg_project::AutomationMode::Read);
+    p.clips[1].length_ticks = Tick(3840);
+    let events = |p: &Project| Schedule::for_song(p, &p.tempo_map().unwrap(), SampleRate(48_000)).unwrap().params.iter().map(|q| (q.frame, q.value)).collect::<Vec<_>>();
+    assert_eq!(events(&p), [(0, 0.2), (24_000, 0.6), (48_000, 1.0)]);
+    let ClipContent::Automation { looped, .. } = &mut p.clips[1].content else { unreachable!() };
+    *looped = true;
+    assert_eq!(events(&p), [(0, 0.2), (24_000, 0.6), (48_000, 0.2), (72_000, 0.6)]);
+}
+
 #[test]
 fn removing_a_pattern_takes_its_automation_along_and_undo_brings_it_back() {
     let (mut p, curve) = pattern_automation_project();
