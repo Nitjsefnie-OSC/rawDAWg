@@ -135,6 +135,103 @@ fn eq_params_arrive_as_events_state_round_trips_and_presets_differ() {
     assert!(20.0 * (peak(&l[24_000..]) / 0.25).log10() < -20.0, "60 Hz is cut by the telephone preset");
 }
 
+/// The output of `p`, the same on both channels, for a mono `input` rendered in blocks of `block` frames.
+fn mono_in_blocks(p: &mut dyn Processor, input: &[f32], block: usize) -> Vec<f32> {
+    let transport = TransportView::stopped(SR);
+    let mut out = Vec::with_capacity(input.len());
+    for x in input.chunks(block) {
+        let (mut l, mut r) = (vec![0.0f32; x.len()], vec![0.0f32; x.len()]);
+        let inputs: [&[f32]; 2] = [x, x];
+        let mut outputs: [&mut [f32]; 2] = [&mut l, &mut r];
+        let mut ctx = ProcessContext { audio: AudioBlock { frames: x.len(), inputs: &inputs, outputs: &mut outputs, sidechain: &[] }, events: &[], transport: &transport };
+        p.process(&mut ctx);
+        assert_eq!(l, r, "the same on both channels");
+        out.extend_from_slice(&l);
+    }
+    out
+}
+
+/// What the Telephone preset makes of `input` from its first sample: its three bands in series,
+/// each with its own curve from the start.
+fn telephone_from_the_first_sample(input: &[f32], sample_rate: f64) -> Vec<f32> {
+    use rawdawg_dsp::biquad::{Biquad, BiquadKind, Coeffs};
+    let bands = [(BiquadKind::HighPass, 300.0, 1.0, 0.0), (BiquadKind::LowPass, 3000.0, 1.0, 0.0), (BiquadKind::Peak, 1200.0, 1.2, 6.0)];
+    let mut filters = bands.map(|(kind, f, q, g)| {
+        let mut b = Biquad::new();
+        b.coeffs = Coeffs::design(kind, f, q, g, sample_rate as f32);
+        b
+    });
+    input.iter().map(|x| filters.iter_mut().fold(*x, |v, f| f.process(v))).collect()
+}
+
+fn furthest(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+}
+
+/// Issue #152: a new EQ was flat and only reached its curve at the end of its first block, so the
+/// start of an export or of a song just opened let through what the curve cuts.
+#[test]
+fn an_eq_has_its_curve_from_its_first_sample_whatever_the_block_size() {
+    let telephone = rawdawg_effects::presets(eq::TYPE_ID).iter().find(|p| p.name == "Telephone").unwrap();
+    let state = rawdawg_effects::preset_state(eq::TYPE_ID, telephone).unwrap();
+    let x = sine(55.0, 4_096, 0.5);
+    // (a rate the EQ is not made with, so the curve of its preparation counts)
+    for (rate, block) in [(SR, 1), (SR, 64), (SR, 256), (SR, 1024), (96_000.0, 1024)] {
+        let wanted = telephone_from_the_first_sample(&x, rate);
+        let spec = PrepareSpec::new(rate, 1024, BusLayout::Stereo);
+        let check = |p: &mut dyn Processor, how: &str| {
+            let off = furthest(&mono_in_blocks(p, &x, block), &wanted);
+            assert!(off < 1e-4, "{how}, blocks of {block} at {rate} Hz: {off} from the curve");
+        };
+        // as the song's effects and the CLAP plugins are made: the state, then the preparation
+        let mut p = rawdawg_effects::make_effect(eq::TYPE_ID, Some(&state)).unwrap();
+        p.prepare(&spec).unwrap();
+        check(p.as_mut(), "new");
+        p.reset();
+        check(p.as_mut(), "started again");
+        // as a VST3 host may: the state after the preparation, before anything is played
+        let mut p = rawdawg_effects::make_effect(eq::TYPE_ID, None).unwrap();
+        p.prepare(&spec).unwrap();
+        p.load_state(&state).unwrap();
+        check(p.as_mut(), "loaded once prepared");
+        // and after a stop
+        let mut p = rawdawg_effects::make_effect(eq::TYPE_ID, None).unwrap();
+        p.prepare(&spec).unwrap();
+        mono_in_blocks(p.as_mut(), &x, block);
+        p.reset();
+        p.load_state(&state).unwrap();
+        check(p.as_mut(), "loaded after a reset");
+    }
+}
+
+/// The curve of an EQ that plays still changes over a block: a jump of the coefficients under a
+/// steady sound would click.
+#[test]
+fn an_eq_that_plays_moves_to_a_new_curve_over_a_block() {
+    let telephone = rawdawg_effects::presets(eq::TYPE_ID).iter().find(|p| p.name == "Telephone").unwrap();
+    let state = rawdawg_effects::preset_state(eq::TYPE_ID, telephone).unwrap();
+    let mut flat = prepared(eq::TYPE_ID);
+    for b in 0..eq::BANDS {
+        flat.set_param(ParamId(eq::band_param(b, eq::B_ENABLED)), 0.0);
+    }
+    let flat = flat.save_state();
+    // a steady level: the preset's high cut lets almost none of its first sample through, unless
+    // the curve is still on its way there
+    let x = vec![0.5f32; 1024];
+    let mut p = rawdawg_effects::make_effect(eq::TYPE_ID, Some(&flat)).unwrap();
+    p.prepare(&PrepareSpec::new(SR, 1024, BusLayout::Stereo)).unwrap();
+    let before = mono_in_blocks(p.as_mut(), &x, 1024);
+    assert_eq!(before, x, "flat");
+    p.load_state(&state).unwrap();
+    let after = mono_in_blocks(p.as_mut(), &x, 1024);
+    assert!((after[0] - 0.5).abs() < 0.01, "a jump to {}", after[0]);
+    // started again, it has the new curve at once
+    p.reset();
+    let again = mono_in_blocks(p.as_mut(), &x, 1024);
+    assert!(again[0] < 0.05, "{} lets the sound through", again[0]);
+}
+
 #[test]
 fn stereo_processor_width_mono_pan_and_correlation() {
     let mut p = prepared(stereo::TYPE_ID);
