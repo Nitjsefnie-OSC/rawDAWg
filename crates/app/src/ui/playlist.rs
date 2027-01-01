@@ -170,6 +170,19 @@ fn ticks_to_frames(app: &App, start_tick: i64, ticks: i64) -> f64 {
     (tempo.tick_to_frame(Tick(start_tick + ticks), rate) - tempo.tick_to_frame(Tick(start_tick), rate)) as f64
 }
 
+/// The project's clips as they play: an audio clip as long as its piece of the recording lasts at
+/// the tempo there ([`rawdawg_audio_engine::plan::played_length`]; the length it was stored with is
+/// that of an earlier tempo). What is drawn, hit and edited is this.
+pub(crate) fn clips_as_played(app: &App) -> Vec<Clip> {
+    let mut clips = app.project.clips.clone();
+    if let Ok(tempo) = app.project.tempo_map() {
+        for c in &mut clips {
+            c.length_ticks = rawdawg_audio_engine::plan::played_length(&app.project, &tempo, app.project.sample_rate_hz, &app.assets, c);
+        }
+    }
+    clips
+}
+
 /// Build an audio clip of a whole asset starting at `tick` on `track`; `None` when the
 /// asset cannot be measured.
 pub(crate) fn audio_clip_for(app: &App, asset_id: &AssetId, track: TrackId, tick: i64) -> Option<Clip> {
@@ -648,7 +661,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         );
     }
     // clips
-    let clips = app.project.clips.clone();
+    let clips = clips_as_played(app);
     let selection = app.playlist.selection.clone();
     for c in &clips {
         let Some(row) = tracks.iter().position(|t| t.id == c.track_id) else { continue };
@@ -973,7 +986,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 let mut cursor = lt + plen;
                 let mut new_last = lt;
                 while cursor <= t {
-                    if !app.project.clips.iter().any(|c| c.track_id == track && c.start_tick.0 < cursor + plen && c.end_tick().0 > cursor) {
+                    if !clips.iter().any(|c| c.track_id == track && c.start_tick.0 < cursor + plen && c.end_tick().0 > cursor) {
                         let clip = Clip {
                             split_from: None,
                             id: ClipId::new(),
@@ -1243,7 +1256,7 @@ fn fmt_bar(tick: i64, bar_ticks: i64) -> String {
 /// Split selected clips at the playhead (song position); pattern clips keep their source offset.
 fn split_selected(app: &mut App, cmds: &mut Vec<Command>) {
     let Some(at) = app.playhead_tick() else { return };
-    let sel: Vec<Clip> = app.project.clips.iter().filter(|c| app.playlist.selection.contains(&c.id)).cloned().collect();
+    let sel: Vec<Clip> = clips_as_played(app).into_iter().filter(|c| app.playlist.selection.contains(&c.id)).collect();
     if sel.is_empty() {
         app.status_line = "Select a clip to split (click it), or right-click it and choose Split here".into();
         return;
