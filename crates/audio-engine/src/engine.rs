@@ -1520,6 +1520,19 @@ impl Engine {
         self.cursor = sched.notes.partition_point(|n| n.on_frame < pos);
     }
 
+    /// With the loop on, playback that would go on at or past the loop's end goes on at its start,
+    /// and nothing is heard of where the playhead was (issue #156). It is a seek, not a pass of
+    /// the loop: the playhead did not play up to its end.
+    fn enter_loop(&mut self) {
+        let (start, end) = (self.schedule().loop_start_frame, self.schedule().loop_end_frame);
+        if self.loop_enabled() && self.position >= end && start < end {
+            self.position = start;
+            self.jumps = self.jumps.wrapping_add(1);
+            self.pending_stop_release = true;
+            self.reseek_cursor();
+        }
+    }
+
     /// Restore every recorded controller (a seek, a loop, a skip of the block's controllers).
     fn restore_all_controllers(&mut self) {
         // one bit per controller there is: a bit past them would never be cleared, and the
@@ -2501,11 +2514,13 @@ impl Engine {
             }
             EngineCommand::PlayWithCountInBars { bars } => {
                 // the bars of the meter where playback will start, as the ruler shows it there
+                self.enter_loop();
                 let meter = self.plan.meter.meter_at(rawdawg_types::units::Tick(self.current_tick()));
                 self.handle_command(EngineCommand::PlayWithCountIn { beats: bars.saturating_mul(u32::from(meter.numerator)) }, sent);
             }
             EngineCommand::PlayWithCountIn { beats } => {
                 if !self.playing && self.count_in_left <= 0 {
+                    self.enter_loop();
                     let tick = rawdawg_types::units::Tick(self.current_tick());
                     let beat_ticks = self.plan.meter.meter_at(tick).beat_ticks();
                     let f0 = self.plan.tempo_for(self.mode).tick_to_frame(tick, self.sample_rate);
@@ -3639,6 +3654,10 @@ impl Engine {
             if self.epoch_seen == epoch {
                 break;
             }
+        }
+        // started or moved past the loop, or the loop was set or turned on before the playhead
+        if self.playing {
+            self.enter_loop();
         }
         if self.pending_stop_release {
             self.pending_stop_release = false;
