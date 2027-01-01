@@ -3232,6 +3232,39 @@ fn armed_sample_places_an_audio_clip_and_edge_drags_trim_its_source_frames() {
 }
 
 #[test]
+fn the_export_dialog_offers_cancel_until_the_files_take_their_places() {
+    use rawdawg_audio_engine::offline::ExportStep;
+    let mut h = Harness::new(None);
+    h.app.export.open = true;
+    let progress = std::sync::Arc::new(super::export::Progress::default());
+    h.app.export.run_for_tests(progress.clone());
+    let show = |h: &mut Harness| {
+        for _ in 0..2 {
+            h.frame(vec![]);
+        }
+        (h.drawn_texts().join("|"), !drawn_disabled(h, "Cancel").expect("a Cancel button"))
+    };
+    for (step, says, offered) in
+        [(ExportStep::Rendering(1, 4), "25 %", true), (ExportStep::Writing(1, 4), "Writing file 2 of 4…", true), (ExportStep::Publishing, "Putting the files in place…", false)]
+    {
+        assert!(progress.on_step(step));
+        let (texts, can) = show(&mut h);
+        assert!(texts.contains(says), "{step:?}: {texts}");
+        assert_eq!(can, offered, "{step:?}");
+    }
+    // pressed while the files are written: the worker is told no at its next step
+    let progress = std::sync::Arc::new(super::export::Progress::default());
+    h.app.export.run_for_tests(progress.clone());
+    assert!(progress.on_step(ExportStep::Writing(3, 4)));
+    show(&mut h);
+    let at = h.node("Cancel").expect("a Cancel button").center();
+    h.click_at(at, egui::PointerButton::Primary);
+    let (texts, can) = show(&mut h);
+    assert!(texts.contains("Cancelling…") && !can, "{texts}");
+    assert!(!progress.on_step(ExportStep::Publishing), "nothing is replaced");
+}
+
+#[test]
 fn export_dialog_renders_on_a_worker_with_progress_and_midi_import_round_trips() {
     use rawdawg_audio_engine::offline::{ExportFormat, WavFormat};
     let root = std::env::temp_dir().join(format!("rawdawg-ui-export-{}", std::process::id()));
@@ -21950,6 +21983,238 @@ fn a_take_holds_the_adjusted_velocity_and_replays_it_unscaled() {
     let normal = velocity_heard(VelocityAdjust::new(2.0, None), 80.0 / 127.0);
     let lowest = velocity_heard(VelocityAdjust::new(1.0, Some(1)), 1.0 / 127.0);
     assert!(lowest < normal, "{lowest} under {normal}");
+}
+
+/// Issues #106 and #110: Replace deleted the stems before the render, and an incomplete file was
+/// reported like any other.
+#[test]
+fn cancelling_a_replace_keeps_the_stems_and_an_incomplete_export_says_what_it_lacks() {
+    let (root, dir) = song_copy("export-replace");
+    let mut h = Harness::new(Some(dir.to_str().unwrap()));
+    h.app.export.open = true;
+    h.app.export.stems = true;
+    h.app.export.tail_seconds = 0.0;
+    h.app.export.path = root.join("mix.wav").display().to_string();
+    h.app.export.path_custom_for_tests();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let finish = |h: &mut Harness| {
+        let started = std::time::Instant::now();
+        while h.app.export.running() && started.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frame(vec![]);
+        }
+        h.frame(vec![]);
+        h.app.export.last_result.clone().expect("a result")
+    };
+    let click = |h: &mut Harness, label: &str| {
+        let r = h.node(label).unwrap_or_else(|| panic!("no {label}"));
+        h.click_at(r.center(), egui::PointerButton::Primary);
+    };
+    let stems = || {
+        let mut v: Vec<_> = std::fs::read_dir(root.join("mix-stems")).unwrap().flatten().map(|e| (e.path(), std::fs::metadata(e.path()).unwrap().modified().unwrap())).collect();
+        v.sort();
+        v
+    };
+    super::export::request_audio(&mut h.app);
+    assert!(finish(&mut h).starts_with("Exported"));
+    assert!(!h.drawn_texts().iter().any(|t| t.contains("not complete")));
+    let before = stems();
+    assert_eq!(before.len(), h.app.project.mixer.channels.len());
+    // ten minutes, so that Cancel comes in time
+    h.app.export.tail_seconds = 600.0;
+    super::export::request_audio(&mut h.app);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    click(&mut h, "Replace");
+    assert!(h.app.export.running());
+    click(&mut h, "Cancel");
+    assert_eq!(finish(&mut h), "Export failed: export cancelled");
+    assert_eq!(stems(), before, "the stems of the earlier export stay");
+    // the song's audio file goes missing
+    h.app.export.tail_seconds = 0.0;
+    let audio = h.app.project.assets.iter().find(|a| a.kind == rawdawg_project::AssetKind::Audio).unwrap().clone();
+    std::fs::remove_file(rawdawg_project::assets::asset_path(&dir, &audio).unwrap()).unwrap();
+    super::export::start(&mut h.app);
+    assert!(finish(&mut h).starts_with("Exported"));
+    let texts = h.drawn_texts();
+    assert!(texts.iter().any(|t| t == "The file is not complete:"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains(&audio.source_name) && t.contains("is missing")), "{texts:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stem_kept_in_another_folder_by_links_is_exported_there_again_and_again() {
+    use std::os::unix::fs::symlink;
+    // review of 2026-12-31 (6577347888): the dialog names what is called like a stem as one of the earlier
+    // export. The link to a folder among them went, and the stem that is a link into it led to no file
+    let (root, dir) = song_copy("export-linked-folder");
+    let mut h = Harness::new(Some(dir.to_str().unwrap()));
+    h.app.export.open = true;
+    h.app.export.stems = true;
+    h.app.export.tail_seconds = 0.0;
+    h.app.export.path = root.join("mix.wav").display().to_string();
+    h.app.export.path_custom_for_tests();
+    let export = |h: &mut Harness| {
+        super::export::start(&mut h.app);
+        let started = std::time::Instant::now();
+        while h.app.export.running() && started.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frame(vec![]);
+        }
+        assert!(h.app.export.last_result.as_ref().is_some_and(|r| r.starts_with("Exported")), "{:?}", h.app.export.last_result);
+    };
+    export(&mut h);
+    let stems = root.join("mix-stems");
+    let mut names: Vec<_> = std::fs::read_dir(&stems).unwrap().map(|e| e.unwrap().path()).collect();
+    names.sort();
+    let (kick, storage, disk) = (names[0].clone(), stems.join("66-Storage.wav"), root.join("disk"));
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::rename(&kick, disk.join("kick.wav")).unwrap();
+    symlink(&disk, &storage).unwrap();
+    symlink("66-Storage.wav/kick.wav", &kick).unwrap();
+    for _ in 0..2 {
+        std::fs::write(disk.join("kick.wav"), b"earlier").unwrap();
+        std::fs::write(stems.join("97-Deleted.wav"), b"earlier").unwrap();
+        export(&mut h);
+        assert!(kick.is_symlink() && storage.is_symlink() && h.app.export.still_there.is_empty());
+        assert!(std::fs::read(&kick).unwrap().starts_with(b"RIFF") && std::fs::read(disk.join("kick.wav")).unwrap().starts_with(b"RIFF"));
+        assert!(!stems.join("97-Deleted.wav").exists(), "an earlier stem goes");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_earlier_stem_of_a_strip_that_is_gone_goes_whatever_its_number() {
+    // review of 2026-12-31 (6578706769): from strip 100 on a stem's number has three digits, and the next
+    // export did not take such a file for an earlier stem: it stayed, and nothing said so
+    let (root, dir) = song_copy("export-100-strips");
+    let mut h = Harness::new(Some(dir.to_str().unwrap()));
+    let most = rawdawg_types::limits::EngineLimits::DEFAULT.max_mixer_channels as usize;
+    let strip = h.app.project.mixer.channels.iter().find(|m| m.id != h.app.project.mixer.master_id).unwrap().clone();
+    for n in h.app.project.mixer.channels.len() + 1..=most {
+        let mut strip = strip.clone();
+        strip.id = rawdawg_types::MixerChannelId::new();
+        strip.name = format!("Strip {n}");
+        strip.inserts.clear();
+        strip.sends.clear();
+        h.app.project.mixer.channels.push(strip);
+    }
+    // a short song: every strip is a file
+    h.app.export.open = true;
+    h.app.export.stems = true;
+    h.app.export.tail_seconds = 0.0;
+    h.app.export.path = root.join("mix.wav").display().to_string();
+    h.app.export.path_custom_for_tests();
+    let stems = root.join("mix-stems");
+    let export = |h: &mut Harness| {
+        super::export::start(&mut h.app);
+        let started = std::time::Instant::now();
+        while h.app.export.running() && started.elapsed().as_secs() < 120 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frame(vec![]);
+        }
+        assert!(h.app.export.last_result.as_ref().is_some_and(|r| r.starts_with("Exported")), "{:?}", h.app.export.last_result);
+        assert!(h.app.export.still_there.is_empty());
+        let mut names: Vec<_> = std::fs::read_dir(&stems).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort_by_key(|n| (n.len(), n.clone()));
+        names
+    };
+    let first = export(&mut h);
+    assert_eq!(first.len(), most);
+    for n in [99, 100, most] {
+        assert!(first.contains(&format!("{n}-Strip {n}.wav")), "{first:?}");
+    }
+    // (every name the export gives is known as one)
+    assert!(first.iter().all(|n| rawdawg_audio_engine::offline::is_stem_file(std::path::Path::new(n))));
+    // files of the user's among them stay: no strip can have such a number, or it is written another way
+    let theirs = ["129-Mine.wav", "2024-Mix.wav", "000-Mine.wav", "0100-Mine.wav", "7-Mine.wav", "007-Mine.wav", "100 Mine.wav", "100-Mine.mp3"];
+    for name in theirs {
+        std::fs::write(stems.join(name), b"theirs").unwrap();
+    }
+    // strip 100 goes, and the ones after it move up
+    h.app.project.mixer.channels.remove(99);
+    let mut second = export(&mut h);
+    second.retain(|n| !theirs.contains(&n.as_str()));
+    assert_eq!(second.len(), most - 1, "{second:?}");
+    assert!(second.contains(&"99-Strip 99.wav".to_owned()) && second.contains(&"100-Strip 101.wav".to_owned()));
+    assert!(!second.contains(&"100-Strip 100.wav".to_owned()) && !second.contains(&format!("{most}-Strip {most}.wav")));
+    assert!(theirs.iter().all(|n| std::fs::read(stems.join(n)).is_ok_and(|b| b == b"theirs")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_export_dialog_names_the_earlier_stems_it_could_not_remove() {
+    // review of 2026-12-28 (6526474417)
+    let (root, dir) = song_copy("export-stuck");
+    let mut h = Harness::new(Some(dir.to_str().unwrap()));
+    h.app.export.open = true;
+    h.app.export.stems = true;
+    h.app.export.tail_seconds = 0.0;
+    h.app.export.path = root.join("mix.wav").display().to_string();
+    h.app.export.path_custom_for_tests();
+    let old = root.join("mix-stems").join("97-Deleted.wav");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, b"earlier").unwrap();
+    // another program has it open and does not let it be removed (FILE_SHARE_READ | _WRITE)
+    #[cfg(windows)]
+    let open = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(3).open(&old).unwrap()
+    };
+    let export = |h: &mut Harness| {
+        super::export::start(&mut h.app);
+        let started = std::time::Instant::now();
+        while h.app.export.running() && started.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frame(vec![]);
+        }
+        assert!(h.app.export.last_result.as_ref().is_some_and(|r| r.starts_with("Exported")), "{:?}", h.app.export.last_result);
+    };
+    let named = |h: &mut Harness| {
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let texts = h.drawn_texts();
+        assert!(!texts.iter().any(|t| t.contains("not complete")), "{texts:?}");
+        texts.iter().any(|t| t.contains("could not be removed")) && texts.iter().any(|t| t.contains("97-Deleted.wav"))
+    };
+    export(&mut h);
+    // (no file resists a rename on Linux alone: there, what the engine would say of one)
+    #[cfg(not(windows))]
+    {
+        assert!(h.app.export.still_there.is_empty() && !old.exists());
+        h.app.export.still_there.push(old.clone());
+    }
+    assert!(named(&mut h));
+    #[cfg(windows)]
+    {
+        assert!(old.exists());
+        drop(open);
+    }
+    export(&mut h);
+    assert!(!named(&mut h) && !old.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A copy of the song fixture, in a folder of its own: the folder and the project in it.
+fn song_copy(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!("rawdawg-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("Song.rawdawg");
+    let mut todo = vec![(std::path::PathBuf::from("../../fixtures/demo-song.rawdawg"), dir.clone())];
+    while let Some((from, to)) = todo.pop() {
+        std::fs::create_dir_all(&to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let to = to.join(e.file_name());
+            if e.path().is_dir() {
+                todo.push((e.path(), to));
+            } else {
+                std::fs::copy(e.path(), to).unwrap();
+            }
+        }
+    }
+    (root, dir)
 }
 
 /// The clicks and the song are heard as late as the effects make them (issue #143): a MIDI take

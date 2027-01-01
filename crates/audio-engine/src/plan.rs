@@ -404,16 +404,22 @@ impl Processor for MissingPlugin {
 }
 
 fn missing_label(inst: &rawdawg_project::Instance, owner: &str) -> String {
-    format!(
-        "{owner}: {} ({:?}) is not available — its state is preserved",
-        if inst.display_name.is_empty() { inst.type_id.as_str() } else { inst.display_name.as_str() },
-        inst.format
-    )
+    format!("{} is not available — its state is preserved", missing_plugin(inst, owner))
 }
+
+/// A plugin that is not there: whose it is, its name and its format.
+pub(crate) fn missing_plugin(inst: &rawdawg_project::Instance, owner: &str) -> String {
+    format!("{owner}: {} ({:?})", if inst.display_name.is_empty() { inst.type_id.as_str() } else { inst.display_name.as_str() }, inst.format)
+}
+
+/// The type of the silent stand-in for an instrument that is not available, and of the one that
+/// passes on what an effect that is not available would have processed.
+pub(crate) const MISSING_INSTRUMENT: &str = "missing.instrument";
+pub(crate) const MISSING_EFFECT: &str = "missing.effect";
 
 pub fn make_instrument(inst: &rawdawg_project::Instance, channel_name: &str, assets: &dyn AssetResolver) -> Result<(Box<dyn Processor>, Option<TableSender>), CompileError> {
     if inst.format != rawdawg_project::PluginFormat::Native {
-        return Ok((Box::new(MissingPlugin { type_id: "missing.instrument", insert: false }), None));
+        return Ok((Box::new(MissingPlugin { type_id: MISSING_INSTRUMENT, insert: false }), None));
     }
     match inst.type_id.as_str() {
         rawdawg_types::ids::native_types::SYNTH => {
@@ -472,7 +478,7 @@ pub struct CompileOutput {
 /// reference project assets (convolution impulse responses) get them resolved here, off-thread.
 pub fn make_effect(inst: &rawdawg_project::Instance, owner: &str, _assets: &dyn AssetResolver) -> Result<Box<dyn Processor>, CompileError> {
     if inst.format != rawdawg_project::PluginFormat::Native {
-        return Ok(Box::new(MissingPlugin { type_id: "missing.effect", insert: true }));
+        return Ok(Box::new(MissingPlugin { type_id: MISSING_EFFECT, insert: true }));
     }
     if !inst.type_id.as_str().starts_with(rawdawg_types::ids::native_types::FX_PREFIX) {
         return Err(CompileError::UnsupportedInstrument(inst.type_id.as_str().to_owned()));

@@ -52,6 +52,8 @@ pub struct ProjectAssetCache {
     fonts: Mutex<HashMap<AssetId, Option<Arc<SoundFont>>>>,
     infos: Mutex<HashMap<AssetId, Option<rawdawg_sampler::stream::StreamInfo>>>,
     problems: Mutex<Vec<String>>,
+    /// The files that could not be loaded, what each was to be (a sample, a SoundFont), and why.
+    silent: Mutex<Vec<(AssetId, &'static str, String)>>,
 }
 
 impl ProjectAssetCache {
@@ -64,6 +66,7 @@ impl ProjectAssetCache {
             fonts: Mutex::new(HashMap::new()),
             infos: Mutex::new(HashMap::new()),
             problems: Mutex::new(Vec::new()),
+            silent: Mutex::new(Vec::new()),
         }
     }
 
@@ -86,6 +89,7 @@ impl ProjectAssetCache {
             }
         }
         self.problems.lock().map(|mut p| p.clear()).ok();
+        self.silent.lock().map(|mut p| p.clear()).ok();
     }
 
     /// Register a decoded sample directly (e.g. right after import) to avoid a second decode.
@@ -105,6 +109,46 @@ impl ProjectAssetCache {
 
     pub fn project_dir(&self) -> Option<&PathBuf> {
         self.project_dir.as_ref()
+    }
+
+    /// Why the media file `id` could not be loaded as `what`, if that was tried and failed: what
+    /// plays it is silent. (`problems` also has remarks about files that do play.)
+    pub(crate) fn why_silent(&self, id: &AssetId, what: &str) -> Option<String> {
+        self.silent.lock().ok()?.iter().find(|(i, w, _)| i == id && *w == what).map(|(.., why)| why.clone())
+    }
+
+    /// The name the user knows a media file by; its id when the project has none for it.
+    pub(crate) fn name_of(&self, id: &AssetId) -> String {
+        self.names.get(id).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| id.as_hex()[..12].to_owned())
+    }
+
+    /// A media file that is there and holds no sound at all.
+    pub(crate) fn is_empty(&self, id: &AssetId) -> bool {
+        self.sample(id).is_some_and(|s| s.frames() == 0)
+    }
+
+    /// Note a file that could not be loaded, by the name the user knows.
+    fn note_silent(&self, id: &AssetId, what: &'static str, path: &std::path::Path, why: &str) {
+        let name = self.names.get(id).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| path.display().to_string());
+        self.silent_because(
+            id,
+            what,
+            if path.exists() { format!("{what} {name} could not be loaded: {why}") } else { format!("{what} {name} is missing from the project folder (relink needed)") },
+        );
+    }
+
+    /// Note a sound the project plays and has no file of: only its id is known.
+    fn note_unknown(&self, id: &AssetId, what: &'static str) {
+        self.silent_because(id, what, format!("{what} {} is missing from the project (relink needed)", &id.as_hex()[..12]));
+    }
+
+    fn silent_because(&self, id: &AssetId, what: &'static str, msg: String) {
+        if let Ok(mut p) = self.silent.lock()
+            && !p.iter().any(|(i, w, _)| i == id && *w == what)
+        {
+            p.push((id.clone(), what, msg.clone()));
+        }
+        self.note(msg);
     }
 
     fn note(&self, msg: String) {
@@ -143,12 +187,12 @@ impl AssetResolver for ProjectAssetCache {
                     _ => a,
                 }),
                 Err(e) => {
-                    self.note(format!("sample {} could not be decoded: {e}", path.display()));
+                    self.note_silent(id, "sample", path, &e.to_string());
                     None
                 }
             },
             None => {
-                self.note(format!("sample {} is missing from the project (relink needed)", &id.as_hex()[..12]));
+                self.note_unknown(id, "sample");
                 None
             }
         };
@@ -192,12 +236,12 @@ impl AssetResolver for ProjectAssetCache {
                     Some(Arc::new(f))
                 }
                 Err(e) => {
-                    self.note(format!("SoundFont {} could not be loaded: {e}", path.display()));
+                    self.note_silent(id, "SoundFont", path, &e);
                     None
                 }
             },
             None => {
-                self.note(format!("SoundFont {} is missing from the project (relink needed)", &id.as_hex()[..12]));
+                self.note_unknown(id, "SoundFont");
                 None
             }
         };
