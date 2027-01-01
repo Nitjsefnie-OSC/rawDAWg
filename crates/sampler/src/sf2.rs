@@ -131,6 +131,14 @@ pub struct SampleHeader {
     pub sample_type: u16,
 }
 
+impl SampleHeader {
+    /// A sample in the memory of the sound card the font was made for: its addresses point there,
+    /// and not into the file, which does not have it (SoundFont 2.04, 7.10).
+    pub fn is_rom(&self) -> bool {
+        self.sample_type & 0x8000 != 0
+    }
+}
+
 /// A zone: a bag of generator values (SF2 generator id → amount).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Zone {
@@ -160,6 +168,7 @@ impl Zone {
 pub struct Instrument {
     pub name: String,
     pub global: Option<Zone>,
+    /// Those with a sample in the file: the zones of ROM samples are left out.
     pub zones: Vec<Zone>,
 }
 
@@ -197,7 +206,7 @@ impl SoundFont {
         if self.modulator_count > 0 {
             w.push(format!("{} modulator(s) present; only the default velocity→attenuation and key→pitch behaviour is applied", self.modulator_count));
         }
-        if self.samples.iter().any(|s| s.sample_type & 0x8000 != 0) {
+        if self.samples.iter().any(SampleHeader::is_rom) {
             w.push("ROM samples are referenced and will be silent".into());
         }
         w
@@ -405,7 +414,7 @@ pub fn parse(data: &[u8]) -> Result<SoundFont, Sf2Error> {
         }
         presets.push(Preset { name: phdr[i].0.clone(), preset: phdr[i].1, bank: phdr[i].2, global, zones });
     }
-    for inst in &instruments {
+    for inst in &mut instruments {
         for z in &inst.zones {
             if let Some(s) = z.get(Gen::SampleId)
                 && s as usize >= samples.len()
@@ -413,8 +422,10 @@ pub fn parse(data: &[u8]) -> Result<SoundFont, Sf2Error> {
                 return Err(Sf2Error::Malformed("zone references missing sample".into()));
             }
         }
+        // the zones of ROM samples are silent (`SoundFont::warnings` says so)
+        inst.zones.retain(|z| !z.get(Gen::SampleId).is_some_and(|s| samples[s as usize].is_rom()));
     }
-    for s in &samples {
+    for s in samples.iter().filter(|s| !s.is_rom()) {
         if s.end as usize > sample_data.len() || s.start > s.end {
             return Err(Sf2Error::Malformed(format!("sample {} bounds exceed data", s.name)));
         }
