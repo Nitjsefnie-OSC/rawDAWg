@@ -292,16 +292,16 @@ impl Sf2Player {
             return;
         }
         let bend = self.bend[usize::from(key.channel) % 16] * self.patch.bend_range;
-        for r in regions {
-            // exclusive class: cut other voices of the same class
-            if r.exclusive_class != 0 {
-                for v in &mut self.voices {
-                    if v.key.is_some() && v.exclusive_class == r.exclusive_class {
-                        v.env.fade_out();
-                        v.released = true;
-                    }
-                }
+        // exclusive class: the note ends the other notes of its classes, before any of its own
+        // layers starts, as these sound together (a stereo hi-hat is two; SoundFont 2.04, 8.1.2,
+        // generator 57)
+        for v in &mut self.voices {
+            if v.key.is_some() && v.exclusive_class != 0 && regions.iter().any(|r| r.exclusive_class == v.exclusive_class) {
+                v.env.fade_out();
+                v.released = true;
             }
+        }
+        for r in regions {
             self.age += 1;
             let i = self.allocate();
             let inc = self.increment(&r, key.pitch, bend);

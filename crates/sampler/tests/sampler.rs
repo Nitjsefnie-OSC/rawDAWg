@@ -19,10 +19,15 @@ static GLOBAL: GuardAllocator = GuardAllocator;
 const SR: f64 = 48_000.0;
 
 fn run(proc_: &mut dyn Processor, total: usize, block: usize, events: &[(usize, TimedEvent)]) -> Vec<f32> {
+    run_stereo(proc_, total, block, events).0
+}
+
+/// [`run`], with the left and the right channel.
+fn run_stereo(proc_: &mut dyn Processor, total: usize, block: usize, events: &[(usize, TimedEvent)]) -> (Vec<f32>, Vec<f32>) {
     let mut l = vec![0.0f32; block];
     let mut r = vec![0.0f32; block];
     let transport = TransportView::stopped(SR);
-    let mut out = Vec::with_capacity(total);
+    let (mut out, mut right) = (Vec::with_capacity(total), Vec::with_capacity(total));
     let mut pos = 0;
     while pos < total {
         let n = block.min(total - pos);
@@ -32,9 +37,10 @@ fn run(proc_: &mut dyn Processor, total: usize, block: usize, events: &[(usize, 
         let mut ctx = ProcessContext { audio: AudioBlock::output_only(n, &mut outs), events: &evs, transport: &transport };
         proc_.process(&mut ctx);
         out.extend_from_slice(&l[..n]);
+        right.extend_from_slice(&r[..n]);
         pos += n;
     }
-    out
+    (out, right)
 }
 
 fn on(id: u32, pitch: u8) -> TimedEvent {
@@ -550,6 +556,64 @@ fn ringing_font() -> Arc<sf2::SoundFont> {
         ],
     );
     Arc::new(sf2::parse(&bytes).unwrap())
+}
+
+/// A drum kit whose keys each play a left and a right layer, with their own pitch and exclusive
+/// class, and a release of two seconds: (key, sine period in frames, class of the left layer, class of the right layer).
+fn stereo_kit(keys: &[(u8, usize, i16, i16)]) -> Arc<sf2::SoundFont> {
+    let samples: Vec<FixtureSample> =
+        keys.iter().map(|&(key, period, ..)| FixtureSample { name: "hit", data: sine_i16(44_100, period), rate: 44_100, root: key, loop_start: 0, loop_end: 44_100 }).collect();
+    let mut zones = Vec::new();
+    for (i, &(key, _, left, right)) in keys.iter().enumerate() {
+        for (pan, class) in [(-500, left), (500, right)] {
+            let extra = vec![(Gen::Pan as u16, pan), (Gen::ExclusiveClass as u16, class), (Gen::ReleaseVolEnv as u16, 1200)];
+            zones.push(FixtureZone { sample: i as u16, key_lo: key, key_hi: key, vel_lo: 0, vel_hi: 127, loop_mode: 1, extra });
+        }
+    }
+    Arc::new(sf2::parse(&sf2::build_fixture("Kit", 0, 0, &samples, &zones)).unwrap())
+}
+
+/// Issue #160: each layer of a note ended the ones before it when they share an exclusive class,
+/// so a stereo hi-hat sounded on one side only.
+#[test]
+fn the_layers_of_a_note_sound_together_and_end_the_other_notes_of_their_class() {
+    let play = |kit: &[(u8, usize, i16, i16)], events: &[(usize, TimedEvent)]| {
+        let mut p = Sf2Player::new(Sf2Patch::default(), Some(stereo_kit(kit)));
+        p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        run_stereo(&mut p, 24_000, 256, events)
+    };
+    // the two samples' pitches: 44,100 / 100 and 44,100 / 50
+    let (first, second) = (441.0, 882.0);
+    // one hit alone sounds as it does with no class, on both sides
+    let hit = [(0, on(1, 46))];
+    let plain = play(&[(46, 100, 0, 0)], &hit);
+    assert!(peak(&plain.0) > 0.1 && peak(&plain.1) > 0.1);
+    assert!(play(&[(46, 100, 1, 1)], &hit) == plain, "a stereo hit with a class sounds on both sides");
+    // a second hit of the class ends the first on both sides, and sounds on both
+    let hits = [(0, on(1, 46)), (12_000, on(2, 42))];
+    for (what, kit, left_ends, right_ends) in [
+        ("one class", [(46, 100, 1, 1), (42, 50, 1, 1)], true, true),
+        ("no class", [(46, 100, 0, 0), (42, 50, 0, 0)], false, false),
+        ("another class", [(46, 100, 1, 1), (42, 50, 2, 2)], false, false),
+        ("a class and none", [(46, 100, 1, 1), (42, 50, 0, 0)], false, false),
+        ("none and a class", [(46, 100, 0, 0), (42, 50, 1, 1)], false, false),
+        ("a class in each layer", [(46, 100, 1, 2), (42, 50, 2, 1)], true, true),
+        ("the first layer's class", [(46, 100, 1, 2), (42, 50, 1, 3)], true, false),
+        ("the last layer's class", [(46, 100, 1, 2), (42, 50, 3, 2)], false, true),
+    ] {
+        let (left, right) = play(&kit, &hits);
+        for (side, buf, ends) in [("left", &left, left_ends), ("right", &right, right_ends)] {
+            assert!(tone(&buf[2_000..11_000], first) > 0.1, "{what}, {side}: the first hit");
+            assert!(tone(&buf[14_000..], second) > 0.1, "{what}, {side}: the second hit");
+            assert_eq!(tone(&buf[14_000..], first) < 0.005, ends, "{what}, {side}: the first after the second: {}", tone(&buf[14_000..], first));
+        }
+    }
+    // the same key again: the new hit replaces the old one, and both its layers sound
+    let (left, right) = play(&[(46, 100, 1, 1)], &[(0, on(1, 46)), (12_000, on(2, 46))]);
+    for buf in [left, right] {
+        let (before, after) = (tone(&buf[2_000..11_000], first), tone(&buf[14_000..], first));
+        assert!((after / before - 1.0).abs() < 0.05, "one hit sounds: {before}, then {after}");
+    }
 }
 
 #[test]
