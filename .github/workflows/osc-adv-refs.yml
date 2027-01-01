@@ -44,7 +44,7 @@ jobs:
           REFS: ${{ inputs.refs }}
           FILTER: ${{ inputs.filter }}
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           for r in $REFS; do
             git fetch -q origin "$r" && git checkout -q "$r" || { echo "cannot check out $r"; exit 1; }
             echo "=== $r $(git log -1 --format=%s)"
