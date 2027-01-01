@@ -71,6 +71,8 @@ struct Region {
     loop_start: usize,
     loop_end: usize,
     looped: bool,
+    /// The loop ends when the note is released, and the rest of the sample plays (loop mode 3).
+    loop_until_release: bool,
     root_key: u8,
     coarse: i16,
     fine: i16,
@@ -137,6 +139,7 @@ fn region(sf: &SoundFont, pglobal: Option<&Zone>, pz: &Zone, iglobal: Option<&Zo
         loop_start: loop_start.min(sf.sample_data.len()),
         loop_end: loop_end.min(sf.sample_data.len()),
         looped: modes & 3 == 1 || modes & 3 == 3,
+        loop_until_release: modes & 3 == 3,
         root_key,
         coarse: add(Gen::CoarseTune, 0),
         fine: add(Gen::FineTune, 0),
@@ -516,15 +519,17 @@ impl Sf2Player {
         let data = &font.sample_data;
         for v in self.voices.iter_mut() {
             let (Some(_), Some(r)) = (v.key, v.region) else { continue };
+            // a note the pedal holds is not released yet (SoundFont 2.04, 8.1.2, generator 54)
+            let looped = r.looped && !(r.loop_until_release && v.released);
             for i in 0..out_l.len() {
                 let e = v.env.next();
                 if !v.env.is_active() {
                     v.key = None;
                     break;
                 }
-                // read position with loop handling (loop only while the note is held or always for mode 1)
+                // read position with loop handling
                 let mut p = v.pos;
-                if r.looped && p >= r.loop_end as f64 {
+                if looped && p >= r.loop_end as f64 {
                     let len = (r.loop_end - r.loop_start).max(1) as f64;
                     p = r.loop_start as f64 + (p - r.loop_start as f64).rem_euclid(len);
                     v.pos = p;
@@ -533,7 +538,7 @@ impl Sf2Player {
                     v.key = None;
                     break;
                 }
-                let s = if r.looped && p >= r.loop_start as f64 {
+                let s = if looped && p >= r.loop_start as f64 {
                     let len = (r.loop_end - r.loop_start).max(1);
                     let rel = p - r.loop_start as f64;
                     let i0 = rel.floor() as usize;

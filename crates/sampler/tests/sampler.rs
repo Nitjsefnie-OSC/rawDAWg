@@ -482,6 +482,56 @@ fn all_notes_off_waits_for_the_sustain_pedal_in_the_sampler_and_the_sf2_player()
     }
 }
 
+/// Issue #169: a sample that loops until its note is released (loop mode 3) looped on through the
+/// release, and its ending was never heard.
+#[test]
+fn a_sample_that_loops_until_release_plays_its_ending_then() {
+    // 20,000 frames at 441 Hz, the second half of them the loop, then an ending of 40,000 at 1764 Hz
+    let (body, ending) = (441.0, 1764.0);
+    let data: Vec<i16> = sine_i16(20_000, 100).into_iter().chain(sine_i16(40_000, 25)).collect();
+    let play = |loop_mode: i16, events: &[(usize, TimedEvent)]| {
+        let bytes = sf2::build_fixture(
+            "Ending",
+            0,
+            0,
+            &[FixtureSample { name: "s", data: data.clone(), rate: 44_100, root: 69, loop_start: 10_000, loop_end: 20_000 }],
+            &[FixtureZone { sample: 0, key_lo: 0, key_hi: 127, vel_lo: 0, vel_hi: 127, loop_mode, extra: vec![(Gen::ReleaseVolEnv as u16, 2400)] }],
+        );
+        let mut p = Sf2Player::new(Sf2Patch::default(), Some(Arc::new(sf2::parse(&bytes).unwrap())));
+        p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        run(&mut p, 192_000, 256, events)
+    };
+    let pedal = |value| TimedEvent::new(0, EventSource::TypingKeyboard, 0, EventKind::Control { cc: 64, value });
+    // `buf` is a tone at `freq` and nothing else
+    let only = |what: &str, buf: &[f32], freq: f64| {
+        let whole = f64::from(rms(buf)) * std::f64::consts::SQRT_2;
+        assert!(whole > 0.001, "{what}: silent");
+        assert!(tone(buf, freq) / whole > 0.95, "{what}: {:.3} of the sound is at {freq} Hz", tone(buf, freq) / whole);
+    };
+    // let go after a second, in the third pass of the loop, which ends within 10,885 frames
+    let note = [(0, on(1, 69)), (48_000, off(1, 69))];
+    let buf = play(3, &note);
+    only("held", &buf[24_000..48_000], body);
+    only("released, to the end of the loop", &buf[48_100..50_000], body);
+    only("released, after it", &buf[59_000..64_000], ending);
+    assert!(peak(&buf[104_000..]) == 0.0, "the note ends with its sample");
+    // the pedal holds the note, and so the loop, until it lifts
+    let buf = play(3, &[(0, pedal(1.0)), note[0], note[1], (96_000, pedal(0.0))]);
+    only("the pedal holds it", &buf[60_000..96_000], body);
+    only("the pedal is up", &buf[107_000..112_000], ending);
+    // let go before the loop: the sample plays through once
+    let buf = play(3, &[note[0], (4_800, off(1, 69))]);
+    only("released early", &buf[5_000..21_000], body);
+    only("released early, later", &buf[22_000..27_000], ending);
+    // the other modes: 1 loops on, and 0 and 2 (not used by the format) never loop
+    let buf = play(1, &note);
+    only("mode 1, released", &buf[59_000..64_000], body);
+    only("mode 1, later", &buf[104_000..109_000], body);
+    for mode in [0, 2] {
+        only("never looped", &play(mode, &note)[24_000..48_000], ending);
+    }
+}
+
 #[test]
 fn the_engines_cancellation_of_a_source_lifts_its_sustain_pedal() {
     // review 6163823108: the engine's cancellation of a device released its notes but left its
