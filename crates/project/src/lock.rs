@@ -7,7 +7,8 @@
 //! The folders of never-saved projects lie side by side in rawDAWg's per-user area, and windows
 //! recover, take over and delete them. There, taking a lock, letting go of it and deleting the folder
 //! are each one step for every other window: they happen under one OS file lock ([`WORKING_GUARD`]).
-//! So nobody can take a folder that is being deleted, and of two that want one, one gets it.
+//! So nobody can take a folder that is being deleted, and of two that want one, one gets it. That goes by
+//! which folder it is, not by the path or by whose it is ([`ProjectLock::acquire_beside`]).
 
 use crate::place::{Born, FolderId};
 use serde::{Deserialize, Serialize};
@@ -50,8 +51,10 @@ pub enum LockError {
 pub struct ProjectLock {
     path: PathBuf,
     pub info: LockInfo,
-    /// Of a never-saved project's folder: it changes hands under the guard.
+    /// Of a never-saved project's folder: this session may end it ([`ProjectLock::end_working`]).
     working: bool,
+    /// The folder's path in the per-user area, if it is in there: it changes hands under that guard.
+    guarded: Option<PathBuf>,
 }
 
 /// What became of a never-saved project's folder ([`ProjectLock::end_working`]).
@@ -94,6 +97,14 @@ fn mark_working(dir: &Path) -> std::io::Result<()> {
         (Some(name), Some(born)) => std::fs::write(dir.join(WORKING_MARK), mark_for(name, &born)),
         _ => Ok(()),
     }
+}
+
+/// The path in `area` of the folder that `dir` leads to, if it is one of those there: by its identity, so
+/// whichever path `dir` is. (A link in there to another folder is none.)
+pub fn folder_in(area: &Path, dir: &Path) -> Option<PathBuf> {
+    let id = FolderId::at(dir)?;
+    let folders = std::fs::read_dir(area).ok()?.flatten();
+    folders.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).find(|folder| FolderId::at(folder).as_ref() == Some(&id))
 }
 
 /// The guard of the never-saved projects' folders, held until dropped. `None` where the file system
@@ -267,10 +278,22 @@ impl ProjectLock {
     /// a replace, renamed, deleted) is never made again at its name. Writing inside the project
     /// is all it needs (nothing is made beside it).
     pub fn acquire(dir: &Path, force: bool) -> Result<Self, LockError> {
+        Self::acquire_beside(None, dir, force)
+    }
+
+    /// [`Self::acquire`], of a project that may be one of the folders in the per-user `area`, by whatever
+    /// path: then its lock changes hands as that of any folder there, or a window that has it by its path in
+    /// the area could let go of ours. So it is for every folder that lies there, also one that rawDAWg cannot
+    /// tell it made ([`is_made_working`]), which is only about what may be deleted (review 6580571279).
+    pub fn acquire_beside(area: Option<&Path>, dir: &Path, force: bool) -> Result<Self, LockError> {
+        let guarded = area.and_then(|area| folder_in(area, dir));
+        let _guard = guarded.as_deref().map(|shown| WorkingGuard::hold(shown, GUARD_WAIT)).transpose()?;
         if !dir.join(crate::persist::PROJECT_FILE).is_file() {
             return Err(LockError::Io(format!("{} is not a project folder (any more)", dir.display())));
         }
-        Self::write(dir, force, LockInfo::ours(), false)
+        let mut lock = Self::write(dir, force, LockInfo::ours())?;
+        lock.guarded = guarded;
+        Ok(lock)
     }
 
     /// Take the lock of this session's per-user working folder (a never-saved project's), made if
@@ -286,7 +309,7 @@ impl ProjectLock {
             Err(_) if dir.is_dir() => {}
             Err(e) => return Err(LockError::Io(e.to_string())),
         }
-        Self::write(dir, force, LockInfo::ours(), true)
+        Self::write(dir, force, LockInfo::ours()).map(|lock| lock.of_working(dir))
     }
 
     /// Take the lock of the working folder that another session left, or has: only of one that is
@@ -303,7 +326,13 @@ impl ProjectLock {
         if !dir.is_dir() {
             return Err(LockError::Gone(dir.to_path_buf()));
         }
-        Self::write(dir, force, info, true)
+        Self::write(dir, force, info).map(|lock| lock.of_working(dir))
+    }
+
+    /// This lock, of the never-saved project's folder `dir`.
+    fn of_working(mut self, dir: &Path) -> Self {
+        (self.working, self.guarded) = (true, Some(dir.to_path_buf()));
+        self
     }
 
     /// This session is done with its working folder. While it is certainly ours, and nobody can take
@@ -318,7 +347,7 @@ impl ProjectLock {
         let Some(dir) = self.path.parent().and_then(Path::parent).map(Path::to_path_buf).filter(|_| self.working) else { return Ended::NotOurs };
         let guard = WorkingGuard::hold(&dir, wait);
         // (from here the record goes under this guard, or stays)
-        self.working = false;
+        self.guarded = None;
         if guard.is_err() {
             // it stays with its record, like that of a crash: the next start offers it
             self.path = PathBuf::new();
@@ -343,7 +372,7 @@ impl ProjectLock {
         ended
     }
 
-    fn write(dir: &Path, force: bool, info: LockInfo, working: bool) -> Result<Self, LockError> {
+    fn write(dir: &Path, force: bool, info: LockInfo) -> Result<Self, LockError> {
         let path = dir.join(LOCK_FILE);
         if let Some(existing) = Self::read(dir)
             && is_live(&existing)
@@ -353,7 +382,7 @@ impl ProjectLock {
         }
         crate::persist::make_dirs_in(dir, crate::persist::RECOVERY_DIR).map_err(|e| LockError::Io(format!("{}: {e}", dir.display())))?;
         std::fs::write(&path, serde_json::to_vec_pretty(&info).map_err(|e| LockError::Io(e.to_string()))?).map_err(|e| LockError::Io(e.to_string()))?;
-        Ok(Self { path, info, working })
+        Ok(Self { path, info, working: false, guarded: None })
     }
 }
 
@@ -378,7 +407,7 @@ impl ProjectLock {
             }
             Err(e) => return Err(LockError::Io(e.to_string())),
         };
-        let lock = Self { path, info: LockInfo::ours(), working: false };
+        let lock = Self { path, info: LockInfo::ours(), working: false, guarded: None };
         f.write_all(&serde_json::to_vec_pretty(&lock.info).map_err(|e| LockError::Io(e.to_string()))?).and_then(|()| f.sync_all()).map_err(|e| LockError::Io(e.to_string()))?;
         Ok(lock)
     }
@@ -392,12 +421,7 @@ impl ProjectLock {
 impl Drop for ProjectLock {
     fn drop(&mut self) {
         let Some(dir) = self.path.parent().and_then(Path::parent) else { return };
-        let _guard = if self.working {
-            let Ok(guard) = WorkingGuard::hold(dir, GUARD_WAIT) else { return };
-            Some(guard)
-        } else {
-            None
-        };
+        let Ok(_guard) = self.guarded.as_deref().map(|shown| WorkingGuard::hold(shown, GUARD_WAIT)).transpose() else { return };
         if Self::read(dir).as_ref() == Some(&self.info) {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -590,6 +614,65 @@ mod tests {
                 }
             });
         }
+        windows.iter_mut().for_each(|w| (w.kill().unwrap(), w.wait().unwrap()).0);
+        let _ = std::fs::remove_dir_all(area);
+    }
+
+    #[test]
+    fn a_folder_in_the_area_changes_hands_in_one_way_by_every_path() {
+        // review of 2027-01-01 (6580571279): where the file system does not tell when a folder was made it
+        // has no mark, and by another path its lock was taken without the guard: while the window that had it
+        // by its own ended it, and then let go of the other one's lock
+        let (mut windows, area, _) = two_windows();
+        let wait = Duration::from_millis(200);
+        for marked in [true, false] {
+            let dir = area.join(format!("Mine {marked}.rawdawg"));
+            let by_another = area.join("..").join(area.file_name().unwrap()).join(dir.file_name().unwrap());
+            let take_over = || ProjectLock::acquire_beside(Some(&area), &by_another, true);
+            for stays in [true, false] {
+                let mine = ProjectLock::acquire_working(&dir, false).unwrap();
+                std::fs::write(dir.join(crate::persist::PROJECT_FILE), "{}").unwrap();
+                if !marked {
+                    let _ = std::fs::remove_file(dir.join(WORKING_MARK));
+                }
+                let info = mine.info.clone();
+                let (ended, theirs) = std::thread::scope(|s| {
+                    let mut other = None;
+                    let ended = mine.end_working(|dir| {
+                        other = Some(s.spawn(take_over));
+                        std::thread::sleep(wait);
+                        assert_eq!(ProjectLock::read(dir), Some(info), "nobody has it while it is being ended");
+                        stays
+                    });
+                    (ended, other.unwrap().join().unwrap())
+                });
+                let case = format!("marked: {marked}, stays: {stays}");
+                if marked && !stays {
+                    assert!(ended == Ended::Deleted && matches!(theirs, Err(LockError::Io(_))) && !dir.exists(), "{case}: gone for both");
+                    continue;
+                }
+                assert_eq!(ended, if stays { Ended::Stays } else { Ended::NotMade }, "{case}");
+                let theirs = theirs.unwrap();
+                assert_eq!(ProjectLock::read(&dir).as_ref(), Some(&theirs.info), "{case}: theirs now");
+                // they let go of it when nobody else is at it
+                let busy = WorkingGuard::hold(&dir, GUARD_WAIT).unwrap();
+                std::thread::scope(|s| {
+                    s.spawn(|| drop(theirs));
+                    std::thread::sleep(wait);
+                    assert!(ProjectLock::read(&dir).is_some(), "{case}");
+                    drop(busy);
+                });
+                assert!(ProjectLock::read(&dir).is_none(), "{case}");
+                // by that path it is a saved project, which nothing ends
+                assert_eq!(take_over().unwrap().end_working(|_| panic!("not ended")), Ended::NotOurs, "{case}");
+            }
+        }
+        // a folder that is not in there needs no guard, also one that is called like one of them
+        let elsewhere = left_folder(&area.join("other"), "Mine false.rawdawg".into(), None);
+        let busy = WorkingGuard::hold(&area.join("Mine false.rawdawg"), GUARD_WAIT).unwrap();
+        assert!(folder_in(&area, &elsewhere).is_none() && folder_in(&area, &area).is_none() && folder_in(&area, &area.join("none")).is_none());
+        drop(ProjectLock::acquire_beside(Some(&area), &elsewhere, false).unwrap());
+        drop(busy);
         windows.iter_mut().for_each(|w| (w.kill().unwrap(), w.wait().unwrap()).0);
         let _ = std::fs::remove_dir_all(area);
     }

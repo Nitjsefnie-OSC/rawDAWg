@@ -7,9 +7,8 @@
 use super::{App, EditorView, EngineCommand};
 use crate::theme;
 use rawdawg_audio_io::capture_writer::{LeftTake, LeftTakes};
-use rawdawg_project::lock::{Ended, LockError, ProjectLock, is_made_working};
+use rawdawg_project::lock::{Ended, LockError, ProjectLock, folder_in, is_made_working};
 use rawdawg_project::persist::{PersistError, RecoveryCandidate};
-use rawdawg_project::place::FolderId;
 use rawdawg_project::{Command, History, Project};
 use rawdawg_types::ProjectId;
 use std::path::{Path, PathBuf};
@@ -436,9 +435,7 @@ impl App {
     ///   folder of its own (a mount), it is one that rawDAWg did not make (review 6577347864).
     pub(crate) fn project_dir(unsaved_root: Option<&Path>, path: &Path) -> Result<PathBuf, PersistError> {
         let dir = crate::prefs::absolute(&rawdawg_project::persist::resolve_project_dir(path)?);
-        let working = unsaved_root
-            .zip(FolderId::at(&dir))
-            .and_then(|(root, id)| Self::working_folders(root).find(|folder| is_made_working(folder) && FolderId::at(folder).as_ref() == Some(&id)));
+        let working = unsaved_root.and_then(|root| folder_in(root, &dir)).filter(|folder| Self::is_working_folder(unsaved_root, folder) && is_made_working(folder));
         if let Some(working) = working {
             return Ok(working);
         }
@@ -449,9 +446,10 @@ impl App {
     }
 
     /// Take the lock of the project in `dir` ([`Self::project_dir`]). A folder in the per-user area is only taken when it is
-    /// still there, and in one step ([`ProjectLock::acquire_left`]).
+    /// still there, and in one step ([`ProjectLock::acquire_left`]), by any other path as well
+    /// ([`ProjectLock::acquire_beside`]).
     pub(crate) fn lock_project(unsaved_root: Option<&Path>, dir: &Path, force: bool) -> Result<ProjectLock, LockError> {
-        if Self::is_working_folder(unsaved_root, dir) { ProjectLock::acquire_left(dir, force) } else { ProjectLock::acquire(dir, force) }
+        if Self::is_working_folder(unsaved_root, dir) { ProjectLock::acquire_left(dir, force) } else { ProjectLock::acquire_beside(unsaved_root, dir, force) }
     }
 
     /// This session is done with a never-saved project and lets go of its folder: the files of its

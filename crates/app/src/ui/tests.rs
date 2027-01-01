@@ -4105,6 +4105,65 @@ fn a_never_saved_project_is_let_go_and_deleted_in_one_step_for_every_other_windo
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn a_folder_of_the_never_saved_area_is_taken_the_same_way_however_it_is_reached() {
+    // review of 2027-01-01 (6580571279): a folder there without the mark (the file system does not tell when
+    // it was made, or an earlier rawDAWg made it) was taken by another path as a saved project is, whatever
+    // another window was doing with it. Replace in Save As did so by every path
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-one-way-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for marked in [true, false] {
+        for how in ["open", "at start", "take over", "replace"] {
+            let case = format!("{how}, marked: {marked}");
+            let unsaved = root.join(format!("unsaved {case}"));
+            let (a, working, ..) = never_saved_with_a_left_take(&unsaved);
+            crash(a);
+            if !marked {
+                let _ = std::fs::remove_file(working.join(rawdawg_project::lock::WORKING_MARK));
+            }
+            // (on Windows no link: that needs a right of its own)
+            let by_another = if cfg!(unix) { linked_to(&working, &root.join(format!("link {case}"))) } else { working.clone() };
+            let mut b = Harness::with_recovery_dir(None, None, unsaved.clone());
+            if how == "take over" {
+                foreign_lock(&working);
+                assert!(b.app.open_project_checked(by_another.clone()) && b.app.files.read_only.is_some(), "{case}: {}", b.app.status_line);
+            }
+            let before = std::fs::read(lock_file(&working)).ok();
+            // another window is at the folder
+            let guard = std::fs::File::options().write(true).create(true).truncate(false).open(unsaved.join(rawdawg_project::lock::WORKING_GUARD)).unwrap();
+            guard.lock().unwrap();
+            let theirs = lock_file(&working);
+            let window = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let meanwhile = std::fs::read(theirs).ok();
+                drop(guard);
+                meanwhile
+            });
+            let at_start = match how {
+                "open" => {
+                    assert!(b.app.open_project_checked(by_another), "{case}: {}", b.app.status_line);
+                    None
+                }
+                "at start" => Some(super::open_at_start(&by_another, Some(&unsaved), &|| {})),
+                "take over" => {
+                    b.app.take_over_lock();
+                    None
+                }
+                _ => {
+                    super::save_as::ask_replace(&mut b.app, working.clone(), false);
+                    None
+                }
+            };
+            assert!(window.join().unwrap() == before, "{case}: nobody takes it meanwhile");
+            let check = b.app.files.save_as.take_replace_answer_for_tests();
+            assert_eq!(check.is_some(), how == "replace", "{case}");
+            assert!(at_start.as_ref().is_none_or(|s| matches!(s.lock, Some(Ok(_)))), "{case}");
+            assert!(std::fs::read(lock_file(&working)).ok() != before && b.app.files.read_only.is_none(), "{case}: it is ours then: {}", b.app.status_line);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_saved_project_stays_one_by_whichever_link_it_is_opened() {
