@@ -1,0 +1,54 @@
+name: OSC one test filter on several commits
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: Commit whose checkout starts the run
+        required: true
+        type: string
+      refs:
+        description: Commits to test, in order, separated by spaces
+        required: true
+        type: string
+      filter:
+        description: Test name filter, several separated by spaces
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  RUST_BACKTRACE: 0
+jobs:
+  refs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_ref }}
+          fetch-depth: 0
+      - name: Provenance
+        run: |
+          echo "tested_target_ref=${{ inputs.target_ref }}"
+          echo "checked-out SHA: $(git rev-parse HEAD)"
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libjack-jackd2-dev libudev-dev libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgtk-3-dev
+      - run: rustup show active-toolchain || rustup toolchain install
+      - name: Test each commit
+        env:
+          REFS: ${{ inputs.refs }}
+          FILTER: ${{ inputs.filter }}
+        run: |
+          set -uo pipefail
+          for r in $REFS; do
+            git fetch -q origin "$r" && git checkout -q "$r" || { echo "cannot check out $r"; exit 1; }
+            echo "=== $r $(git log -1 --format=%s)"
+            # shellcheck disable=SC2086
+            cargo test -p rawdawg --bins --locked -- $FILTER 2>&1 | grep -vE '^ +(Compiling|Downloaded|Downloading) '
+            echo "=== exit ${PIPESTATUS[0]} for $r"
+          done
