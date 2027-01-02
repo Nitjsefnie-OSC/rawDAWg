@@ -149,9 +149,15 @@ fn audio_rate(app: &App, asset_id: &AssetId, playback_rate: f64) -> f64 {
     (playback_rate * f64::from(asset_rate) / app.project.sample_rate_hz.as_f64()).max(1e-6)
 }
 
-/// Frames of a project asset (from its metadata, else from the decoded sample).
+/// Frames of a project asset: from its metadata, else from the decoded sample, else from the file
+/// (one too long for memory is played from disk, issue #178).
 fn asset_frames(app: &App, asset_id: &AssetId) -> Option<u64> {
-    app.project.assets.iter().find(|a| &a.id == asset_id).and_then(|a| a.frames).filter(|f| *f > 0).or_else(|| app.assets.sample(asset_id).map(|s| s.frames() as u64))
+    use rawdawg_audio_engine::AssetResolver;
+    let described = app.project.assets.iter().find(|a| &a.id == asset_id).and_then(|a| a.frames);
+    described
+        .filter(|f| *f > 0)
+        .or_else(|| app.assets.sample(asset_id).map(|s| s.frames() as u64))
+        .or_else(|| app.assets.stream_info(asset_id).map(|i| i.frames).filter(|f| *f > 0))
 }
 
 /// Ticks covered by `out_frames` project frames starting at `start_tick` under the tempo map.

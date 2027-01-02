@@ -3231,6 +3231,132 @@ fn armed_sample_places_an_audio_clip_and_edge_drags_trim_its_source_frames() {
     assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
 }
 
+/// A quiet ramp of `seconds` as a mono 8 kHz WAV file.
+fn write_long_wav(path: &std::path::Path, seconds: u32) {
+    let spec = hound::WavSpec { channels: 1, sample_rate: 8_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    (0..seconds * 8_000).for_each(|i| w.write_sample((i % 80) as i16 * 100).unwrap());
+    w.finalize().unwrap();
+}
+
+/// Issue #178: a file too long to be kept in memory could not be placed on the playlist, and a
+/// clip of one, once shortened, could not be made longer again.
+#[test]
+fn a_file_longer_than_two_minutes_becomes_an_audio_clip_like_any_other() {
+    use rawdawg_project::{ClipContent, Command, Track};
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-long-clip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let (long, short) = (root.join("long.wav"), root.join("short.wav"));
+    write_long_wav(&long, 121);
+    write_long_wav(&short, 119);
+    let mut h = Harness::with_engine();
+    let track = |name: &str| Track { id: rawdawg_types::TrackId::new(), name: name.into(), color: None, mute: false, solo: false, height: None, mixer_id: None };
+    while h.app.project.tracks.len() < 2 {
+        h.app.apply(Command::AddTrack { track: track("Audio"), index: None });
+    }
+    h.app.editor_view = EditorView::Rack;
+    h.app.playlist.px_per_tick = 3.0 / 960.0;
+    h.frame(vec![]);
+    let at = |h: &mut Harness, tick: i64, row: usize| {
+        let surface = h.rect(egui::Id::unique("playlist-surface"));
+        super::playlist::lane_point(&h.app.playlist, surface, tick, row)
+    };
+    let clip = |h: &Harness, name: &str| {
+        let asset = h.app.project.assets.iter().find(|a| a.source_name == name).unwrap_or_else(|| panic!("no {name}")).id.clone();
+        let found = h.app.project.clips.iter().find(|c| matches!(&c.content, ClipContent::Audio { asset_id, .. } if *asset_id == asset));
+        let found = found.unwrap_or_else(|| panic!("no clip of {name}: {}", h.app.status_line)).clone();
+        let ClipContent::Audio { source_length_frames, .. } = found.content else { unreachable!() };
+        (found.start_tick.0, found.length_ticks.0, source_length_frames)
+    };
+    // dropped on a lane (120 BPM: 1920 ticks a second)
+    for (row, path, seconds) in [(0, &short, 119), (1, &long, 121)] {
+        let p = at(&mut h, 3840, row);
+        h.frame(vec![egui::Event::PointerMoved(p)]);
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size));
+        h.run(egui::RawInput { screen_rect, hovered_files: vec![Default::default()], ..Default::default() });
+        h.run(egui::RawInput { screen_rect, dropped_files: vec![std::sync::Arc::new(TestDrop(path.clone()))], ..Default::default() });
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(h.app.status_line.starts_with("Placed "), "{name}: {}", h.app.status_line);
+        assert_eq!(clip(&h, name), (3840, seconds * 1920, seconds as u64 * 8_000), "{name}");
+    }
+    // shortened to 21 s from its right edge, then pulled out as far as it goes: whole again
+    let end = clip(&h, "long.wav").0 + clip(&h, "long.wav").1;
+    let (edge, target) = (at(&mut h, end, 1) - egui::vec2(3.0, 0.0), at(&mut h, end - 100 * 1920, 1));
+    h.drag(edge, target, egui::PointerButton::Primary);
+    let (_, length, source) = clip(&h, "long.wav");
+    assert!(length < 30 * 1920 && source < 30 * 8_000, "{length} ticks, {source} frames");
+    let (edge, target) = (at(&mut h, 3840 + length, 1) - egui::vec2(3.0, 0.0), at(&mut h, end + 20 * 1920, 1));
+    h.drag(edge, target, egui::PointerButton::Primary);
+    assert_eq!(clip(&h, "long.wav"), (3840, 121 * 1920, 121 * 8_000));
+    // armed in the browser, a click in a lane places it too
+    let long_id = h.app.project.assets.iter().find(|a| a.source_name == "long.wav").unwrap().id.clone();
+    h.app.playlist.place_asset = Some(long_id);
+    h.app.apply(Command::AddTrack { track: track("Third"), index: Some(0) });
+    h.frame(vec![]);
+    let (clips, p) = (h.app.project.clips.len(), at(&mut h, 0, 0) + egui::vec2(1.0, 0.0));
+    h.click_at(p, egui::PointerButton::Primary);
+    assert_eq!(h.app.project.clips.len(), clips + 1, "{}", h.app.status_line);
+    assert!(h.app.plan_error.is_none(), "{:?}", h.app.plan_error);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #177: a sampler channel made from a file over two minutes is silent, and the app said the
+/// file "is streamed from disk", or was missing.
+#[test]
+fn a_sampler_that_cannot_hold_its_file_says_so_and_what_to_do() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-long-sampler-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    write_long_wav(&root.join("long.wav"), 121);
+    write_long_wav(&root.join("short.wav"), 119);
+    write_sine(&root.join("kick.wav"), 4_800, 100.0);
+    let why = "long.wav lasts 2:01, and a sampler holds up to 2 minutes. Place it on the playlist instead: click it in the browser, then click a lane";
+    let silent = format!("Imported, but the new channel is silent: {why}");
+    for engine in [true, false] {
+        let mut h = if engine { Harness::with_engine() } else { Harness::new(None) };
+        h.app.import_file_as_channel(&root.join("long.wav"));
+        assert_eq!(h.app.status_line, silent, "engine {engine}");
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let texts = h.drawn_texts();
+        assert!(texts.iter().any(|t| t == why), "engine {engine}: {texts:?}");
+        assert!(!texts.iter().any(|t| t.starts_with("Sample missing")), "engine {engine}: {texts:?}");
+        // one that fits is imported as ever, also beside the long one
+        for (name, seconds) in [("short.wav", "119.00 s"), ("kick.wav", "0.10 s")] {
+            h.app.import_file_as_channel(&root.join(name));
+            assert!(h.app.status_line.starts_with("Imported ") && h.app.status_line.ends_with(name), "engine {engine}: {}", h.app.status_line);
+            h.frame(vec![]);
+            h.frame(vec![]);
+            let texts = h.drawn_texts();
+            assert!(texts.iter().any(|t| t.starts_with(&format!("Sample: {name}")) && t.ends_with(seconds)), "engine {engine}: {texts:?}");
+        }
+        // the browser's preview has the same limit
+        let long = h.app.project.assets.iter().find(|a| a.source_name == "long.wav").cloned().unwrap();
+        h.app.preview_asset(&long.id);
+        assert_eq!(h.app.status_line, "long.wav lasts 2:01, and a preview holds up to 2 minutes");
+        // so has an impulse response
+        let reverb = rawdawg_project::Instance::native("native.fx.convolution", serde_json::json!({ "version": 1, "params": {}, "ir_asset": long.id.to_string() }));
+        let (insert, master) = (reverb.id, h.app.project.mixer.master_id);
+        h.app.apply(rawdawg_project::Command::AddInsert { mixer_id: master, instance: reverb, index: None });
+        (h.app.effect_editor, h.app.editor_view) = (Some(insert), EditorView::Effect);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let texts = h.drawn_texts();
+        assert!(texts.iter().any(|t| t == "long.wav lasts 2:01, and an impulse response holds up to 2 minutes"), "engine {engine}: {texts:?}");
+        assert!(texts.iter().any(|t| t == "not loaded") && !texts.iter().any(|t| t == "missing asset"), "engine {engine}: {texts:?}");
+        h.app.editor_view = EditorView::Synth;
+        // a file that is gone is missing, not too long
+        std::fs::remove_file(h.app.working_dir().unwrap().join(&long.path)).unwrap();
+        h.app.assets.forget(&long.id);
+        h.app.selected_channel = h.app.project.channels.iter().find(|c| c.name == "long").map(|c| c.id);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(h.drawn_texts().iter().any(|t| t.starts_with("Sample missing")), "engine {engine}: {:?}", h.drawn_texts());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Issue #149: an audio clip is drawn, and edited, as long as its recording plays at the tempo the
 /// song has now, not at the one it was placed at.
 #[test]

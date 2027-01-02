@@ -1457,7 +1457,7 @@ fn long_audio_clips_stream_from_disk_with_accurate_offsets_and_no_dropouts_offli
     assert!(cache.sample(&id).is_none(), "150 s is above the resident limit");
     let info = cache.stream_info(&id).expect("probed");
     assert_eq!((info.sample_rate, info.channels, info.frames), (48_000, 1, 150 * 48_000));
-    assert!(cache.problems().iter().any(|m| m.contains("streamed")), "{:?}", cache.problems());
+    assert!(cache.problems().is_empty(), "it plays: {:?}", cache.problems());
     let opts = OfflineOptions { mode: TransportMode::Song, tail_seconds: 0.0, end_tick: Some(Tick(7680)), project_dir: Some(dir.clone()), unprotected: true, ..Default::default() };
     let (l, r, stats) = render_project(&p, &opts).unwrap();
     assert_eq!(stats.stream_dropouts, 0, "offline waits for the stream");
@@ -7247,6 +7247,60 @@ fn a_render_names_the_plugins_and_files_it_had_to_leave_out() {
     let w = stats.warnings();
     assert!(w.len() == 3 && w[0].starts_with("7 frames") && w[1].starts_with("2 blocks") && w[2].starts_with("3 notes"), "{w:?}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #177: what needs a whole file in memory says why it has none of one that is all right.
+#[test]
+fn a_file_too_big_for_memory_is_named_with_the_reason() {
+    use rawdawg_audio_engine::AssetResolver;
+    use rawdawg_sampler::SampleAsset;
+    let (dir, mut p, id) = long_clip_project("too-big");
+    let lasts = |holder: &str| format!("long.wav lasts 2:30, and {holder} holds up to 2 minutes");
+    let mut cache = rawdawg_audio_engine::ProjectAssetCache::new(Some(dir.clone()));
+    cache.sync(Some(dir.clone()), &p);
+    assert_eq!(cache.too_big_for(&id, "a sampler"), Some(lasts("a sampler")));
+    // a file of 2 s, beside samples that leave room for just less than that, then for just that
+    let wav = dir.parent().unwrap().join("two.wav");
+    let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(&wav, spec).unwrap();
+    (0..192_000).for_each(|i| w.write_sample((i % 50) as i16).unwrap());
+    w.finalize().unwrap();
+    let two = rawdawg_project::assets::import_asset(&dir, &wav).unwrap();
+    p.assets.push(two.clone());
+    cache.sync(Some(dir.clone()), &p);
+    assert_eq!(cache.too_big_for(&two.id, "a sampler"), None, "there is room");
+    let other = rawdawg_types::AssetId::from_digest(&[0xB2; 32]);
+    let budget = rawdawg_audio_engine::assets::RESIDENT_BUDGET_SAMPLES;
+    cache.insert_sample(other.clone(), SampleAsset::mono("other", 48_000, vec![0.0; budget - 191_999]));
+    assert!(cache.sample(&two.id).is_none());
+    assert_eq!(cache.too_big_for(&two.id, "a sampler").as_deref(), Some("two.wav does not fit into memory beside the project's other samples"));
+    cache.insert_sample(other, SampleAsset::mono("other", 48_000, vec![0.0; budget - 192_000]));
+    assert!(cache.sample(&two.id).is_some());
+    assert_eq!(cache.too_big_for(&two.id, "a sampler"), None, "it is in memory, which is now full");
+    // an export names it, for a sampler and for an impulse response
+    let opts = OfflineOptions { mode: TransportMode::Song, tail_seconds: 0.0, end_tick: Some(Tick(3840)), project_dir: Some(dir.clone()), ..Default::default() };
+    assert_eq!(render_project(&p, &opts).unwrap().2.warnings(), Vec::<String>::new(), "as a clip it plays");
+    let reverb = serde_json::json!({ "version": 1, "params": {}, "ir_asset": id.to_string() });
+    let mut with_reverb = p.clone();
+    let master = with_reverb.mixer.master_id;
+    with_reverb.mixer.channels.iter_mut().find(|m| m.id == master).unwrap().inserts.push(rawdawg_project::Instance::native("native.fx.convolution", reverb));
+    assert_eq!(render_project(&with_reverb, &opts).unwrap().2.warnings(), [lasts("an impulse response")]);
+    let (song_dir, mut song) = song_fixture("too-big-song");
+    let long = p.assets.iter().find(|a| a.id == id).unwrap().clone();
+    std::fs::copy(dir.join(&long.path), song_dir.join(&long.path)).unwrap();
+    song.assets.push(long);
+    let sampler = serde_json::to_value(rawdawg_sampler::SamplerPatch { asset_id: Some(id), ..Default::default() }).unwrap();
+    // (a channel that plays the first one's notes)
+    let channel = rawdawg_types::ChannelId::new();
+    song.channels.push(rawdawg_project::Channel { id: channel, instrument: rawdawg_project::Instance::native("native.sampler", sampler), ..song.channels[0].clone() });
+    let mut lane = song.patterns[0].lanes[0].clone();
+    lane.channel_id = channel;
+    lane.notes.iter_mut().for_each(|n| n.id = NoteId::new());
+    song.patterns[0].lanes.push(lane);
+    let opts = OfflineOptions { mode: TransportMode::Song, tail_seconds: 0.0, project_dir: Some(song_dir.clone()), ..Default::default() };
+    assert_eq!(render_project(&song, &opts).unwrap().2.warnings(), [lasts("a sampler")]);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    let _ = std::fs::remove_dir_all(song_dir);
 }
 
 /// Review of 2026-12-31 (6569786974): what was missing anywhere in the project was missing from every

@@ -494,6 +494,13 @@ fn import_media(dir: &std::path::Path, path: &std::path::Path, known: &[rawdawg_
     rawdawg_project::assets::import_asset_checked(dir, path, known, check).map_err(|e| e.to_string())
 }
 
+/// Why a sampler with the file `id` is silent, when the file is all right and too big to be kept
+/// in memory, and where it does play (issue #177).
+pub(crate) fn too_big_for_a_sampler(assets: &rawdawg_audio_engine::ProjectAssetCache, id: &rawdawg_types::AssetId) -> Option<String> {
+    let why = assets.too_big_for(id, "a sampler")?;
+    Some(format!("{why}. Place it on the playlist instead: click it in the browser, then click a lane"))
+}
+
 fn check_soundfont(path: &std::path::Path) -> Result<(), String> {
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     if size > rawdawg_sampler::sf2::MAX_SF2_BYTES {
@@ -1438,6 +1445,7 @@ impl App {
         Ok(id)
     }
 
+    /// Import a sound as a new channel that plays it (a MIDI file as the tracks it has).
     pub(crate) fn import_file_as_channel(&mut self, path: &std::path::Path) {
         if self.held_for_saving() || self.import_waits_for_an_edit() {
             return;
@@ -1499,13 +1507,20 @@ impl App {
             mixer_id: mixer.id,
         };
         let new_id = channel.id;
+        let sampled = (asset.kind == rawdawg_project::AssetKind::Audio).then(|| asset.id.clone());
         self.apply(Command::Batch {
             commands: vec![Command::AddAsset { asset }, Command::AddMixerChannel { channel: mixer, index: None }, Command::AddChannel { channel, index: None }],
         });
         self.selected_channel = Some(new_id);
         self.editor_view = EditorView::Synth;
         let problems = rawdawg_audio_engine::AssetResolver::problems(&self.assets);
-        self.status_line = if problems.is_empty() { format!("Imported {}", path.display()) } else { problems.join("; ") };
+        self.status_line = if let Some(why) = sampled.and_then(|id| too_big_for_a_sampler(&self.assets, &id)) {
+            format!("Imported, but the new channel is silent: {why}")
+        } else if problems.is_empty() {
+            format!("Imported {}", path.display())
+        } else {
+            problems.join("; ")
+        };
     }
 
     /// The project states of the instances that changes are waiting for or were made live on.
@@ -2389,7 +2404,7 @@ impl App {
     pub(crate) fn preview_asset(&mut self, id: &rawdawg_types::AssetId) {
         use rawdawg_audio_engine::AssetResolver;
         let Some(asset) = self.assets.sample(id) else {
-            self.status_line = "That sample cannot be read".into();
+            self.status_line = self.assets.too_big_for(id, "a preview").unwrap_or_else(|| "That sample cannot be read".into());
             return;
         };
         self.preview_held.push(asset.clone());
