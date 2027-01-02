@@ -232,6 +232,7 @@ impl Sampler {
         patch.validate()?;
         self.patch = patch;
         self.refresh();
+        self.retune();
         if self.prepared && self.voices.len() != self.patch.max_voices as usize + 4 {
             self.build_voices();
         }
@@ -296,6 +297,16 @@ impl Sampler {
     fn increment(&self, pitch: u8, bend: f32, asset: &SampleAsset) -> f64 {
         let semis = f64::from(pitch) - f64::from(self.patch.root_pitch) + f64::from(self.patch.fine_cents) / 100.0 + f64::from(bend);
         2f64.powf(semis / 12.0) * f64::from(asset.sample_rate) / self.sample_rate
+    }
+
+    /// The sounding notes take the tuning as it is now: the patch's, and their channel's bend.
+    fn retune(&mut self) {
+        let Some(asset) = self.asset.as_deref() else { return };
+        for i in 0..self.voices.len() {
+            if let Some(k) = self.voices[i].key {
+                self.voices[i].inc = self.increment(k.pitch, self.voices[i].bend_semitones, asset);
+            }
+        }
     }
 
     fn allocate(&mut self) -> usize {
@@ -489,19 +500,12 @@ impl Sampler {
             EventKind::Reset => self.reset(),
             EventKind::PitchBend { value } => {
                 self.bend[usize::from(ev.channel) % 16] = value;
-                if let Some(asset) = self.asset.clone() {
-                    for v in &mut self.voices {
-                        if let Some(k) = v.key
-                            && k.channel == ev.channel
-                        {
-                            v.bend_semitones = value * 2.0;
-                            v.inc = {
-                                let semis = f64::from(k.pitch) - f64::from(self.patch.root_pitch) + f64::from(self.patch.fine_cents) / 100.0 + f64::from(v.bend_semitones);
-                                2f64.powf(semis / 12.0) * f64::from(asset.sample_rate) / self.sample_rate
-                            };
-                        }
+                for v in &mut self.voices {
+                    if v.key.is_some_and(|k| k.channel == ev.channel) {
+                        v.bend_semitones = value * 2.0;
                     }
                 }
+                self.retune();
             }
             EventKind::AllNotesOff { source: s } => self.all_notes_off(s),
             EventKind::Param { id, value } => {
@@ -535,6 +539,9 @@ impl Sampler {
             _ => return false,
         }
         self.refresh();
+        if matches!(id.0, P_ROOT | P_FINE) {
+            self.retune();
+        }
         true
     }
 

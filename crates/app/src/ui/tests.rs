@@ -7659,6 +7659,186 @@ fn the_morph_pad_installs_the_whole_morphed_sound_when_it_takes_over() {
     assert!(h.app.synth_panel.audition.is_none());
 }
 
+/// The XY Morph pad with four corners that differ in gain alone; the pad's id.
+fn open_morph_pad(h: &mut Harness) -> egui::Id {
+    h.app.editor_view = EditorView::Synth;
+    let instance = h.app.project.channels[0].instrument.id;
+    let a = h.app.synth_mirrors[&instance].patch().clone();
+    h.app.synth_panel.evolve.morph_corners = std::array::from_fn(|i| {
+        let mut c = a.clone();
+        c.master_db = a.master_db - 6.0 * i as f32;
+        Some(c)
+    });
+    h.app.synth_panel.evolve.show_morph = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    super::evolve::morph_pad_id(instance)
+}
+
+/// Drag on the pad between two spots (0 to 1 in X and Y) over `frames` frames; the gain
+/// (normalized) of the sound it ends on.
+fn morph_drag(h: &mut Harness, pad: egui::Id, from: egui::Vec2, to: egui::Vec2, frames: usize) -> f32 {
+    h.scroll_into_view("the morph pad", |h| h.ctx.read_response(pad).map(|r| r.rect));
+    pause(h);
+    // where the pad is now: the first drag of an audition moves it down
+    let spot = |h: &Harness, v: egui::Vec2| h.rect(pad).min + v * h.rect(pad).size();
+    let start = spot(h, from);
+    h.move_to(start);
+    h.frame(vec![primary(start, true)]);
+    for i in 1..=frames {
+        let pos = spot(h, from + (to - from) * (i as f32 / frames as f32));
+        h.move_to(pos);
+    }
+    h.frame(vec![primary(h.pointer, false)]);
+    h.frame(vec![]);
+    let (x, y) = h.app.synth_panel.evolve.morph_xy;
+    assert!((egui::vec2(x, y) - to).length() < 0.01, "the pad followed the drag to its end: {x} {y}, {to:?}");
+    let last = h.app.synth_panel.evolve.morph_last.clone().expect("the pad played a morph");
+    rawdawg_synthesizer::Synth::new(last).param(rawdawg_types::ParamId(rawdawg_synthesizer::params::MASTER_GAIN)).unwrap()
+}
+
+/// Press the pad on a spot (0 to 1 in X and Y) and hold it there for a second, as a hand does: the
+/// pointer trembles by a pixel. The button stays down.
+fn morph_hold(h: &mut Harness, pad: egui::Id, spot: egui::Vec2) {
+    h.scroll_into_view("the morph pad", |h| h.ctx.read_response(pad).map(|r| r.rect));
+    pause(h);
+    let pos = h.rect(pad).min + spot * h.rect(pad).size();
+    h.move_to(pos);
+    h.frame(vec![primary(pos, true)]);
+    for i in 0..60 {
+        h.move_to(pos + egui::vec2((i % 2) as f32, 0.0));
+    }
+    assert!(h.ctx.read_response(pad).unwrap().dragged(), "egui calls a press this long a drag");
+}
+
+/// The points of the one curve "Write gesture as automation" writes here (only the gain moves).
+fn write_morph_gesture(h: &mut Harness) -> Vec<(i64, f32)> {
+    let before = h.app.project.automation.len();
+    press(h, "Write gesture as automation");
+    assert_eq!(h.app.project.automation.len(), before + 1, "one curve written: {}", h.app.status_line);
+    h.app.project.automation.last().unwrap().points.iter().map(|p| (p.tick.0, p.value)).collect()
+}
+
+#[test]
+fn a_written_morph_gesture_is_the_last_movement_alone() {
+    let mut h = Harness::new(None);
+    let pad = open_morph_pad(&mut h);
+    let (a, d) = (egui::vec2(0.1, 0.1), egui::vec2(0.9, 0.9));
+    // a try, a pause of two seconds, the movement meant, and a click to hear the first spot again
+    let tried = morph_drag(&mut h, pad, a, d, 8);
+    for _ in 0..4 {
+        pause(&mut h);
+    }
+    let meant = morph_drag(&mut h, pad, d, egui::vec2(0.5, 0.5), 8);
+    assert!((tried - meant).abs() > 0.01, "two different movements: {tried} and {meant}");
+    for _ in 0..4 {
+        pause(&mut h);
+    }
+    let first = h.rect(pad).min + a * h.rect(pad).size();
+    h.click_at(first, egui::PointerButton::Primary);
+    let points = write_morph_gesture(&mut h);
+    assert_eq!(points[0].0, 0);
+    assert!(points.last().unwrap().0 < rawdawg_types::PPQ, "a movement of 8 frames is shorter than a beat: {points:?}");
+    // the pad starts to follow after a few points of movement: near D, not near A
+    assert!((points[0].1 - tried).abs() < (points[0].1 - meant).abs(), "it starts where the movement started: {points:?}");
+    assert!((points.last().unwrap().1 - meant).abs() < 1e-4, "it ends where the movement ended: {points:?}, {meant}");
+    // written, it is not written again with the next one
+    assert!(h.node("Write gesture as automation").is_none(), "nothing is left to write");
+}
+
+#[test]
+fn a_written_morph_gesture_ends_where_the_pad_was_left() {
+    let mut h = Harness::new(None);
+    let pad = open_morph_pad(&mut h);
+    // points closer than 1/64 note are left out, whichever frame the movement ends on
+    for frames in 6..12 {
+        let end = morph_drag(&mut h, pad, egui::vec2(0.1, 0.1), egui::vec2(0.9, 0.9), frames);
+        let points = write_morph_gesture(&mut h);
+        assert!(points.len() < frames, "{frames} frames, thinned: {points:?}");
+        assert!((points.last().unwrap().1 - end).abs() < 1e-4, "{frames} frames end at {end}: {points:?}");
+        pause(&mut h);
+    }
+}
+
+#[test]
+fn a_press_without_movement_on_the_morph_pad_keeps_the_movement_recorded_before() {
+    let mut h = Harness::new(None);
+    let pad = open_morph_pad(&mut h);
+    let release = |h: &mut Harness| {
+        h.frame(vec![primary(h.pointer, false)]);
+        h.frame(vec![]);
+    };
+    // the first sound of an audition moves the pad down under the pointer: no movement either
+    morph_hold(&mut h, pad, egui::vec2(0.5, 0.5));
+    release(&mut h);
+    assert!(h.app.synth_panel.evolve.morph_last.is_some(), "the held spot plays");
+    assert!(h.app.synth_panel.evolve.morph_recording.is_empty(), "{:?}", h.app.synth_panel.evolve.morph_recording);
+    let meant = morph_drag(&mut h, pad, egui::vec2(0.1, 0.1), egui::vec2(0.9, 0.9), 8);
+    let recorded = h.app.synth_panel.evolve.morph_recording.clone();
+    assert!(recorded.len() > 2, "{recorded:?}");
+    // another spot, held to hear it with a note
+    morph_hold(&mut h, pad, egui::vec2(0.2, 0.7));
+    release(&mut h);
+    let (x, y) = h.app.synth_panel.evolve.morph_xy;
+    assert!((egui::vec2(x, y) - egui::vec2(0.2, 0.7)).length() < 0.01, "the held spot plays: {x} {y}");
+    assert_eq!(h.app.synth_panel.evolve.morph_recording, recorded);
+    // a press that is at its spot at once has one position, and no movement
+    morph_drag(&mut h, pad, egui::vec2(0.7, 0.2), egui::vec2(0.4, 0.4), 1);
+    assert_eq!(h.app.synth_panel.evolve.morph_recording, recorded);
+    let points = write_morph_gesture(&mut h);
+    assert!((points.last().unwrap().1 - meant).abs() < 1e-4, "the movement is written: {points:?}, {meant}");
+}
+
+#[test]
+fn a_morph_movement_after_a_held_spot_starts_from_that_spot() {
+    let mut h = Harness::new(None);
+    let pad = open_morph_pad(&mut h);
+    morph_drag(&mut h, pad, egui::vec2(0.9, 0.9), egui::vec2(0.5, 0.5), 8);
+    let (from, to) = (egui::vec2(0.1, 0.1), egui::vec2(0.9, 0.5));
+    morph_hold(&mut h, pad, from);
+    for i in 1..=8 {
+        let pos = h.rect(pad).min + (from + (to - from) * (i as f32 / 8.0)) * h.rect(pad).size();
+        h.move_to(pos);
+    }
+    h.frame(vec![primary(h.pointer, false)]);
+    let recorded = &h.app.synth_panel.evolve.morph_recording;
+    let (first, last) = (recorded[0], *recorded.last().unwrap());
+    assert!((egui::vec2(first.0, first.1) - from).length() < 0.01, "it starts on the held spot: {recorded:?}");
+    assert!((egui::vec2(last.0, last.1) - to).length() < 0.01, "it ends where the pad was left: {recorded:?}");
+    // the movement takes 8 frames, and egui calls the press a drag 12 frames before it begins
+    assert!(last.2 - first.2 < 0.2, "the time of holding is not part of it: {recorded:?}");
+}
+
+#[test]
+fn a_refused_drag_on_the_morph_pad_keeps_the_movement_recorded_before() {
+    let mut h = Harness::new(None);
+    let pad = open_morph_pad(&mut h);
+    let (a, d) = (egui::vec2(0.1, 0.1), egui::vec2(0.9, 0.9));
+    morph_drag(&mut h, pad, a, d, 8);
+    let recorded = h.app.synth_panel.evolve.morph_recording.clone();
+    super::synth_panel::cancel_audition(&mut h.app);
+    // a controller's change waits for another edit's drag, so no audition may start
+    let instance = h.app.project.channels[0].instrument.id;
+    h.app.history.begin_gesture(ANOTHER_EDIT).unwrap();
+    h.app.midi_dirty.insert(instance, std::time::Instant::now());
+    morph_drag(&mut h, pad, d, a, 8);
+    assert!(h.app.status_line.starts_with("Not previewed: finish the edit first"), "{}", h.app.status_line);
+    assert_eq!(h.app.synth_panel.evolve.morph_recording, recorded, "nothing of the refused drag was heard");
+}
+
+#[test]
+fn a_morph_gesture_the_project_refuses_stays_recorded() {
+    let mut h = Harness::new(None);
+    let pad = open_morph_pad(&mut h);
+    morph_drag(&mut h, pad, egui::vec2(0.1, 0.1), egui::vec2(0.9, 0.9), 8);
+    let recorded = h.app.synth_panel.evolve.morph_recording.clone();
+    h.app.history.hold().expect("a save holds the project");
+    press(&mut h, "Write gesture as automation");
+    assert!(h.app.project.automation.is_empty());
+    assert!(h.app.status_line.starts_with("Edit rejected"), "{}", h.app.status_line);
+    assert_eq!(h.app.synth_panel.evolve.morph_recording, recorded, "the movement can still be written");
+}
+
 #[test]
 fn a_live_morph_plays_every_wavetable_frame_freeze_keeps() {
     use rawdawg_dsp::math::rms;

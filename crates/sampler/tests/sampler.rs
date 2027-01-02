@@ -274,6 +274,72 @@ fn the_shortest_loop_is_two_frames_within_start_and_end() {
     assert_eq!(peak(&buf[1..]), 0.0);
 }
 
+/// Issue #173: Fine Tune and Root Note were heard on a sounding note only once the pitch wheel
+/// moved, when it jumped to them.
+#[test]
+fn a_sounding_note_follows_fine_tune_and_root_note_at_once() {
+    use rawdawg_sampler::sampler::{LoopMode, P_FINE, P_GAIN, P_ROOT};
+    use rawdawg_types::ParamId;
+    let src = EventSource::TypingKeyboard;
+    let set = |id, value| TimedEvent::new(0, src, 0, EventKind::Param { id: ParamId(id), value });
+    // -100 to 100 cents, and keys 0 to 127
+    let fine = |cents: f32| set(P_FINE, (cents + 100.0) / 200.0);
+    let root = |key: u8| set(P_ROOT, f32::from(key) / 127.0);
+    let bend = |channel, value| TimedEvent::new(0, src, channel, EventKind::PitchBend { value });
+    let held = || sampler(SamplerPatch { loop_mode: LoopMode::Forward, loop_crossfade_ms: 0.0, ..SamplerPatch::default() }, sine_asset());
+    // two notes, an octave apart, on channels 0 and 1, the first with its wheel a semitone up
+    let notes = [(0, bend(0, 0.5)), (0, TimedEvent::note_on(0, src, 0, 1, 60, 1.0)), (0, TimedEvent::note_on(0, src, 1, 2, 72, 1.0))];
+    // they sound this many semitones above the sample, and nowhere else
+    let both_at = |what: &str, buf: &[f32], semitones: [f64; 2]| {
+        let whole = f64::from(rms(buf));
+        for from_root in semitones {
+            let freq = 440.0 * 2f64.powf(from_root / 12.0);
+            let share = tone(buf, freq) / whole;
+            assert!((share - 1.0).abs() < 0.02, "{what}: {share:.3} at {freq:.1} Hz");
+        }
+    };
+    let sound_at = |what: &str, buf: &[f32], moved: f64| both_at(what, buf, [1.0 + moved, 12.0 + moved]);
+    let plain = run(&mut held(), 48_000, 256, &notes);
+    sound_at("as they start", &plain[4_000..24_000], 0.0);
+    let step = |buf: &[f32]| buf.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+    for (what, edits, semitones) in [
+        ("fine tune up", vec![fine(100.0)], 1.0),
+        ("fine tune down", vec![fine(-50.0)], -0.5),
+        ("root note down", vec![root(57)], 3.0),
+        ("root note up", vec![root(67)], -7.0),
+        ("both", vec![fine(50.0), root(61)], -0.5),
+        ("there and back", vec![fine(100.0), fine(0.0)], 0.0),
+        ("another control", vec![set(P_GAIN, 60.0 / 72.0)], 0.0),
+    ] {
+        // in the middle of a block
+        let events: Vec<_> = notes.iter().copied().chain(edits.iter().map(|e| (24_100, *e))).collect();
+        let buf = run(&mut held(), 48_000, 256, &events);
+        assert!(buf[..24_100] == plain[..24_100], "{what}: nothing before it");
+        sound_at(what, &buf[24_100..44_100], semitones);
+        assert!(step(&buf[24_000..24_200]) < step(&plain) * 1.3, "{what}: no click");
+        // the wheel of one channel then moves only its note, and only by the bend
+        let centred: Vec<_> = events.iter().copied().chain([(24_200, bend(0, 0.0)), (24_300, bend(0, 0.5))]).collect();
+        sound_at(what, &run(&mut held(), 48_000, 256, &centred)[24_300..44_300], semitones);
+    }
+    // the wheel moves the sounding note of its channel
+    let wheel: Vec<_> = notes.iter().copied().chain([(24_100, bend(1, -1.0))]).collect();
+    both_at("the wheel", &run(&mut held(), 48_000, 256, &wheel)[24_100..44_100], [1.0, 10.0]);
+    // a whole patch, as an undo or a preset sets it
+    let mut s = held();
+    run(&mut s, 1024, 256, &notes);
+    let patch = SamplerPatch { fine_cents: 100.0, ..s.patch().clone() };
+    s.set_patch(patch).unwrap();
+    sound_at("a patch", &run(&mut s, 20_000, 256, &[]), 1.0);
+    // on the audio thread: nothing is allocated
+    let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+    let (transport, events) = (TransportView::stopped(SR), [fine(30.0), root(62), bend(1, 0.2)]);
+    let (_, allocs) = measure_rt(|| {
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        s.process(&mut ProcessContext { audio: AudioBlock::output_only(512, &mut outs), events: &events, transport: &transport });
+    });
+    assert_eq!(allocs, 0);
+}
+
 #[test]
 fn sampler_without_asset_is_silent_and_state_round_trips() {
     let mut s = Sampler::new(SamplerPatch::default(), None);
@@ -355,6 +421,29 @@ fn sf2_key_and_velocity_zones_select_samples_and_pitch_tracks() {
     assert!((dominant_frequency(&buf3[2000..24_000], SR) - 441.0).abs() < 3.0, "soft zone pitch");
 }
 
+/// Issue #167: velocity had half the effect the format's default modulator gives it.
+#[test]
+fn sf2_velocity_follows_the_formats_default_curve() {
+    let sample = FixtureSample { name: "a4", data: sine_i16(44_100, 100), rate: 44_100, root: 69, loop_start: 100, loop_end: 44_000 };
+    // (the zone's own attenuation, in centibels, adds to the velocity's)
+    for (attenuation, own_db) in [(0, 0.0), (60, -6.0)] {
+        let zone = FixtureZone { sample: 0, key_lo: 0, key_hi: 127, vel_lo: 0, vel_hi: 127, loop_mode: 1, extra: vec![(Gen::InitialAttenuation as u16, attenuation)] };
+        let font = Arc::new(sf2::parse(&sf2::build_fixture("Velocity", 0, 0, std::slice::from_ref(&sample), &[zone])).unwrap());
+        let level = |velocity: u8| {
+            let mut p = Sf2Player::new(Sf2Patch::default(), Some(font.clone()));
+            p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+            let on = TimedEvent::note_on(0, EventSource::TypingKeyboard, 0, 1, 69, f32::from(velocity) / 127.0);
+            20.0 * rms(&run(&mut p, 24_000, 256, &[(0, on)])[4_800..]).log10()
+        };
+        // the sample's own level: a sine of 16,000 of 32,768
+        let full = 20.0 * (16_000.0f32 / 32_768.0 / 2f32.sqrt()).log10() + own_db;
+        for (velocity, db) in [(127, 0.0), (100, -4.15), (64, -11.9), (32, -23.95), (16, -35.99), (1, -84.15)] {
+            let got = level(velocity) - full;
+            assert!((got - db).abs() < 0.1, "velocity {velocity}, zone at {own_db} dB: {got} dB, not {db}");
+        }
+    }
+}
+
 #[test]
 fn sf2_loops_sustain_and_release_works_and_unknown_program_falls_back() {
     let mut p = Sf2Player::new(Sf2Patch { bank: 5, preset: 77, ..Sf2Patch::default() }, Some(fixture_font()));
@@ -365,6 +454,45 @@ fn sf2_loops_sustain_and_release_works_and_unknown_program_falls_back() {
     let mut q = Sf2Player::new(Sf2Patch::default(), None);
     q.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
     assert_eq!(peak(&run(&mut q, 2048, 256, &[(0, on(1, 60))])), 0.0);
+}
+
+/// Issue #168: a sample marked as having no pitch (original key 255) was played as if it sounded
+/// at key 127, 67 semitones too low.
+#[test]
+fn a_sample_with_no_pitch_sounds_as_recorded_at_key_60() {
+    // the sample is a 441 Hz tone
+    let recorded = 441.0;
+    for (original, override_key, played, expected) in [
+        (255, None, 60, recorded),
+        (255, None, 72, recorded * 2.0),
+        // not allowed by the format
+        (128, None, 60, recorded),
+        (254, None, 60, recorded),
+        // the zone's own root key is used instead, unless it is -1, which means none
+        (255, Some(72), 72, recorded),
+        (255, Some(-1), 60, recorded),
+        // the original keys there are
+        (0, None, 0, recorded),
+        (60, None, 60, recorded),
+        (127, None, 127, recorded),
+        (127, None, 115, recorded / 2.0),
+    ] {
+        let extra = override_key.map(|key| (Gen::OverridingRootKey as u16, key)).into_iter().collect();
+        let bytes = sf2::build_fixture(
+            "Unpitched",
+            0,
+            0,
+            &[FixtureSample { name: "hit", data: sine_i16(44_100, 100), rate: 44_100, root: original, loop_start: 0, loop_end: 44_100 }],
+            &[FixtureZone { sample: 0, key_lo: 0, key_hi: 127, vel_lo: 0, vel_hi: 127, loop_mode: 1, extra }],
+        );
+        let mut p = Sf2Player::new(Sf2Patch::default(), Some(Arc::new(sf2::parse(&bytes).unwrap())));
+        p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        let buf = run(&mut p, 24_000, 256, &[(0, on(1, played))]);
+        let whole = f64::from(rms(&buf[4_000..])) * std::f64::consts::SQRT_2;
+        assert!(whole > 0.05, "original key {original}, root {override_key:?}, key {played}: silent");
+        let share = tone(&buf[4_000..], expected) / whole;
+        assert!(share > 0.95, "original key {original}, root {override_key:?}, key {played}: {share:.3} of the sound is at {expected} Hz");
+    }
 }
 
 #[test]
@@ -380,6 +508,59 @@ fn sf2_unsupported_generators_and_malformed_files_are_surfaced() {
     assert_eq!(sf.unsupported_generators, vec![6]);
     assert!(sf.warnings()[0].contains("vibLfoToPitch"));
     assert!(sf2::parse(b"RIFF\x04\0\0\0junk").is_err());
+}
+
+/// Issue #170: the addresses of a ROM sample are in a sound card's memory, but were taken as being
+/// in the file: past its data the font was refused, and inside it another sample was played.
+#[test]
+fn the_rom_samples_of_a_font_are_silent_and_the_others_play() {
+    const ROM: u16 = 0x8000;
+    const NOTICE: &str = "ROM samples are referenced and will be silent";
+    // keys 0 to 65 play the sample "file" and keys 60 to 127 the sample "card", whose type and
+    // addresses are the given ones
+    let font = |zones: &[u16], kind: u16, (start, end): (u32, u32)| {
+        let sample = |name, period| FixtureSample { name, data: sine_i16(44_100, period), rate: 44_100, root: 62, loop_start: 0, loop_end: 44_100 };
+        let zones: Vec<FixtureZone> = zones
+            .iter()
+            .map(|&sample| {
+                let (key_lo, key_hi) = [(0, 65), (60, 127)][usize::from(sample)];
+                FixtureZone { sample, key_lo, key_hi, vel_lo: 0, vel_hi: 127, loop_mode: 1, extra: vec![] }
+            })
+            .collect();
+        let mut bytes = sf2::build_fixture("Card", 0, 0, &[sample("file", 100), sample("card", 50)], &zones);
+        // the second sample header
+        let header = bytes.windows(4).position(|w| w == b"shdr").unwrap() + 8 + 46;
+        bytes[header + 20..header + 24].copy_from_slice(&start.to_le_bytes());
+        bytes[header + 24..header + 28].copy_from_slice(&end.to_le_bytes());
+        bytes[header + 44..header + 46].copy_from_slice(&kind.to_le_bytes());
+        sf2::parse(&bytes)
+    };
+    let play = |font: sf2::SoundFont, key: u8| {
+        let mut p = Sf2Player::new(Sf2Patch::default(), Some(Arc::new(font)));
+        p.prepare(&PrepareSpec::new(SR, 256, BusLayout::Stereo)).unwrap();
+        run(&mut p, 24_000, 256, &[(0, on(1, key))])
+    };
+    let inside = (0, 44_100);
+    // a sample in the file, for comparison: it plays, and there is no notice
+    let plain = font(&[0, 1], 1, inside).unwrap();
+    assert!(!plain.warnings().iter().any(|w| w == NOTICE));
+    assert!(rms(&play(plain, 70)) > 0.1);
+    let alone = play(font(&[0], 1, inside).unwrap(), 62);
+    assert!(rms(&alone) > 0.1);
+    // mono, right, left and linked ROM samples, with addresses inside the file's data, past it, and
+    // the wrong way round
+    for kind in [1, 2, 4, 8].map(|k| ROM | k) {
+        for at in [inside, (1_000_000, 1_044_100), (1_044_100, 1_000_000)] {
+            let rom = font(&[0, 1], kind, at).unwrap_or_else(|e| panic!("type {kind:#x} at {at:?}: {e}"));
+            assert!(rom.warnings().iter().any(|w| w == NOTICE), "type {kind:#x} at {at:?}: no notice");
+            assert!(play(rom.clone(), 62) == alone, "type {kind:#x} at {at:?}: the sample in the file plays alone");
+            assert_eq!(peak(&play(rom, 70)), 0.0, "type {kind:#x} at {at:?}: the ROM sample is silent");
+        }
+    }
+    // the addresses of a sample in the file are still checked
+    for at in [(1_000_000, 1_044_100), (44_100, 0)] {
+        assert!(matches!(font(&[0, 1], 1, at), Err(sf2::Sf2Error::Malformed(_))), "a sample in the file at {at:?}");
+    }
 }
 
 #[test]

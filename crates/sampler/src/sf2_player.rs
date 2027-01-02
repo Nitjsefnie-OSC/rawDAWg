@@ -316,9 +316,10 @@ impl Sf2Player {
             v.sustained = false;
             v.pos = r.start as f64;
             v.inc = inc;
-            // default modulator: velocity → attenuation (concave), plus initialAttenuation
-            let vel_db = 40.0 * (f32::from(vel) / 127.0).max(1e-3).log10().abs().min(96.0);
-            v.gain = db_to_lin(-f32::from(r.attenuation_cb) / 10.0 - vel_db * 0.5);
+            // the format's default modulator, velocity to attenuation (SoundFont 2.04, 8.4.1:
+            // concave, 960 cB: 12 dB for half the velocity), plus initialAttenuation
+            let vel_db = 40.0 * (127.0 / f32::from(vel)).log10();
+            v.gain = db_to_lin(-f32::from(r.attenuation_cb) / 10.0 - vel_db);
             let (pl, pr) = rawdawg_types::units::Pan(f64::from(r.pan) / 500.0).equal_power_gains();
             v.pan_l = pl;
             v.pan_r = pr;

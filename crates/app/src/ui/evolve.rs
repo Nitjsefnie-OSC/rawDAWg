@@ -46,6 +46,9 @@ pub(crate) struct EvolveState {
     pub morph_corners: [Option<Patch>; 4],
     pub morph_xy: (f32, f32),
     pub morph_recording: Vec<(f32, f32, f64)>,
+    /// Where the drag on the pad is while the pointer has not moved yet (a spot held to hear it):
+    /// the first point of the recording that its movement will start.
+    pub morph_start: Option<(f32, f32, f64)>,
     pub morph_last: Option<Patch>,
     /// Play previews about as loud as the sound before the preview (on by default).
     pub match_levels: bool,
@@ -440,7 +443,10 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             return;
         }
         let size = egui::vec2(220.0, 220.0);
-        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+        // an id of its own: the first move starts the audition, which adds widgets above the pad, and
+        // an automatic id would change with them and end the drag
+        let (_, rect) = ui.allocate_space(size);
+        let resp = ui.interact(rect, morph_pad_id(instance), egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, theme::BACKGROUND);
         let (x, y) = app.synth_panel.evolve.morph_xy;
@@ -491,8 +497,28 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
                 }
                 if playing {
                     app.synth_panel.evolve.morph_last = Some(m);
-                    let t = ui.input(|i| i.time);
-                    app.synth_panel.evolve.morph_recording.push((nx, ny, t));
+                }
+                if resp.dragged() {
+                    // the pointer itself, by egui's own measure of a click: the pad can move under it
+                    let click = ui.ctx().options(|o| o.input_options.max_click_dist);
+                    let (t, moved) = ui.input(|i| (i.time, i.pointer.press_origin().is_some_and(|o| o.distance(pos) > click)));
+                    let evolve = &mut app.synth_panel.evolve;
+                    let point = (nx, ny, t);
+                    if resp.drag_started() {
+                        evolve.morph_start = Some(point);
+                    }
+                    match evolve.morph_start {
+                        // each movement is a recording of its own: what was tried before is not part of it
+                        Some(start) if playing && moved && (start.0, start.1) != (nx, ny) => {
+                            evolve.morph_start = None;
+                            evolve.morph_recording = vec![start, point];
+                        }
+                        // a click or a long still press (a drag to egui) only auditions a spot, and a
+                        // refused one not even that: the movement recorded before it stays
+                        Some(_) => evolve.morph_start = Some(point),
+                        None if playing => evolve.morph_recording.push(point),
+                        None => {}
+                    }
                 }
             }
         }
@@ -515,13 +541,25 @@ fn morph_panel(app: &mut App, ui: &mut egui::Ui, instance: InstanceId) {
             }
             let n = app.synth_panel.evolve.morph_recording.len();
             ui.label(egui::RichText::new(format!("x {:.2} · y {:.2} · {n} gesture points recorded", x, y)).color(theme::TEXT_SECONDARY));
-            if n > 1 && ui.button("Write gesture as automation").on_hover_text("Bakes the recorded pad movement into automation curves for every parameter it changed (Automation track, Song mode)").clicked() {
+            if n > 1 && ui.button("Write gesture as automation").on_hover_text("Bakes your last movement on the pad into automation curves for every parameter it changed (Automation track, Song mode)").clicked() {
                 let gesture = app.synth_panel.evolve.morph_recording.clone();
-                let written = super::automation::bake_morph_gesture(app, instance, refs, &gesture);
-                app.status_line = if written == 0 { "The gesture changed no continuous parameter".into() } else { format!("Wrote {written} automation curve(s) from the morph gesture") };
+                match super::automation::bake_morph_gesture(app, instance, refs, &gesture) {
+                    Some(0) => app.status_line = "The gesture changed no continuous parameter".into(),
+                    Some(written) => {
+                        app.synth_panel.evolve.morph_recording.clear();
+                        app.status_line = format!("Wrote {written} automation curve(s) from the morph gesture");
+                    }
+                    // refused: the recording stays, to be written again
+                    None => {}
+                }
             }
         });
     });
+}
+
+/// The widget id of the XY Morph pad (tests drive it with pointer events).
+pub(crate) fn morph_pad_id(instance: InstanceId) -> egui::Id {
+    egui::Id::unique(("morph-pad", instance))
 }
 
 /// Replace the synth on `instance`'s channel with a morph rack holding the four corners at the
