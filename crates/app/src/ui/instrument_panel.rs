@@ -54,7 +54,11 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId) {
         if let Some(s) = mirror.as_any_mut().downcast_mut::<rawdawg_sampler::Sampler>() {
             match s.asset() {
                 Some(a) => ui.label(format!("Sample: {} · {} Hz · {} ch · {:.2} s", a.name, a.sample_rate, a.channels.len(), a.frames() as f64 / f64::from(a.sample_rate))),
-                None => ui.label(egui::RichText::new("Sample missing — drop an audio file onto the window or import one in the browser").color(theme::WARNING)),
+                None => {
+                    let why = s.patch().asset_id.as_ref().and_then(|id| super::too_big_for_a_sampler(&app.assets, id));
+                    let text = why.unwrap_or_else(|| "Sample missing — drop an audio file onto the window or import one in the browser".into());
+                    ui.label(egui::RichText::new(text).color(theme::WARNING))
+                }
             };
         } else if let Some(s) = mirror.as_any_mut().downcast_mut::<rawdawg_sampler::Sf2Player>() {
             let presets = s.presets();

@@ -117,6 +117,36 @@ impl ProjectAssetCache {
         self.silent.lock().ok()?.iter().find(|(i, w, _)| i == id && *w == what).map(|(.., why)| why.clone())
     }
 
+    /// What keeps a file that can be read out of memory: its own length, or the total budget.
+    fn oversize(&self, id: &AssetId) -> Option<Oversize> {
+        let info = self.stream_info(id)?;
+        let seconds = info.frames as f64 / f64::from(info.sample_rate.max(1));
+        if seconds > RESIDENT_MAX_SECONDS {
+            return Some(Oversize::Long { seconds });
+        }
+        let used: usize = self.samples.lock().map(|m| m.values().flatten().map(|a| a.frames() * a.channels.len()).sum()).unwrap_or(0);
+        let need = info.frames as usize * usize::from(info.channels.clamp(1, 2));
+        (used + need > RESIDENT_BUDGET_SAMPLES).then_some(Oversize::NoRoom)
+    }
+
+    /// Why `holder` ("a sampler"), which needs the whole of an audio file in memory, has nothing
+    /// of `id`, for the user; `None` when the file is in memory, or cannot be read at all. Only
+    /// audio clips play the others, from disk.
+    pub fn too_big_for(&self, id: &AssetId, holder: &str) -> Option<String> {
+        if self.samples.lock().is_ok_and(|m| m.contains_key(id)) {
+            return None;
+        }
+        let name = self.name_of(id);
+        Some(match self.oversize(id)? {
+            Oversize::Long { seconds } => {
+                // (rounded up: a file just over the limit does not read as being at it)
+                let s = seconds.ceil() as u64;
+                format!("{name} lasts {}:{:02}, and {holder} holds up to {:.0} minutes", s / 60, s % 60, RESIDENT_MAX_SECONDS / 60.0)
+            }
+            Oversize::NoRoom => format!("{name} does not fit into memory beside the project's other samples"),
+        })
+    }
+
     /// The name the user knows a media file by; its id when the project has none for it.
     pub(crate) fn name_of(&self, id: &AssetId) -> String {
         self.names.get(id).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| id.as_hex()[..12].to_owned())
@@ -160,6 +190,12 @@ impl ProjectAssetCache {
     }
 }
 
+/// Why an audio file is not kept in memory as a whole.
+enum Oversize {
+    Long { seconds: f64 },
+    NoRoom,
+}
+
 impl AssetResolver for ProjectAssetCache {
     fn sample(&self, id: &AssetId) -> Option<Arc<SampleAsset>> {
         if let Ok(m) = self.samples.lock()
@@ -167,18 +203,9 @@ impl AssetResolver for ProjectAssetCache {
         {
             return v.clone();
         }
-        // resident limits: per-asset length and the total budget (long files stream instead)
-        if let Some(info) = self.stream_info(id) {
-            let seconds = info.frames as f64 / f64::from(info.sample_rate.max(1));
-            let used: usize = self.samples.lock().map(|m| m.values().flatten().map(|a| a.frames() * a.channels.len()).sum()).unwrap_or(0);
-            let need = info.frames as usize * usize::from(info.channels.clamp(1, 2));
-            if seconds > RESIDENT_MAX_SECONDS || used + need > RESIDENT_BUDGET_SAMPLES {
-                self.note(format!(
-                    "{} ({seconds:.0} s) is streamed from disk rather than loaded into memory",
-                    info.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
-                ));
-                return None;
-            }
+        // (audio clips play such a file from disk)
+        if self.oversize(id).is_some() {
+            return None;
         }
         let result = match self.paths.get(id) {
             Some(path) => match rawdawg_sampler::decode_file(path) {

@@ -82,7 +82,7 @@ pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, 
                 let instance = &project.mixer.channels[mi].inserts[ii];
                 plugins.push(missing_plugin(instance, &format!("{} / {}", strip.name, instance.display_name)));
             } else if let Some(c) = insert.processor.as_any_mut().downcast_mut::<rawdawg_effects::convolution::Convolution>() {
-                files.extend(c.ir_asset_id().and_then(AssetId::from_hex).and_then(|id| lacks_sample(cache, &id)));
+                files.extend(c.ir_asset_id().and_then(AssetId::from_hex).and_then(|id| lacks_sample(cache, &id, "an impulse response")));
             }
         }
     }
@@ -93,7 +93,7 @@ pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, 
         }
         let instrument = ch.processor.as_any_mut();
         if let Some(s) = instrument.downcast_mut::<rawdawg_sampler::Sampler>() {
-            files.extend(s.patch().asset_id.as_ref().and_then(|id| lacks_sample(cache, id)));
+            files.extend(s.patch().asset_id.as_ref().and_then(|id| lacks_sample(cache, id, "a sampler")));
         } else if let Some(s) = instrument.downcast_mut::<rawdawg_sampler::Sf2Player>() {
             files.extend(s.patch().asset_id.as_ref().filter(|_| s.font().is_none()).and_then(|id| cache.why_silent(id, "SoundFont")));
         }
@@ -107,13 +107,13 @@ pub(crate) fn of(project: &Project, plan: &mut Plan, cache: &ProjectAssetCache, 
     lines
 }
 
-/// Why sample `id`, which has to be in memory as a whole, is not there; `None` when it is.
-fn lacks_sample(cache: &ProjectAssetCache, id: &AssetId) -> Option<String> {
+/// Why sample `id`, which `holder` needs in memory as a whole, is not there; `None` when it is.
+fn lacks_sample(cache: &ProjectAssetCache, id: &AssetId, holder: &str) -> Option<String> {
     use crate::assets::AssetResolver;
     if cache.sample(id).is_some() {
         return None;
     }
-    Some(cache.why_silent(id, "sample").unwrap_or_else(|| format!("sample {} is too long to be loaded", cache.name_of(id))))
+    Some(cache.why_silent(id, "sample").or_else(|| cache.too_big_for(id, holder)).unwrap_or_else(|| format!("sample {} could not be loaded", cache.name_of(id))))
 }
 
 /// The strips that a strip plays into.

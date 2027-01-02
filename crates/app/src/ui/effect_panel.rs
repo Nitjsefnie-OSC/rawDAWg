@@ -693,11 +693,14 @@ fn convolution_editor(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId,
         let c = m.as_any_mut().downcast_mut::<Convolution>().expect("convolution mirror");
         (c.ir_asset_id().map(|s| s.to_owned()), c.info().cloned())
     };
+    // a file that is there and too long to be loaded is not "missing"
+    let too_big = current.as_deref().filter(|_| info.is_none()).and_then(rawdawg_types::AssetId::from_hex).and_then(|id| app.assets.too_big_for(&id, "an impulse response"));
     let mut choose: Option<Option<String>> = None;
     ui.horizontal_wrapped(|ui| {
         ui.label("Impulse response");
         let label = match &info {
             Some(i) => format!("{} · {:.2} s · {} ch", i.name, i.used_frames as f32 / app.audio_sample_rate(), i.channels),
+            None if too_big.is_some() => "not loaded".to_owned(),
             None if current.is_some() => "missing asset".to_owned(),
             None => "none".to_owned(),
         };
@@ -725,6 +728,9 @@ fn convolution_editor(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId,
                 Ok(id) => choose = Some(Some(id)),
                 Err(e) => app.status_line = e,
             }
+        }
+        if let Some(why) = &too_big {
+            ui.label(egui::RichText::new(why).color(theme::WARNING));
         }
         if let Some(i) = &info {
             let mut notes = Vec::new();
