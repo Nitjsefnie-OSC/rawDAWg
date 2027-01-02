@@ -519,32 +519,38 @@ fn write_ended_passes(app: &mut App, playing: bool) {
 /// thinned to ≥ 1/64 note. How many points it added.
 fn write_points(curve: &mut AutomationCurve, c: &Capture) -> usize {
     curve.points.retain(|p| p.tick.0 < c.first_tick || p.tick.0 > c.last_tick);
-    let mut last_t = i64::MIN;
-    let mut added = 0;
-    let mut add = |t: i64, v: f32| curve.points.push(AutomationPoint { id: PointId::new(), tick: Tick(t.max(0)), value: v.clamp(0.0, 1.0), interpolation: Interpolation::Linear });
-    for (t, v) in &c.points {
-        // the first point always goes in (and `last_t` starts at i64::MIN: no subtraction then)
-        if added == 0 || t.saturating_sub(last_t) >= PPQ / 16 {
-            add(*t, *v);
-            last_t = *t;
-            added += 1;
-        }
-    }
-    if let Some((t, v)) = c.points.last()
-        && *t != last_t
-    {
-        add(*t, *v);
-        added += 1;
-    }
+    let points = thinned(c.points.iter().copied());
+    let added = points.len();
+    curve.points.extend(points);
     curve.points.sort_by_key(|p| p.tick.0);
     added
 }
 
-/// Bake a recorded morph gesture (x, y, seconds) into curves for every parameter it changed.
-pub(crate) fn bake_morph_gesture(app: &mut App, instance: InstanceId, corners: [&rawdawg_synthesizer::Patch; 4], gesture: &[(f32, f32, f64)]) -> usize {
+/// Curve points from recorded (tick, value) pairs, thinned to ≥ 1/64 note; the first and the last
+/// always go in.
+fn thinned(recorded: impl Iterator<Item = (i64, f32)>) -> Vec<AutomationPoint> {
+    let mut kept: Vec<(i64, f32)> = Vec::new();
+    let mut last = None;
+    for (t, v) in recorded {
+        if kept.last().is_none_or(|(k, _)| t - k >= PPQ / 16) {
+            kept.push((t, v));
+        }
+        last = Some((t, v));
+    }
+    if let Some((t, v)) = last
+        && kept.last().is_some_and(|(k, _)| *k != t)
+    {
+        kept.push((t, v));
+    }
+    kept.into_iter().map(|(t, v)| AutomationPoint { id: PointId::new(), tick: Tick(t.max(0)), value: v.clamp(0.0, 1.0), interpolation: Interpolation::Linear }).collect()
+}
+
+/// Bake a recorded morph gesture (x, y, seconds) into curves for every parameter it changed: how
+/// many, or None when the project refused them (the status line says why).
+pub(crate) fn bake_morph_gesture(app: &mut App, instance: InstanceId, corners: [&rawdawg_synthesizer::Patch; 4], gesture: &[(f32, f32, f64)]) -> Option<usize> {
     use rawdawg_synthesizer::params::DESCRIPTORS;
     if gesture.len() < 2 {
-        return 0;
+        return Some(0);
     }
     let t0 = gesture[0].2;
     let tempo = app.project.tempo_map().ok();
@@ -562,7 +568,7 @@ pub(crate) fn bake_morph_gesture(app: &mut App, instance: InstanceId, corners: [
         samples.push((tick_of(*t), vals));
     }
     if samples.len() < 2 {
-        return 0;
+        return Some(0);
     }
     // choose the parameters that actually move (bounded to 16, largest ranges first)
     let mut ranges: Vec<(usize, f32)> = (0..DESCRIPTORS.len())
@@ -579,7 +585,7 @@ pub(crate) fn bake_morph_gesture(app: &mut App, instance: InstanceId, corners: [
     ranges.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     ranges.truncate(16);
     if ranges.is_empty() {
-        return 0;
+        return Some(0);
     }
     let bar = app.project.meter_map().ok().map(|m| m.bar_start_tick(1).0).filter(|t| *t > 0).unwrap_or(PPQ * 4);
     let at = app.playhead_tick().map(|t| t.div_euclid(bar) * bar).unwrap_or(0).max(0);
@@ -600,14 +606,7 @@ pub(crate) fn bake_morph_gesture(app: &mut App, instance: InstanceId, corners: [
     for (i, _) in &ranges {
         let d = &DESCRIPTORS[*i];
         let target = AutomationTarget { instance_id: instance, param_id: d.id.0 };
-        let mut points: Vec<AutomationPoint> = Vec::new();
-        let mut last_t = i64::MIN;
-        for (t, v) in &samples {
-            if *t - last_t >= PPQ / 16 || points.is_empty() {
-                points.push(AutomationPoint { id: PointId::new(), tick: Tick(*t), value: v[*i].clamp(0.0, 1.0), interpolation: Interpolation::Linear });
-                last_t = *t;
-            }
-        }
+        let points = thinned(samples.iter().map(|(t, v)| (*t, v[*i])));
         let curve = AutomationCurve { id: CurveId::new(), name: format!("morph · {}", d.name), target, points, mode: AutomationMode::Read, disabled: false, pattern_id: None };
         let cid = curve.id;
         batch.push(Command::AddAutomationCurve { curve });
@@ -624,8 +623,7 @@ pub(crate) fn bake_morph_gesture(app: &mut App, instance: InstanceId, corners: [
         });
     }
     let n = ranges.len();
-    app.apply(Command::Batch { commands: batch });
-    n
+    app.try_apply(Command::Batch { commands: batch }).then_some(n)
 }
 
 /// The automation editor (bottom panel view).
