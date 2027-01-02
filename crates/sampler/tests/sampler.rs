@@ -274,6 +274,72 @@ fn the_shortest_loop_is_two_frames_within_start_and_end() {
     assert_eq!(peak(&buf[1..]), 0.0);
 }
 
+/// Issue #173: Fine Tune and Root Note were heard on a sounding note only once the pitch wheel
+/// moved, when it jumped to them.
+#[test]
+fn a_sounding_note_follows_fine_tune_and_root_note_at_once() {
+    use rawdawg_sampler::sampler::{LoopMode, P_FINE, P_GAIN, P_ROOT};
+    use rawdawg_types::ParamId;
+    let src = EventSource::TypingKeyboard;
+    let set = |id, value| TimedEvent::new(0, src, 0, EventKind::Param { id: ParamId(id), value });
+    // -100 to 100 cents, and keys 0 to 127
+    let fine = |cents: f32| set(P_FINE, (cents + 100.0) / 200.0);
+    let root = |key: u8| set(P_ROOT, f32::from(key) / 127.0);
+    let bend = |channel, value| TimedEvent::new(0, src, channel, EventKind::PitchBend { value });
+    let held = || sampler(SamplerPatch { loop_mode: LoopMode::Forward, loop_crossfade_ms: 0.0, ..SamplerPatch::default() }, sine_asset());
+    // two notes, an octave apart, on channels 0 and 1, the first with its wheel a semitone up
+    let notes = [(0, bend(0, 0.5)), (0, TimedEvent::note_on(0, src, 0, 1, 60, 1.0)), (0, TimedEvent::note_on(0, src, 1, 2, 72, 1.0))];
+    // they sound this many semitones above the sample, and nowhere else
+    let both_at = |what: &str, buf: &[f32], semitones: [f64; 2]| {
+        let whole = f64::from(rms(buf));
+        for from_root in semitones {
+            let freq = 440.0 * 2f64.powf(from_root / 12.0);
+            let share = tone(buf, freq) / whole;
+            assert!((share - 1.0).abs() < 0.02, "{what}: {share:.3} at {freq:.1} Hz");
+        }
+    };
+    let sound_at = |what: &str, buf: &[f32], moved: f64| both_at(what, buf, [1.0 + moved, 12.0 + moved]);
+    let plain = run(&mut held(), 48_000, 256, &notes);
+    sound_at("as they start", &plain[4_000..24_000], 0.0);
+    let step = |buf: &[f32]| buf.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+    for (what, edits, semitones) in [
+        ("fine tune up", vec![fine(100.0)], 1.0),
+        ("fine tune down", vec![fine(-50.0)], -0.5),
+        ("root note down", vec![root(57)], 3.0),
+        ("root note up", vec![root(67)], -7.0),
+        ("both", vec![fine(50.0), root(61)], -0.5),
+        ("there and back", vec![fine(100.0), fine(0.0)], 0.0),
+        ("another control", vec![set(P_GAIN, 60.0 / 72.0)], 0.0),
+    ] {
+        // in the middle of a block
+        let events: Vec<_> = notes.iter().copied().chain(edits.iter().map(|e| (24_100, *e))).collect();
+        let buf = run(&mut held(), 48_000, 256, &events);
+        assert!(buf[..24_100] == plain[..24_100], "{what}: nothing before it");
+        sound_at(what, &buf[24_100..44_100], semitones);
+        assert!(step(&buf[24_000..24_200]) < step(&plain) * 1.3, "{what}: no click");
+        // the wheel of one channel then moves only its note, and only by the bend
+        let centred: Vec<_> = events.iter().copied().chain([(24_200, bend(0, 0.0)), (24_300, bend(0, 0.5))]).collect();
+        sound_at(what, &run(&mut held(), 48_000, 256, &centred)[24_300..44_300], semitones);
+    }
+    // the wheel moves the sounding note of its channel
+    let wheel: Vec<_> = notes.iter().copied().chain([(24_100, bend(1, -1.0))]).collect();
+    both_at("the wheel", &run(&mut held(), 48_000, 256, &wheel)[24_100..44_100], [1.0, 10.0]);
+    // a whole patch, as an undo or a preset sets it
+    let mut s = held();
+    run(&mut s, 1024, 256, &notes);
+    let patch = SamplerPatch { fine_cents: 100.0, ..s.patch().clone() };
+    s.set_patch(patch).unwrap();
+    sound_at("a patch", &run(&mut s, 20_000, 256, &[]), 1.0);
+    // on the audio thread: nothing is allocated
+    let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+    let (transport, events) = (TransportView::stopped(SR), [fine(30.0), root(62), bend(1, 0.2)]);
+    let (_, allocs) = measure_rt(|| {
+        let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
+        s.process(&mut ProcessContext { audio: AudioBlock::output_only(512, &mut outs), events: &events, transport: &transport });
+    });
+    assert_eq!(allocs, 0);
+}
+
 #[test]
 fn sampler_without_asset_is_silent_and_state_round_trips() {
     let mut s = Sampler::new(SamplerPatch::default(), None);
