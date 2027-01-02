@@ -686,6 +686,16 @@ fn reverb_editor(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, edit
 // ---------------------------------------------------------------------------
 // Convolution: impulse response chooser (project audio assets, import by path)
 
+/// How long a sound of the project lasts: by its file, which is read for this once (an import
+/// leaves the length out of the project, issue #175), else by what the project says of it.
+/// Nothing when neither tells, as for a missing file.
+fn asset_seconds(app: &App, asset: &rawdawg_project::Asset) -> Option<f64> {
+    use rawdawg_audio_engine::AssetResolver;
+    let file = app.assets.stream_info(&asset.id).map(|i| (i.sample_rate, i.frames));
+    let (rate, frames) = file.or_else(|| Some((asset.original_rate_hz?, asset.frames?))).filter(|(rate, _)| *rate > 0)?;
+    Some(frames as f64 / f64::from(rate))
+}
+
 fn convolution_editor(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId, cmds: &mut Vec<Command>) {
     use rawdawg_effects::convolution::Convolution;
     let (current, info) = {
@@ -707,13 +717,11 @@ fn convolution_editor(app: &mut App, ui: &mut egui::Ui, instance_id: InstanceId,
             }
             for a in app.project.assets.iter().filter(|a| matches!(a.kind, rawdawg_project::AssetKind::Audio | rawdawg_project::AssetKind::ImpulseResponse)) {
                 let id = a.id.to_string();
-                if ui
-                    .selectable_label(
-                        current.as_deref() == Some(id.as_str()),
-                        format!("{} ({:.1} s)", a.source_name, a.frames.unwrap_or(0) as f32 / a.original_rate_hz.unwrap_or(48_000) as f32),
-                    )
-                    .clicked()
-                {
+                let text = match asset_seconds(app, a) {
+                    Some(s) => format!("{} ({s:.2} s)", a.source_name),
+                    None => a.source_name.clone(),
+                };
+                if ui.selectable_label(current.as_deref() == Some(id.as_str()), text).clicked() {
                     choose = Some(Some(id));
                 }
             }
