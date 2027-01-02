@@ -49,6 +49,6 @@ jobs:
             git fetch -q origin "$r" && git checkout -q "$r" || { echo "cannot check out $r"; exit 1; }
             echo "=== $r $(git log -1 --format=%s)"
             # shellcheck disable=SC2086
-            cargo test -p rawdawg --bins --locked -- $FILTER 2>&1 | grep -vE '^ +(Compiling|Downloaded|Downloading) '
+            cargo test -p rawdawg -p rawdawg-ui --bins --lib --no-fail-fast --locked -- $FILTER 2>&1 | grep -vE '^ +(Compiling|Downloaded|Downloading) '
             echo "=== exit ${PIPESTATUS[0]} for $r"
           done
