@@ -8754,6 +8754,54 @@ fn two_saves_of_one_name_cannot_both_publish_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #175: the Convolution Reverb's list of impulse files gave every length as "0.0 s": an
+/// import leaves the length out of the project, and nothing read it from the file.
+#[test]
+fn the_list_of_impulse_files_tells_how_long_each_one_is() {
+    let root = std::env::temp_dir().join(format!("rawdawg-ui-impulse-lengths-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // a cabinet of 40 ms, a hall of 2.5 s, and one at another rate (its own says how long it is)
+    write_sine(&root.join("cabinet.wav"), 1_920, 100.0);
+    write_sine(&root.join("hall.wav"), 120_000, 100.0);
+    write_sine(&root.join("gone.wav"), 4_800, 70.0);
+    write_sine(&root.join("kept.wav"), 4_800, 80.0);
+    let spec = hound::WavSpec { channels: 2, sample_rate: 24_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(root.join("plate.wav"), spec).unwrap();
+    (0..36_000i32).for_each(|i| w.write_sample((i % 64) as i16 * 100).unwrap());
+    w.finalize().unwrap();
+    let mut h = Harness::with_preset(None, Some(&format!("effect:{}", rawdawg_effects::convolution::TYPE_ID)));
+    let reverb = h.app.effect_editor.expect("the preset opened a fresh insert");
+    for name in ["cabinet.wav", "hall.wav", "plate.wav", "gone.wav", "kept.wav"] {
+        h.app.import_asset_only(&root.join(name)).unwrap();
+    }
+    // two whose files are gone: of one, the project itself says the length
+    let dir = h.app.working_dir().unwrap();
+    for name in ["gone.wav", "kept.wav"] {
+        let asset = h.app.project.assets.iter_mut().find(|a| a.source_name == name).unwrap();
+        std::fs::remove_file(dir.join(&asset.path)).unwrap();
+        if name == "kept.wav" {
+            (asset.frames, asset.original_rate_hz) = (Some(66_150), Some(44_100));
+        }
+    }
+    let changes = h.app.history.undo_len();
+    click(&mut h, "none");
+    h.frame(vec![]);
+    // (the browser lists them too, with "(missing)" and no lengths)
+    let listed = h.drawn_texts();
+    for entry in ["cabinet.wav (0.04 s)", "hall.wav (2.50 s)", "plate.wav (0.75 s)", "gone.wav", "kept.wav (1.50 s)"] {
+        assert!(listed.iter().any(|t| t == entry), "{entry}: {listed:?}");
+    }
+    assert!(!listed.iter().any(|t| t.starts_with("gone.wav (") && t.ends_with(" s)")), "nothing is known of its length: {listed:?}");
+    assert_eq!(h.app.history.undo_len(), changes, "looking at the list changes nothing");
+    // and the one picked is the one used
+    click(&mut h, "hall.wav (2.50 s)");
+    h.frame(vec![]);
+    let hall = h.app.project.assets.iter().find(|a| a.source_name == "hall.wav").unwrap().id.to_string();
+    assert_eq!(h.app.project.instance(reverb).unwrap().state["ir_asset"], serde_json::json!(hall));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn hosted_effect_panel_shows_the_plugins_value_text_and_named_choices() {
     let mut h = Harness::new(None);
